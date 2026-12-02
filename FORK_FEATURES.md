@@ -289,6 +289,7 @@ herdr-turns --from-here --daemon --turns 5 \
 | auto-yes 状態 | `herdr-turns auto-yes status` |
 | ネスト自己進化 | `herdr-turns --from-here --daemon --turns N --goal "..." --workdir "$PWD"` |
 | 単体テスト | `python3 -m unittest scripts.test_herdr_agent_turns -q` |
+| AI エージェントのペインの文字を herdr でコピー | **Shift を押しながらドラッグ**（エージェントにマウスを渡さず、herdr が選択して全文をコピー。通常のドラッグはエージェント側の選択になり、エージェントの都合で文字数が切られることがある） |
 
 ---
 

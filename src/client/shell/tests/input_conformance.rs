@@ -306,6 +306,9 @@ impl HerdrPath {
 
     fn fresh_state(host: HostProfile, host_reports_all: bool) -> ClientShellState {
         let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        // Measure raw pane transparency; the Shift+drag selection override is
+        // a deliberate exception covered by the mouse selection tests.
+        state.config.shift_drag_selects = false;
         // Mirrors the client: Herdr pushes Kitty event types on Kitty hosts.
         state.set_host_reports_key_releases(host == HostProfile::Kitty);
         state.set_host_reports_all_keys(host_reports_all);
