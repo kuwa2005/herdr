@@ -446,7 +446,8 @@ pub(super) struct ClientWorktreeCreateOverlay {
 pub(super) enum ClientStartTurnsField {
     Goal,
     Turns,
-    /// Report count; only shown for ``ClientStartTurnsMode::Spawn``.
+    /// Third field: report count in ``Spawn`` mode, target pane name in
+    /// ``Dialog`` mode. Hidden in the other modes.
     Reports,
 }
 
@@ -461,6 +462,9 @@ pub(super) enum ClientStartTurnsMode {
     /// Single pane with a running agent: split, start the same agent kind in
     /// N report panes, then run the leader hub (``herdr-turns turn-spawn``).
     Spawn,
+    /// Two agents talk back and forth for N round trips; the other side is
+    /// addressed by its pane name (``herdr-turns turn-dialog``).
+    Dialog,
 }
 
 #[derive(Debug)]
@@ -575,6 +579,7 @@ pub(super) enum ClientContextMenuAction {
     TurnSpawn,
     HubTurnRun,
     HubTurnStop,
+    PaneDialog,
     ClosePane,
 }
 

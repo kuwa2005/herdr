@@ -290,6 +290,9 @@ herdr-turns --from-here --daemon --turns 5 \
 | ネスト自己進化 | `herdr-turns --from-here --daemon --turns N --goal "..." --workdir "$PWD"` |
 | 単体テスト | `python3 -m unittest scripts.test_herdr_agent_turns -q` |
 | AI エージェントのペインの文字を herdr でコピー | **Shift を押しながらドラッグ**（エージェントにマウスを渡さず、herdr が選択して全文をコピー。通常のドラッグはエージェント側の選択になり、エージェントの都合で文字数が切られることがある） |
+| ペインの既定名 | 名前のないペインには自動で `pane-1`, `pane-2`… が付く（サーバー全体で重複なし）。「ペイン名を変更」で変えられ、消すと既定名に戻る |
+| ペイン間で対話 | AI が動いているペインを右クリック →「ペイン間で対話...」。テーマ・往復数（1〜20）・相手のペイン名を入れて開始（`herdr-turns turn-dialog --to <名前> --rounds N --topic=…`）。メッセージはファイル経由で受け渡し、記録は `<作業フォルダ>/dialog-notes/<日時>/transcript.md`。先頭行に `[END]` を書くと早めに終了 |
+| ペイン名で別ペインを指定 | `herdr pane rename <ID> boss` のあと `herdr agent prompt boss "…" --wait`、`herdr agent read boss`、`herdr pane read boss` など（ID・エージェント名が優先。同じペイン名が複数あるとエラー。`w1:p2` や `p_…` の形の名前は ID 扱い） |
 
 ---
 

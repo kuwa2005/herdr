@@ -104,7 +104,88 @@ impl App {
         None
     }
 
+    /// Resolve a pane by public ID, or — when the string is not shaped like a
+    /// pane ID — by an exact, unique manual pane label (`pane rename`).
     pub(crate) fn parse_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
+        self.parse_pane_id_exact(id).or_else(|| {
+            if looks_like_pane_id(id) {
+                return None;
+            }
+            match self.panes_with_label(id).as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            }
+        })
+    }
+
+    /// Every live pane whose manual label equals `label` exactly.
+    pub(crate) fn panes_with_label(&self, label: &str) -> Vec<(usize, crate::layout::PaneId)> {
+        if label.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    let matches = tab
+                        .terminal_id(pane_id)
+                        .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+                        .is_some_and(|terminal| terminal.manual_label.as_deref() == Some(label));
+                    if matches {
+                        out.push((ws_idx, pane_id));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Give every tab pane without a manual label a default one
+    /// (`pane-1`, `pane-2`, …), unique across the server, so any pane can be
+    /// addressed by name. Returns true when a label was assigned.
+    pub(crate) fn assign_default_pane_labels(&mut self) -> bool {
+        let mut unlabeled = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for ws in &self.state.workspaces {
+            for tab in &ws.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    let Some(terminal_id) = tab.terminal_id(pane_id) else {
+                        continue;
+                    };
+                    let Some(terminal) = self.state.terminals.get(terminal_id) else {
+                        continue;
+                    };
+                    match terminal.manual_label.as_deref() {
+                        Some(label) => {
+                            used.insert(label.to_string());
+                        }
+                        None => unlabeled.push(terminal_id.clone()),
+                    }
+                }
+            }
+        }
+        if unlabeled.is_empty() {
+            return false;
+        }
+        let mut next = 1usize;
+        for terminal_id in unlabeled {
+            let label = loop {
+                let candidate = format!("{DEFAULT_PANE_LABEL_PREFIX}{next}");
+                next += 1;
+                if !used.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                used.insert(label.clone());
+                terminal.set_manual_label(label);
+            }
+        }
+        self.state.mark_session_dirty();
+        true
+    }
+
+    fn parse_pane_id_exact(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
         if let Some(alias) = self.state.public_pane_id_aliases.get(id).copied() {
             return self.find_pane(alias).map(|(ws_idx, _)| (ws_idx, alias));
         }
@@ -150,6 +231,20 @@ impl App {
         let (ws_idx, pane_id) = self.parse_pane_id(id)?;
         (self.public_pane_id(ws_idx, pane_id).as_deref() == Some(id)).then_some((ws_idx, pane_id))
     }
+}
+
+pub(crate) const DEFAULT_PANE_LABEL_PREFIX: &str = "pane-";
+
+/// True when `id` uses one of the public pane-ID shapes (`p_…`, `<ws>:p<n>`).
+/// Such strings never fall back to label lookup, so a stale ID cannot be
+/// silently redirected to a pane that happens to carry that text as a label.
+fn looks_like_pane_id(id: &str) -> bool {
+    if id.starts_with("p_") {
+        return true;
+    }
+    id.rsplit_once(":p").is_some_and(|(ws, number)| {
+        !ws.is_empty() && !number.is_empty() && number.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 #[cfg(test)]

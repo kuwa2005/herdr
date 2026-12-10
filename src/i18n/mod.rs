@@ -72,6 +72,7 @@ pub enum Msg {
     CtxTurnSpawn,
     CtxHubTurnRun,
     CtxHubTurnStop,
+    CtxPaneDialog,
     CtxClosePane,
 }
 
@@ -142,6 +143,7 @@ fn en(msg: Msg) -> &'static str {
         Msg::CtxTurnSpawn => "Start turns with a team...",
         Msg::CtxHubTurnRun => "Start hub turns...",
         Msg::CtxHubTurnStop => "Stop hub turns",
+        Msg::CtxPaneDialog => "Talk with another pane...",
         Msg::CtxClosePane => "Close pane",
     }
 }
@@ -204,6 +206,7 @@ fn ja(msg: Msg) -> Option<&'static str> {
         Msg::CtxTurnSpawn => "ターン制を開始...",
         Msg::CtxHubTurnRun => "ターン開始...",
         Msg::CtxHubTurnStop => "ターン停止",
+        Msg::CtxPaneDialog => "ペイン間で対話...",
         Msg::CtxClosePane => "ペインを閉じる",
     })
 }
@@ -266,6 +269,7 @@ fn zh_cn(msg: Msg) -> Option<&'static str> {
         Msg::CtxTurnSpawn => "组建团队并开始回合...",
         Msg::CtxHubTurnRun => "开始回合...",
         Msg::CtxHubTurnStop => "停止回合",
+        Msg::CtxPaneDialog => "与其他窗格对话...",
         Msg::CtxClosePane => "关闭窗格",
     })
 }
@@ -286,6 +290,7 @@ mod tests {
             Msg::CtxTurnSpawn,
             Msg::CtxHubTurnRun,
             Msg::CtxHubTurnStop,
+            Msg::CtxPaneDialog,
         ] {
             assert!(!t(UiLanguage::En, msg).is_empty());
         }

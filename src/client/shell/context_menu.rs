@@ -107,6 +107,10 @@ impl ClientContextMenuOverlay {
                     items.push(item(Msg::CtxHubTurnRun, Action::HubTurnRun));
                     items.push(item(Msg::CtxHubTurnStop, Action::HubTurnStop));
                 }
+                // Agent-to-agent conversation, addressed by pane name.
+                if *has_agent {
+                    items.push(item(Msg::CtxPaneDialog, Action::PaneDialog));
+                }
                 items.push(item(Msg::CtxClosePane, Action::ClosePane));
                 items
             }
@@ -518,6 +522,10 @@ impl ClientShellState {
             }
             ClientContextMenuAction::HubTurnRun => {
                 self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::LeaderHub);
+                outcome.repaint = true;
+            }
+            ClientContextMenuAction::PaneDialog => {
+                self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::Dialog);
                 outcome.repaint = true;
             }
             ClientContextMenuAction::ClosePane => self.request_pane_close(pane_id, outcome),

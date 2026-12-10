@@ -2662,6 +2662,146 @@ mod tests {
         assert_eq!(resolved.terminal_id, terminal_id.to_string());
     }
 
+    fn labeled_two_pane_app(
+        first_label: &str,
+        second_label: &str,
+    ) -> (App, crate::layout::PaneId, crate::layout::PaneId) {
+        let mut app = test_app();
+        let mut workspace = Workspace::test_new("pane-label-target");
+        let first = workspace.tabs[0].root_pane;
+        let second = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        for (pane, label) in [(first, first_label), (second, second_label)] {
+            let terminal_id = app.state.workspaces[0]
+                .pane_state(pane)
+                .unwrap()
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_manual_label(label.into());
+        }
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        (app, first, second)
+    }
+
+    fn mark_agent(app: &mut App, pane: crate::layout::PaneId) {
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(pane)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(
+                Some(crate::detect::Agent::Pi),
+                crate::detect::AgentState::Idle,
+            );
+    }
+
+    #[test]
+    fn default_pane_labels_fill_only_unlabeled_panes_without_collisions() {
+        let (mut app, first, second) = labeled_two_pane_app("pane-1", "keep");
+        let mut workspace = Workspace::test_new("second-ws");
+        let third = workspace.tabs[0].root_pane;
+        let fourth = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        app.state.workspaces.push(workspace);
+        app.state.ensure_test_terminals();
+
+        assert!(app.assign_default_pane_labels());
+        assert!(!app.assign_default_pane_labels());
+        let label = |app: &App, ws: usize, pane| {
+            let terminal_id = app.state.workspaces[ws]
+                .pane_state(pane)
+                .unwrap()
+                .attached_terminal_id
+                .clone();
+            app.state.terminals[&terminal_id].manual_label.clone()
+        };
+        assert_eq!(label(&app, 0, first).as_deref(), Some("pane-1"));
+        assert_eq!(label(&app, 0, second).as_deref(), Some("keep"));
+        let mut assigned = [
+            label(&app, 1, third).unwrap(),
+            label(&app, 1, fourth).unwrap(),
+        ];
+        assigned.sort();
+        assert_eq!(assigned, ["pane-2".to_string(), "pane-3".to_string()]);
+        assert_eq!(app.parse_pane_id("pane-3").map(|(ws, _)| ws), Some(1));
+    }
+
+    #[test]
+    fn pane_id_parser_falls_back_to_a_unique_pane_label() {
+        let (app, first, second) = labeled_two_pane_app("boss", "worker");
+
+        assert_eq!(app.parse_pane_id("boss"), Some((0, first)));
+        assert_eq!(app.parse_pane_id("worker"), Some((0, second)));
+        assert_eq!(app.parse_pane_id("missing"), None);
+        // A real ID keeps winning over labels.
+        let first_id = app.public_pane_id(0, first).unwrap();
+        assert_eq!(app.parse_pane_id(&first_id), Some((0, first)));
+    }
+
+    #[test]
+    fn pane_id_parser_rejects_duplicate_and_id_shaped_labels() {
+        let (app, _, _) = labeled_two_pane_app("dup", "dup");
+        assert_eq!(app.parse_pane_id("dup"), None);
+
+        let (app, _, _) = labeled_two_pane_app("w9:p9", "p_99");
+        assert_eq!(app.parse_pane_id("w9:p9"), None);
+        assert_eq!(app.parse_pane_id("p_99"), None);
+    }
+
+    #[test]
+    fn agent_target_resolves_a_pane_label_only_for_agent_panes() {
+        let (mut app, first, second) = labeled_two_pane_app("boss", "shell");
+        mark_agent(&mut app, first);
+
+        let resolved = app.resolve_agent_target("boss").unwrap();
+        assert_eq!(resolved.pane_id, first);
+        assert!(app.resolve_agent_target("shell").is_err());
+        assert_eq!(
+            app.resolve_terminal_target("shell").unwrap().pane_id,
+            second
+        );
+    }
+
+    #[test]
+    fn agent_name_wins_over_another_panes_label() {
+        let (mut app, first, second) = labeled_two_pane_app("reviewer", "other");
+        mark_agent(&mut app, first);
+        mark_agent(&mut app, second);
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(second)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_agent_name("reviewer".into());
+
+        assert_eq!(
+            app.resolve_agent_target("reviewer").unwrap().pane_id,
+            second
+        );
+    }
+
+    #[test]
+    fn agent_target_reports_ambiguous_duplicate_pane_labels() {
+        let (mut app, first, second) = labeled_two_pane_app("dup", "dup");
+        mark_agent(&mut app, first);
+        mark_agent(&mut app, second);
+
+        assert!(matches!(
+            app.resolve_agent_target("dup"),
+            Err(crate::app::terminal_targets::TerminalTargetError::Ambiguous { .. })
+        ));
+    }
+
     #[test]
     fn terminal_target_reports_missing_target() {
         let mut app = test_app();

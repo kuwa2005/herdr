@@ -799,7 +799,12 @@ def _hub_field_re(name: str, value: str = r"(.+?)") -> re.Pattern[str]:
 
 
 LEADER_NEXT_RE = _hub_field_re("NEXT")
-LEADER_STATUS_RE = _hub_field_re("STATUS", r"(CONTINUE|DONE|STOP|ESCALATE)")
+# Trailing prose is allowed (``STATUS: DONE — goal met``, ``**STATUS:** DONE.``)
+# but not a template alternation (``CONTINUE | DONE | STOP``).
+LEADER_STATUS_RE = re.compile(
+    rf"(?im){_HUB_LINE_PREFIX}\**STATUS\**[ \t]*[:：][ \t]*\**[ \t]*"
+    r"(CONTINUE|DONE|STOP|ESCALATE)\b\**(?![ \t]*[|/／｜])[^\n]*$"
+)
 LEADER_INSTRUCTION_LINE_RE = re.compile(
     rf"(?im){_HUB_LINE_PREFIX}\**INSTRUCTION\**[ \t]*[:：][ \t]*\**[ \t]*(.*)$"
 )
@@ -947,7 +952,8 @@ _HUB_READ_OVERRIDE_RE = re.compile(
 
 
 def _hub_role_lookup_key(text: str) -> str:
-    return re.sub(r"[\s_]+", "", (text or "").casefold())
+    # ``code review`` / ``code_review`` / ``code-review`` are the same role.
+    return re.sub(r"[\s_\-‐－ー]+", "", (text or "").casefold())
 
 
 def _build_hub_role_index() -> dict[str, HubRoleSpec]:
@@ -977,7 +983,7 @@ def lookup_hub_role(role: str | None) -> HubRoleSpec | None:
     raw = normalize_hub_role(role)
     if not raw:
         return None
-    hint = re.search(r"[\[(（]\s*([a-z]+\.[a-z-]+)\s*[\])）]", raw)
+    hint = re.search(r"(?i)[\[(（]\s*([a-z]+\.[a-z-]+)\s*[\])）]", raw)
     if hint:
         spec = _HUB_ROLE_INDEX.get(_hub_role_lookup_key(hint.group(1)))
         if spec is not None:
@@ -1523,7 +1529,9 @@ def agent_read_text(
                     text = read
         except json.JSONDecodeError:
             pass
-    return _truncate_chars(text, max_chars)
+    # Keep the bottom of the screen: the leader's STATUS / NEXT lines and the
+    # latest worker output are written last.
+    return _truncate_chars_keep_tail(text, max_chars)
 
 
 def resolve_hub_steps_per_turn(requested: int | None, order_len: int) -> int:
@@ -2021,6 +2029,8 @@ def run_hub_assignment_wave(
                 report_path.unlink()
             except OSError:
                 pass
+        if _HUB_STOP.is_set():
+            raise HubStopRequested(f"stop requested before {assignment.worker}")
         since = time.time()
         prompt = build_prompt(assignment)
         try:
@@ -2038,6 +2048,9 @@ def run_hub_assignment_wave(
                 f"warning: hub worker {assignment.worker} failed: {err}",
                 flush=True,
             )
+            # A timed-out agent may still be editing: interrupt it so the
+            # next writer never overlaps with it (one writer at a time).
+            interrupt_agent_if_busy(herdr, assignment.worker, env=env)
             detail = _collect(assignment, since)
             return (
                 assignment.worker,
@@ -2189,8 +2202,21 @@ def create_reader_snapshot(workdir: Path, label: str) -> ReaderSnapshot | None:
         return None
     sha = _git(top, "stash", "create", check=False).strip()
     if not sha:
+        dirty = _git(
+            top, "status", "--porcelain", "--untracked-files=no", check=False
+        ).strip()
+        if dirty:
+            # e.g. an unresolved merge: ``stash create`` refuses, so readers
+            # would silently see HEAD without the uncommitted edits.
+            print(
+                "warning: reader snapshot could not capture uncommitted "
+                "changes (git stash create failed); readers see HEAD",
+                flush=True,
+            )
         sha = _git(top, "rev-parse", "HEAD").strip()
-    dest = _hub_snapshot_root(top) / label
+    # The pid keeps two hubs on the same repo from deleting each other's
+    # live snapshot at the same turn/step.
+    dest = _hub_snapshot_root(top) / f"{os.getpid()}-{label}"
     if dest.exists():
         remove_reader_snapshot(ReaderSnapshot(top, dest, dest))
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2254,8 +2280,73 @@ def remove_reader_snapshot(snapshot: ReaderSnapshot | None) -> None:
     )
 
 
+def hub_registry_path(pane_id: str) -> Path:
+    """Per-user ``leader pane → notes dir`` record used by ``turn-stop``.
+
+    The menu launches ``turn-stop`` from the boss pane's *current* folder,
+    which may differ from where the hub was started.
+    """
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", pane_id) or "pane"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(tempfile.gettempdir()) / f"herdr-turns-hubs-{uid}" / f"{safe}.json"
+
+
+def _write_hub_registry(notes_dir: Path) -> None:
+    pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not pane_id:
+        return
+    path = hub_registry_path(pane_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"pid": os.getpid(), "notes_dir": str(notes_dir)}) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _clear_hub_registry() -> None:
+    pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not pane_id:
+        return
+    path = hub_registry_path(pane_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if data.get("pid") == os.getpid():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def registered_hub_notes_dir(pane_id: str | None) -> Path | None:
+    if not pane_id:
+        return None
+    try:
+        data = json.loads(hub_registry_path(pane_id).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    raw = data.get("notes_dir")
+    return Path(raw) if isinstance(raw, str) and raw else None
+
+
 def write_hub_pid(notes_dir: Path, *, leader: str) -> Path:
+    """Record this hub's pid; refuse when another live hub owns *notes_dir*."""
     path = notes_dir / HUB_PID_NAME
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        other = int(existing.get("pid"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        other = None
+    if other is not None and other != os.getpid() and _pid_runs_turns_runner(other):
+        raise RuntimeError(
+            f"another hub (pid {other}) is already running with notes dir "
+            f"{notes_dir}; stop it first (herdr-turns turn-stop) or use a "
+            "different --notes-dir"
+        )
     path.write_text(
         json.dumps(
             {
@@ -2267,10 +2358,12 @@ def write_hub_pid(notes_dir: Path, *, leader: str) -> Path:
         + "\n",
         encoding="utf-8",
     )
+    _write_hub_registry(notes_dir)
     return path
 
 
 def clear_hub_pid(notes_dir: Path) -> None:
+    _clear_hub_registry()
     path = notes_dir / HUB_PID_NAME
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -2283,10 +2376,14 @@ def clear_hub_pid(notes_dir: Path) -> None:
             pass
 
 
-def _pid_runs_turns_runner(pid: int) -> bool:
-    """True when *pid* is alive and looks like this runner (not a reused pid)."""
-    if not _pid_is_running(pid):
-        return False
+def _pid_command_args(pid: int) -> list[str] | None:
+    """argv of *pid* (``/proc`` first, then ``ps``); None when unknown."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        if raw:
+            return [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+    except OSError:
+        pass
     try:
         proc = subprocess.run(
             ["ps", "-o", "command=", "-p", str(pid)],
@@ -2295,13 +2392,37 @@ def _pid_runs_turns_runner(pid: int) -> bool:
             check=False,
         )
     except OSError:
-        return True
-    cmdline = proc.stdout or ""
-    return "herdr_agent_turns" in cmdline or "herdr-turns" in cmdline
+        return None
+    text = (proc.stdout or "").strip()
+    return text.split() if text else None
+
+
+def _pid_runs_turns_runner(pid: int) -> bool:
+    """True when *pid* is alive and is this runner (not a reused pid).
+
+    Only the program / script arguments are checked (not arbitrary text such
+    as ``less herdr-turns-notes/...``). Unknown → False: never signal a pid
+    we cannot verify.
+    """
+    if not _pid_is_running(pid):
+        return False
+    args = _pid_command_args(pid)
+    if not args:
+        return False
+    for arg in args[:3]:
+        base = os.path.basename(arg)
+        if base in {"herdr-turns", "herdr_agent_turns.py", "herdr_agent_turns"}:
+            return True
+    return False
 
 
 def install_hub_stop_handler() -> Any:
-    """SIGTERM → stop flag (polled by prompt_and_wait) + HubStopRequested.
+    """SIGTERM → stop flag only.
+
+    The flag is polled at safe points (each leader step, before each worker
+    prompt, and in ``prompt_and_wait``'s wait loop), which then raise
+    ``HubStopRequested``. Raising from the handler itself could interrupt a
+    snapshot copy or a ``finally`` cleanup and leak worktrees or labels.
 
     Returns the previous handler (pass to ``restore_hub_stop_handler``).
     """
@@ -2309,7 +2430,6 @@ def install_hub_stop_handler() -> Any:
 
     def _handler(signum, frame):  # noqa: ARG001
         _HUB_STOP.set()
-        raise HubStopRequested("stop requested (SIGTERM)")
 
     try:
         return signal.signal(signal.SIGTERM, _handler)
@@ -2339,6 +2459,11 @@ def run_turn_stop(
         else (Path.cwd() / "hub-notes").resolve()
     )
     path = resolved / HUB_PID_NAME
+    if not path.is_file():
+        registered = registered_hub_notes_dir(os.environ.get("HERDR_PANE_ID"))
+        if registered is not None and (registered / HUB_PID_NAME).is_file():
+            print(f"turn-stop: using this pane's hub notes dir {registered}")
+            path = registered / HUB_PID_NAME
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         pid = int(data.get("pid"))
@@ -2419,8 +2544,12 @@ def run_leader_hub_turns(
     use_snapshots = bool(getattr(args, "reader_snapshot", True)) and not args.dry_run
     previous_sigterm = None
     if not args.dry_run:
+        try:
+            write_hub_pid(notes_dir, leader=route.leader)
+        except (RuntimeError, OSError) as err:
+            print(f"error: {err}", file=sys.stderr, flush=True)
+            return 1
         previous_sigterm = install_hub_stop_handler()
-        write_hub_pid(notes_dir, leader=route.leader)
 
     print(
         "leader-hub: leader="
@@ -2506,6 +2635,8 @@ def run_leader_hub_turns(
 
             try:
                 for step_index in range(1, steps + 1):
+                    if _HUB_STOP.is_set():
+                        raise HubStopRequested("stop requested")
                     default_next = route.order[(step_index - 1) % len(route.order)]
                     marker = hub_directive_marker(turn, step_index)
                     briefing = leader_briefing_prompt(
@@ -3697,6 +3828,19 @@ REVIEW_PACK_DIFF_MAX_CHARS = 4_000
 REVIEW_PACK_STATUS_MAX_CHARS = 2_000
 REVIEW_PACK_TEST_MAX_CHARS = 4_000
 REVIEW_PACK_TEST_TIMEOUT_S = 120
+
+
+def _truncate_chars_keep_tail(text: str, max_chars: int) -> str:
+    """Like ``_truncate_chars`` but drops the head and keeps the newest text."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    prefix = "(truncated) …\n"
+    keep = max(0, max_chars - len(prefix))
+    tail = text[-keep:] if keep else ""
+    nl = tail.find("\n")
+    if 0 <= nl < 80:
+        tail = tail[nl + 1 :]
+    return prefix + tail
 
 
 def _truncate_chars(text: str, max_chars: int) -> str:
@@ -5312,6 +5456,42 @@ def prepare_agent(
         pass
 
 
+def interrupt_agent_if_busy(
+    herdr: str,
+    target: str,
+    *,
+    env: dict[str, str | None] | None = None,
+    settle_seconds: float = 15.0,
+    poll_seconds: float = 0.5,
+) -> bool:
+    """Press Esc while *target* is still working/blocked; wait for it to stop.
+
+    Returns True when the agent is (or became) idle within *settle_seconds*.
+    """
+    deadline = time.monotonic() + max(settle_seconds, 0.0)
+    pressed = 0
+    while True:
+        try:
+            status = agent_status(herdr, target, env=env)
+        except RuntimeError:
+            return False
+        if status not in {"working", "blocked"}:
+            return True
+        if time.monotonic() >= deadline:
+            print(
+                f"warning: {target} is still {status} after interrupt",
+                flush=True,
+            )
+            return False
+        if pressed < 3:
+            try:
+                agent_send_keys(herdr, target, "esc", env=env)
+            except RuntimeError:
+                pass
+            pressed += 1
+        time.sleep(poll_seconds)
+
+
 def prompt_and_wait(
     herdr: str,
     target: str,
@@ -5326,6 +5506,8 @@ def prompt_and_wait(
     Avoids agent_prompt_stalled from --wait's short activity window.
     """
     with _AGENT_SUBMIT_LOCK:
+        if _HUB_STOP.is_set():
+            raise HubStopRequested(f"stop requested before prompting {target}")
         prepare_agent(herdr, target, env=env)
         herdr_json(herdr, ["agent", "prompt", target, text], env=env)
     deadline = time.monotonic() + (timeout_ms / 1000.0)
@@ -6824,8 +7006,9 @@ def build_turn_run_argv(
         [
             "--turns",
             str(turns),
-            "--goal",
-            goal,
+            # ``--goal=`` keeps a goal starting with ``-`` from being parsed
+            # as an option by argparse.
+            f"--goal={goal}",
             "--notes-dir",
             str(notes_dir),
             "--workdir",
@@ -6974,17 +7157,33 @@ def start_report_agent(
             return
         except RuntimeError as err:
             last_err = err
-            text = str(err)
             # Only a not-yet-ready shell is worth retrying; a timeout means the
             # agent launched but never became ready (e.g. unanswered dialog).
-            retryable = any(
-                hint in text.lower()
-                for hint in ("busy", "unavailable", "shell", "prompt")
-            ) and "timed out" not in text.lower() and "timeout" not in text.lower()
+            # Match the API error code: the message also echoes the command
+            # line (which contains ``--timeout``), so substring hints lie.
+            retryable = herdr_error_code(err) in HUB_SPAWN_RETRYABLE_ERROR_CODES
             if attempt >= attempts or not retryable:
                 break
             time.sleep(retry_sleep_s)
     raise RuntimeError(f"agent start {name} ({kind}) on {pane_id} failed: {last_err}")
+
+
+HUB_SPAWN_RETRYABLE_ERROR_CODES = frozenset({"agent_pane_busy", "agent_pane_unavailable"})
+
+
+def herdr_error_code(err: BaseException) -> str | None:
+    """Extract the API ``error.code`` from a failed herdr CLI call's message."""
+    text = str(err)
+    for match in re.finditer(r"\{.*\}", text, re.S):
+        try:
+            payload = json.loads(match.group(0))
+        except ValueError:
+            continue
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict) and isinstance(error.get("code"), str):
+            return error["code"]
+    found = re.search(r'"code"\s*:\s*"([a-z_]+)"', text)
+    return found.group(1) if found else None
 
 
 def parse_turn_spawn_reports(raw: str | int | None) -> int:
@@ -7152,7 +7351,18 @@ def run_turn_spawn(
 
     spawn_args = hub_spawn_agent_args(resolved_kind, agent_args)
     names = default_turn_init_names(reports + 1)
-    leader_name, report_names = names[0], names[1:]
+    try:
+        agents_by_name = list_server_agent_names(herdr, env=env)
+    except RuntimeError as err:
+        return _fail(f"turn-spawn: agent list failed: {err}", 1)
+    original_leader_agent = next(
+        (n for n, pid in agents_by_name.items() if pid == pane_id), None
+    )
+    # Agent names are unique across the whole server, so a second team (in
+    # another tab or workspace) must not reuse ``agent-a``…
+    taken = {n.lower() for n, pid in agents_by_name.items() if pid != pane_id}
+    agent_names = unique_agent_names(names, taken)
+    leader_name, report_names = agent_names[0], agent_names[1:]
     _log(
         f"turn-spawn: leader={leader_name} ({resolved_kind}) reports="
         f"{','.join(report_names)} args={' '.join(spawn_args) or '(none)'} "
@@ -7166,34 +7376,78 @@ def run_turn_spawn(
         return 0
 
     try:
+        original_leader_label = list_pane_labels_by_id(
+            herdr, [pane_id], env=env
+        ).get(pane_id)
+    except RuntimeError:
+        original_leader_label = None
+
+    def _rollback(reason: str) -> None:
+        """Close every pane this command added and restore the leader."""
+        _log(f"turn-spawn: rolling back ({reason})", error=True)
+        try:
+            current = list_current_tab_panes_visual(herdr, env=env)
+        except RuntimeError as err:
+            _log(f"turn-spawn: rollback could not list panes: {err}", error=True)
+            current = []
+        for pane in current:
+            pid = str(pane.get("pane_id") or "")
+            if not pid or pid == pane_id:
+                continue
+            try:
+                herdr_run(herdr, ["pane", "close", pid], env=env, allow_empty=True)
+                _log(f"turn-spawn: closed {pid}")
+            except RuntimeError as err:
+                _log(f"turn-spawn: could not close {pid}: {err}", error=True)
+        try:
+            herdr_run(
+                herdr,
+                ["pane", "rename", pane_id, original_leader_label or ""],
+                env=env,
+                allow_empty=True,
+            )
+        except RuntimeError:
+            pass
+        if original_leader_agent and original_leader_agent != leader_name:
+            try_agent_rename(herdr, pane_id, original_leader_agent, env=env)
+
+    try:
         split_tab_for_turn_init(herdr, root_pane_id, len(names), env=env)
         panes = list_current_tab_panes_visual(herdr, env=env)
         assignments = build_turn_init_assignments(panes, names)
     except (RuntimeError, ValueError) as err:
+        _rollback("split failed")
         return _fail(f"turn-spawn: split failed: {err}", 1)
     if assignments[0][0] != pane_id:
+        _rollback("leader moved")
         return _fail("turn-spawn: leader pane is not top-left after split; aborting", 1)
 
-    for pid, name in assignments:
+    for pid, label in assignments:
         try:
-            herdr_run(herdr, ["pane", "rename", pid, name], env=env, allow_empty=True)
+            herdr_run(herdr, ["pane", "rename", pid, label], env=env, allow_empty=True)
         except RuntimeError as err:
-            return _fail(f"turn-spawn: pane rename {pid} → {name}: {err}", 1)
-    try_agent_rename(herdr, pane_id, leader_name, env=env)
+            _rollback("pane rename failed")
+            return _fail(f"turn-spawn: pane rename {pid} → {label}: {err}", 1)
+    if original_leader_agent != leader_name:
+        try_agent_rename(herdr, pane_id, leader_name, env=env)
+    agent_name_by_pane = {
+        pid: agent_names[idx] for idx, (pid, _label) in enumerate(assignments)
+    }
 
     failures: list[str] = []
+    timed_out = False
     with ThreadPoolExecutor(max_workers=len(assignments) - 1) as pool:
         futures = {
             pool.submit(
                 start_report_agent,
                 herdr,
-                name=name,
+                name=agent_name_by_pane[pid],
                 kind=resolved_kind,
                 pane_id=pid,
                 agent_args=spawn_args,
                 env=env,
-            ): name
-            for pid, name in assignments[1:]
+            ): agent_name_by_pane[pid]
+            for pid, _label in assignments[1:]
         }
         for fut in as_completed(futures):
             name = futures[fut]
@@ -7202,21 +7456,23 @@ def run_turn_spawn(
                 _log(f"turn-spawn: started {name}")
             except RuntimeError as err:
                 failures.append(name)
+                if herdr_error_code(err) in (None, "timeout"):
+                    timed_out = True
                 _log(f"turn-spawn: {err}", error=True)
     if failures:
         # Roll back: close the panes this command created (and the agents
         # started in them) so the tab returns to the single leader pane.
-        for pid, name in assignments[1:]:
-            try:
-                herdr_run(herdr, ["pane", "close", pid], env=env, allow_empty=True)
-                _log(f"turn-spawn: closed {name} ({pid})")
-            except RuntimeError as err:
-                _log(f"turn-spawn: could not close {name} ({pid}): {err}", error=True)
+        _rollback("reports failed to start")
+        hint = (
+            " If the AI showed a first-run dialog, start it once by hand to "
+            "answer it, then retry."
+            if timed_out
+            else ""
+        )
         return _fail(
-            "turn-spawn: these reports did not become ready, so the hub was "
-            f"not started and the new panes were closed: "
-            f"{', '.join(sorted(failures))}. If the AI showed a first-run "
-            "dialog, start it once by hand to answer it, then retry",
+            "turn-spawn: these reports did not start, so the hub was not "
+            f"started and the new panes were closed: {', '.join(sorted(failures))}."
+            f"{hint} Details are in the log.",
             1,
         )
 
@@ -7225,6 +7481,7 @@ def run_turn_spawn(
             herdr, env=env
         )
     except RuntimeError as err:
+        _rollback("hub targets unresolved")
         return _fail(f"turn-spawn: {err}", 1)
     argv = build_turn_run_argv(
         leader=leader,
@@ -7236,16 +7493,60 @@ def run_turn_spawn(
         daemon=True,
     )
     _log("turn-spawn: starting hub: herdr-turns " + " ".join(argv))
+    try:
+        code = main(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+    except Exception as exc:  # noqa: BLE001 - report any launch failure
+        _log(f"turn-spawn: hub launch raised {type(exc).__name__}: {exc}", error=True)
+        code = 1
+    if code != 0:
+        _rollback("hub did not start")
+        return _fail(f"turn-spawn: hub did not start (exit {code})", code or 1)
     notify_herdr(
         herdr,
         "チームを起動しました",
         f"{resolved_kind} × {len(resolved_reports)} 名。ターン制を開始します",
         env=env,
     )
-    code = main(argv)
-    if code != 0:
-        return _fail(f"turn-spawn: hub did not start (exit {code})", code)
     return code
+
+
+def list_server_agent_names(
+    herdr: str,
+    *,
+    env: dict[str, str | None] | None = None,
+) -> dict[str, str]:
+    """Map every named agent on the server to its pane id."""
+    payload = herdr_json(herdr, ["agent", "list"], env=env)
+    agents = (
+        payload.get("result", {}).get("agents")
+        or payload.get("agents")
+        or []
+    )
+    out: dict[str, str] = {}
+    for agent in agents:
+        if not isinstance(agent, dict):
+            continue
+        name = agent.get("name")
+        if isinstance(name, str) and name.strip():
+            out[name.strip()] = str(agent.get("pane_id") or "").strip()
+    return out
+
+
+def unique_agent_names(names: list[str], taken: set[str]) -> list[str]:
+    """Suffix ``-2``, ``-3``… so no name collides with *taken* (lowercased)."""
+    used = set(taken)
+    out: list[str] = []
+    for name in names:
+        candidate = name
+        n = 2
+        while candidate.lower() in used:
+            candidate = f"{name}-{n}"
+            n += 1
+        used.add(candidate.lower())
+        out.append(candidate)
+    return out
 
 
 # --- /auto-yes: toggle watcher that confirms Yes/proceed prompts ------------
@@ -7271,15 +7572,24 @@ AUTO_YES_YN_RE = re.compile(
 
 # Confirmations that auto-yes must never approve (destructive / irreversible).
 AUTO_YES_DANGER_RE = re.compile(
-    r"(?i)("
-    r"\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|"
-    r"git\s+push\s+(?:\S+\s+)*(?:-f\b|--force)|"
-    r"git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|"
-    r"git\s+branch\s+-D\b|git\s+checkout\s+--\s+\.|"
-    r"\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|"
-    r"\bmkfs\b|\bdd\s+if=|\bshred\b|chmod\s+-R\s+777|"
-    r"--no-verify|\bsudo\b|kubectl\s+delete|terraform\s+(?:apply|destroy)"
+    # ``[^\S\n]`` keeps every pattern on one line so words from unrelated
+    # lines of the screen buffer cannot combine into a false match.
+    r"(?i:"
+    r"\brm(?:[^\S\n]+-{1,2}[a-z-]+)*[^\S\n]+-[a-z]*r[a-z]*\b|"
+    r"\brm(?:[^\S\n]+-{1,2}[a-z-]+)*[^\S\n]+--recursive\b|"
+    r"\brm(?:[^\S\n]+-{1,2}[a-z-]+)*[^\S\n]+-[a-z]*f[a-z]*\b|"
+    r"\bgit[^\S\n]+push\b[^\n]*?(?:[^\S\n]-f\b|--force|--delete\b|[^\S\n]-d\b|[^\S\n]\+\S|[^\S\n]:\S)|"
+    r"\bgit[^\S\n]+reset[^\S\n]+--hard\b|\bgit[^\S\n]+clean[^\S\n]+-[a-z]*f|"
+    r"\bgit[^\S\n]+(?:checkout[^\S\n]+--|restore)(?:[^\S\n]+\S+)*?[^\S\n]+\.(?:$|[^\S\n])|"
+    r"\bgit[^\S\n]+(?:stash[^\S\n]+(?:drop|clear)|filter-branch|rebase)\b|"
+    r"\bdrop[^\S\n]+(?:table|database|schema)\b|\btruncate[^\S\n]+table\b|"
+    r"\bdelete[^\S\n]+from\b|"
+    r"\bmkfs\b|\bdd[^\S\n]+if=|\bshred\b|\bchmod[^\S\n]+-R[^\S\n]+777\b|"
+    r"--no-verify\b|\bsudo[^\S\n]+\S|\bkubectl[^\S\n]+delete\b|"
+    r"\bterraform[^\S\n]+(?:apply|destroy)\b"
     r")"
+    # Case-sensitive: ``git branch -D`` force-deletes; ``-d`` is the safe form.
+    r"|\bgit[^\S\n]+branch[^\S\n]+(?:-D\b|--delete[^\S\n]+--force\b|-d[^\S\n]+-f\b)"
 )
 
 
@@ -7577,6 +7887,436 @@ def extract_auto_yes_argv(argv: list[str]) -> str | None:
 
 
 
+# ---------------------------------------------------------------------------
+# turn-dialog: two agents talk back and forth, addressed by pane name.
+# ---------------------------------------------------------------------------
+
+DIALOG_ROUNDS_MIN = 1
+DIALOG_ROUNDS_MAX = 20
+DIALOG_DEFAULT_TIMEOUT_MIN = 20
+DIALOG_INLINE_MAX_CHARS = 4000
+DIALOG_END_MARKER = "[END]"
+
+
+def extract_turn_dialog_argv(argv: list[str]) -> dict[str, Any] | None:
+    """Detect ``turn-dialog``; return parsed options or None.
+
+    ``turn-dialog --to NAME [--rounds N] --topic TEXT [--notes-dir DIR]
+    [--run-dir DIR] [--timeout-min M] [--daemon] [--dry-run]``
+    """
+    if not argv or argv[0] not in {"turn-dialog", "/turn-dialog"}:
+        return None
+    opts: dict[str, Any] = {
+        "to": "",
+        "rounds": "3",
+        "topic": "",
+        "notes_dir": None,
+        "run_dir": None,
+        "timeout_min": str(DIALOG_DEFAULT_TIMEOUT_MIN),
+        "daemon": False,
+        "dry_run": False,
+    }
+    items = list(argv[1:])
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item == "--daemon":
+            opts["daemon"] = True
+            i += 1
+            continue
+        if item in {"--dry-run", "-n"}:
+            opts["dry_run"] = True
+            i += 1
+            continue
+        matched = False
+        for flag, key in (
+            ("--to", "to"),
+            ("--rounds", "rounds"),
+            ("--topic", "topic"),
+            ("--notes-dir", "notes_dir"),
+            ("--run-dir", "run_dir"),
+            ("--timeout-min", "timeout_min"),
+        ):
+            if item == flag and i + 1 < len(items):
+                value = items[i + 1]
+                i += 2
+            elif item.startswith(flag + "="):
+                value = item.split("=", 1)[1]
+                i += 1
+            else:
+                continue
+            opts[key] = Path(value) if key in {"notes_dir", "run_dir"} else value
+            matched = True
+            break
+        if not matched:
+            # Bare words extend the topic so ``turn-dialog --to x hello there``
+            # works from a shell.
+            opts["topic"] = f"{opts['topic']} {item}".strip()
+            i += 1
+    return opts
+
+
+def resolve_pane_by_name(
+    herdr: str,
+    name: str,
+    *,
+    env: dict[str, str | None] | None = None,
+) -> str:
+    """Resolve a pane name (label), agent name, or pane ID to a pane ID."""
+    name = name.strip()
+    if not name:
+        raise RuntimeError("target pane name is empty")
+    payload = herdr_json(herdr, ["pane", "list"], env=env)
+    panes = payload.get("result", {}).get("panes") or payload.get("panes") or []
+    by_id = [p for p in panes if isinstance(p, dict) and p.get("pane_id") == name]
+    if by_id:
+        return name
+    by_label = [
+        str(p.get("pane_id"))
+        for p in panes
+        if isinstance(p, dict) and pane_display_label(p) == name
+    ]
+    if len(by_label) == 1:
+        return by_label[0]
+    if len(by_label) > 1:
+        raise RuntimeError(
+            f"pane name {name!r} is used by {len(by_label)} panes "
+            f"({', '.join(by_label)}); rename one of them"
+        )
+    agents = herdr_json(herdr, ["agent", "list"], env=env)
+    for agent in agents.get("result", {}).get("agents") or []:
+        if isinstance(agent, dict) and agent.get("name") == name:
+            return str(agent.get("pane_id"))
+    raise RuntimeError(f"no pane named {name!r}")
+
+
+def _dialog_pane_name(
+    herdr: str, pane_id: str, *, env: dict[str, str | None] | None = None
+) -> str:
+    labels = list_pane_labels_by_id(herdr, [pane_id], env=env)
+    return labels.get(pane_id) or pane_id
+
+
+def _dialog_require_agent(
+    herdr: str, pane_id: str, name: str, *, env: dict[str, str | None] | None = None
+) -> None:
+    agents = list_agents_by_pane(herdr, [pane_id], env=env)
+    kind = (agents.get(pane_id) or {}).get("agent")
+    if not (isinstance(kind, str) and kind.strip()):
+        raise RuntimeError(f"pane {name!r} ({pane_id}) has no running AI agent")
+
+
+def dialog_opening_prompt(
+    *, me: str, partner: str, topic: str, rounds: int, out_path: Path
+) -> str:
+    return (
+        f"[ペイン間対話 開始 / 全{rounds}往復]\n"
+        f"あなた（ペイン「{me}」）は、別ペインの AI「{partner}」と対話します。\n"
+        f"テーマ: {topic}\n\n"
+        f"「{partner}」への最初のメッセージを書き、ファイル {out_path} に保存してください。"
+        "そのファイルの内容がそのまま相手に届きます。\n"
+        f"対話を早めに終えたいときは、メッセージの先頭行に {DIALOG_END_MARKER} と書いてください。\n"
+        "保存したら、それ以上の作業はせずに待機してください。"
+    )
+
+
+def _dialog_message_block(text: str, path: Path) -> str:
+    if len(text) <= DIALOG_INLINE_MAX_CHARS:
+        return f"--- メッセージ（{path}）---\n{text}\n--- ここまで ---"
+    return f"メッセージが長いため、ファイル {path} を読んでください。"
+
+
+def dialog_relay_prompt(
+    *,
+    me: str,
+    partner: str,
+    topic: str,
+    round_no: int,
+    rounds: int,
+    message: str,
+    message_path: Path,
+    out_path: Path | None,
+) -> str:
+    head = (
+        f"[ペイン間対話 {round_no}/{rounds}往復] "
+        f"ペイン「{partner}」の AI からメッセージが届きました（テーマ: {topic}）。\n\n"
+        f"{_dialog_message_block(message, message_path)}\n\n"
+    )
+    if out_path is None:
+        return head + "これで対話は終了です。返信は不要です。内容を踏まえて次の作業に生かしてください。"
+    return head + (
+        f"「{partner}」への返信を書き、ファイル {out_path} に保存してください。"
+        "そのファイルの内容がそのまま相手に届きます。\n"
+        f"対話を終えたいときは、先頭行に {DIALOG_END_MARKER} と書いてください。\n"
+        f"（あなたはペイン「{me}」です。保存したら、それ以上の作業はせずに待機してください）"
+    )
+
+
+def _dialog_read_message(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _dialog_wants_end(message: str) -> bool:
+    first = message.lstrip().splitlines()[0] if message.strip() else ""
+    return DIALOG_END_MARKER in first
+
+
+def _dialog_ask(
+    herdr: str,
+    pane_id: str,
+    prompt: str,
+    out_path: Path | None,
+    *,
+    timeout_ms: int,
+    env: dict[str, str | None] | None = None,
+) -> str:
+    """Prompt one side and return what it wrote to *out_path* ('' if none)."""
+    prompt_and_wait(herdr, pane_id, prompt, timeout_ms=timeout_ms, env=env)
+    if out_path is None:
+        return ""
+    message = _dialog_read_message(out_path)
+    if message:
+        return message
+    # One reminder: agents sometimes answer on screen instead of in the file.
+    prompt_and_wait(
+        herdr,
+        pane_id,
+        f"返信がファイル {out_path} に保存されていません。"
+        "画面に書いた返信の内容を、そのファイルに保存してください。",
+        timeout_ms=timeout_ms,
+        env=env,
+    )
+    return _dialog_read_message(out_path)
+
+
+def run_pane_dialog(
+    *,
+    herdr: str,
+    source_pane: str,
+    target_pane: str,
+    source_name: str,
+    target_name: str,
+    topic: str,
+    rounds: int,
+    run_dir: Path,
+    timeout_ms: int,
+    env: dict[str, str | None] | None = None,
+) -> int:
+    """Drive the conversation; return 0 on completion, 1 on failure."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    transcript = run_dir / "transcript.md"
+    with transcript.open("w", encoding="utf-8") as fh:
+        fh.write(
+            f"# ペイン間対話: {source_name} ⇄ {target_name}\n\n"
+            f"- テーマ: {topic}\n- 往復数: {rounds}\n\n"
+        )
+
+    def record(speaker: str, message: str) -> None:
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(f"## {speaker}\n\n{message}\n\n")
+
+    seq = 0
+
+    def next_path(speaker_slug: str) -> Path:
+        nonlocal seq
+        seq += 1
+        return run_dir / f"{seq:02d}-{speaker_slug}.md"
+
+    sides = {
+        "a": (source_pane, source_name),
+        "b": (target_pane, target_name),
+    }
+    previous = install_hub_stop_handler()
+    try:
+        path = next_path("a")
+        message = _dialog_ask(
+            herdr,
+            source_pane,
+            dialog_opening_prompt(
+                me=source_name,
+                partner=target_name,
+                topic=topic,
+                rounds=rounds,
+                out_path=path,
+            ),
+            path,
+            timeout_ms=timeout_ms,
+            env=env,
+        )
+        if not message:
+            raise RuntimeError(f"{source_name} did not write {path}")
+        record(source_name, message)
+        speaker = "a"
+        for round_no in range(1, rounds + 1):
+            for _half in range(2):
+                listener = "b" if speaker == "a" else "a"
+                listener_pane, listener_name = sides[listener]
+                _speaker_pane, speaker_name = sides[speaker]
+                ended = _dialog_wants_end(message)
+                last = ended or (round_no == rounds and listener == "a")
+                out_path = None if last else next_path(listener)
+                reply = _dialog_ask(
+                    herdr,
+                    listener_pane,
+                    dialog_relay_prompt(
+                        me=listener_name,
+                        partner=speaker_name,
+                        topic=topic,
+                        round_no=round_no,
+                        rounds=rounds,
+                        message=message,
+                        message_path=path,
+                        out_path=out_path,
+                    ),
+                    out_path,
+                    timeout_ms=timeout_ms,
+                    env=env,
+                )
+                if last:
+                    return 0
+                if not reply:
+                    raise RuntimeError(f"{listener_name} did not write {out_path}")
+                assert out_path is not None
+                record(listener_name, reply)
+                message, path, speaker = reply, out_path, listener
+        return 0
+    finally:
+        restore_hub_stop_handler(previous)
+
+
+def run_turn_dialog(*, herdr: str, opts: dict[str, Any]) -> int:
+    env: dict[str, str | None] | None = None
+    source_pane = os.environ.get("HERDR_PANE_ID", "").strip()
+
+    def fail(message: str, code: int = 2) -> int:
+        print(f"turn-dialog: {message}", file=sys.stderr)
+        notify_herdr(herdr, "ペイン間対話を開始できません", message, env=env)
+        return code
+
+    if not source_pane:
+        return fail("HERDR_PANE_ID is not set (run from a herdr pane)")
+    topic = str(opts.get("topic") or "").strip()
+    if not topic:
+        return fail("--topic is required")
+    try:
+        rounds = int(str(opts.get("rounds") or "").strip())
+    except ValueError:
+        return fail(f"rounds must be {DIALOG_ROUNDS_MIN}-{DIALOG_ROUNDS_MAX}")
+    if not DIALOG_ROUNDS_MIN <= rounds <= DIALOG_ROUNDS_MAX:
+        return fail(f"rounds must be {DIALOG_ROUNDS_MIN}-{DIALOG_ROUNDS_MAX}")
+    try:
+        timeout_min = float(str(opts.get("timeout_min")))
+    except ValueError:
+        return fail("--timeout-min must be a number")
+    try:
+        target_pane = resolve_pane_by_name(herdr, str(opts.get("to") or ""), env=env)
+        if target_pane == source_pane:
+            return fail("target must be another pane")
+        source_name = _dialog_pane_name(herdr, source_pane, env=env)
+        target_name = _dialog_pane_name(herdr, target_pane, env=env)
+        _dialog_require_agent(herdr, source_pane, source_name, env=env)
+        _dialog_require_agent(herdr, target_pane, target_name, env=env)
+    except RuntimeError as err:
+        return fail(str(err))
+
+    run_dir = opts.get("run_dir")
+    if run_dir is None:
+        notes_dir = opts.get("notes_dir") or Path.cwd() / "dialog-notes"
+        run_dir = Path(notes_dir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_dir)
+
+    if opts.get("dry_run"):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "source": source_pane,
+                    "target": target_pane,
+                    "source_name": source_name,
+                    "target_name": target_name,
+                    "rounds": rounds,
+                    "run_dir": str(run_dir),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if opts.get("daemon"):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_path = run_dir / "dialog.log"
+        child = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "turn-dialog",
+            f"--to={target_pane}",
+            "--rounds",
+            str(rounds),
+            f"--topic={topic}",
+            f"--run-dir={run_dir}",
+            f"--timeout-min={timeout_min}",
+        ]
+        with open(log_path, "a", encoding="utf-8") as log_f:
+            proc = subprocess.Popen(
+                child,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                env=os.environ.copy(),
+            )
+        print(
+            json.dumps(
+                {"ok": True, "pid": proc.pid, "log": str(log_path), "run_dir": str(run_dir)},
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    notify_herdr(
+        herdr,
+        f"ペイン間対話を開始: {source_name} ⇄ {target_name}",
+        f"{rounds} 往復 / 記録: {run_dir / 'transcript.md'} / 停止: kill {os.getpid()}",
+        env=env,
+    )
+    try:
+        run_pane_dialog(
+            herdr=herdr,
+            source_pane=source_pane,
+            target_pane=target_pane,
+            source_name=source_name,
+            target_name=target_name,
+            topic=topic,
+            rounds=rounds,
+            run_dir=run_dir,
+            timeout_ms=int(timeout_min * 60_000),
+            env=env,
+        )
+    except HubStopRequested:
+        notify_herdr(herdr, "ペイン間対話を停止しました", str(run_dir / "transcript.md"), env=env)
+        return 1
+    except (RuntimeError, TimeoutError) as err:
+        print(f"turn-dialog: {err}", file=sys.stderr, flush=True)
+        notify_herdr(
+            herdr,
+            "ペイン間対話が失敗しました",
+            f"{err} / ログ: {run_dir / 'dialog.log'}",
+            env=env,
+        )
+        return 1
+    notify_herdr(
+        herdr,
+        f"ペイン間対話が終了: {source_name} ⇄ {target_name}",
+        f"記録: {run_dir / 'transcript.md'}",
+        env=env,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # When argv is provided (tests), temporarily replace sys.argv for --daemon.
     restore_argv = False
@@ -7630,6 +8370,10 @@ def main(argv: list[str] | None = None) -> int:
             elif item.startswith("--notes-dir="):
                 stop_notes = Path(item.split("=", 1)[1])
         return run_turn_stop(herdr=herdr, notes_dir=stop_notes)
+
+    turn_dialog = extract_turn_dialog_argv(raw_argv)
+    if turn_dialog is not None:
+        return run_turn_dialog(herdr=herdr, opts=turn_dialog)
 
     turn_spawn = extract_turn_spawn_argv(raw_argv)
     if turn_spawn is not None:

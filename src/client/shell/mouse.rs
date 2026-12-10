@@ -307,7 +307,10 @@ impl ClientShellState {
             return false;
         };
         let Some(metrics) = self.selection_scroll_metrics(&hit) else {
-            return false;
+            // A Shift+drag selection in a mouse-reporting app (no Herdr
+            // scrollback): forwarding the wheel would scroll the app under a
+            // selection fixed to screen cells, so swallow it until release.
+            return hit.mouse_reporting;
         };
         let offset_from_bottom = match mouse.kind {
             MouseEventKind::ScrollUp => metrics

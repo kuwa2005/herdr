@@ -1326,3 +1326,41 @@ fn shift_drag_selection_override_can_be_disabled() {
     ));
     assert!(state.selection.is_none());
 }
+
+#[test]
+fn wheel_during_shift_selection_is_not_forwarded_to_the_application() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    let mut pane_surface = surface();
+    pane_surface.panes[0].mouse_reporting = true;
+    state.set_pane_surface(pane_surface);
+    state.compose(106, 20).expect("composed frame");
+    let pane = state.hits.panes[0].clone();
+
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pane.inner_rect.x + 1,
+        row: pane.inner_rect.y,
+        modifiers: KeyModifiers::SHIFT,
+    })]);
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: pane.inner_rect.x + 4,
+        row: pane.inner_rect.y + 1,
+        modifiers: KeyModifiers::SHIFT,
+    })]);
+    let wheel = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: pane.inner_rect.x + 4,
+        row: pane.inner_rect.y + 1,
+        modifiers: KeyModifiers::SHIFT,
+    })]);
+    assert!(
+        !wheel
+            .requests
+            .iter()
+            .any(|request| matches!(request, ClientMessage::ClientShellPaneInput { .. })),
+        "wheel during a shift selection must not reach the pane application"
+    );
+    assert!(state.selection.is_some());
+}

@@ -3477,8 +3477,21 @@ class TurnRunTests(unittest.TestCase):
         self.assertIn("--participant", argv)
         self.assertIn("a", argv)
         self.assertIn("--daemon", argv)
-        self.assertIn("--goal", argv)
-        self.assertIn("g", argv)
+        self.assertIn("--goal=g", argv)
+
+    def test_build_turn_run_argv_goal_with_leading_dash_parses(self) -> None:
+        argv = turns.build_turn_run_argv(
+            leader="boss",
+            reports=["a"],
+            turns=1,
+            goal="--dry-run",
+            workdir=Path("/repo"),
+            notes_dir=Path("/notes"),
+            daemon=False,
+        )
+        parsed = turns.build_parser().parse_args(argv)
+        self.assertEqual(parsed.goal, "--dry-run")
+        self.assertFalse(parsed.dry_run)
 
     def test_hub_target_name_prefers_agent_then_label(self) -> None:
         self.assertEqual(
@@ -4269,7 +4282,12 @@ class TurnSpawnTests(unittest.TestCase):
 
     def test_start_report_agent_retries_busy_shell_only(self) -> None:
         calls: list[list[str]] = []
-        outcomes = [RuntimeError("target_busy: pane busy"), None]
+        busy = RuntimeError(
+            "`herdr agent start agent-a --kind claude --pane p2 --timeout 300000` "
+            'exited 1: {"error":{"code":"agent_pane_busy","message":"pane p2 is '
+            'not an available shell"},"id":"x"}'
+        )
+        outcomes = [busy, None]
 
         def fake_json(herdr, cmd, env=None):
             calls.append(cmd)
@@ -4290,7 +4308,12 @@ class TurnSpawnTests(unittest.TestCase):
         )
         self.assertIn("--timeout", calls[0])
         with mock.patch.object(
-            turns, "herdr_json", side_effect=RuntimeError("timed out waiting")
+            turns,
+            "herdr_json",
+            side_effect=RuntimeError(
+                "`herdr agent start agent-a --timeout 300000` exited 1: "
+                '{"error":{"code":"agent_name_taken","message":"taken"}}'
+            ),
         ) as hj, mock.patch.object(turns.time, "sleep"):
             with self.assertRaises(RuntimeError):
                 turns.start_report_agent(
@@ -4298,7 +4321,15 @@ class TurnSpawnTests(unittest.TestCase):
                 )
             self.assertEqual(hj.call_count, 1)
 
-    def _run_spawn(self, *, start_side_effect=None, agent_kind="claude", panes_before=1):
+    def _run_spawn(
+        self,
+        *,
+        start_side_effect=None,
+        agent_kind="claude",
+        panes_before=1,
+        server_agents=None,
+        main_code=0,
+    ):
         layouts = [
             [{"pane_id": f"p{i}", "rect": {"x": 0, "y": i}} for i in range(1, panes_before + 1)],
             [
@@ -4319,7 +4350,15 @@ class TurnSpawnTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"HERDR_PANE_ID": "p1"}
         ), mock.patch.object(
-            turns, "list_current_tab_panes_visual", side_effect=lambda *a, **k: layouts.pop(0)
+            turns,
+            "list_current_tab_panes_visual",
+            side_effect=lambda *a, **k: layouts.pop(0) if len(layouts) > 1 else layouts[0],
+        ), mock.patch.object(
+            turns,
+            "list_server_agent_names",
+            return_value=server_agents if server_agents is not None else {"x": "p1"},
+        ), mock.patch.object(
+            turns, "list_pane_labels_by_id", return_value={}
         ), mock.patch.object(
             turns, "list_agents_by_pane", return_value=agents
         ), mock.patch.object(turns, "split_tab_for_turn_init") as split, \
@@ -4329,7 +4368,7 @@ class TurnSpawnTests(unittest.TestCase):
                 mock.patch.object(
                     turns, "resolve_hub_targets_from_current_tab",
                     return_value=("boss", ["agent-a", "agent-b", "agent-c"]),
-                ), mock.patch.object(turns, "main", return_value=0) as main, \
+                ), mock.patch.object(turns, "main", return_value=main_code) as main, \
                 mock.patch.object(turns, "notify_herdr") as notify:
             code = turns.run_turn_spawn(
                 herdr="herdr", spec_raw='2,"goal"', reports_raw="3",
@@ -4376,6 +4415,34 @@ class TurnSpawnTests(unittest.TestCase):
             self.last_notify.call_args[0][1], "ターン制を開始できませんでした"
         )
 
+    def test_run_turn_spawn_avoids_agent_names_taken_elsewhere(self) -> None:
+        code, _split, _run, rename, started, _main, _log = self._run_spawn(
+            server_agents={"x": "p1", "boss": "p9", "agent-a": "p8"}
+        )
+        self.assertEqual(code, 0)
+        rename.assert_called_once_with("herdr", "p1", "boss-2", env=None)
+        self.assertEqual(
+            sorted(name for name, *_ in started), ["agent-a-2", "agent-b", "agent-c"]
+        )
+
+    def test_run_turn_spawn_rolls_back_when_hub_fails(self) -> None:
+        code, _split, run, _rename, _started, main, _log = self._run_spawn(main_code=2)
+        self.assertEqual(code, 2)
+        main.assert_called_once()
+        closed = [c[0][1][2] for c in run.call_args_list if c[0][1][:2] == ["pane", "close"]]
+        self.assertEqual(closed, ["p2", "p3", "p4"])
+
+    def test_unique_agent_names(self) -> None:
+        self.assertEqual(
+            turns.unique_agent_names(["boss", "agent-a"], {"boss", "boss-2"}),
+            ["boss-3", "agent-a"],
+        )
+
+    def test_herdr_error_code(self) -> None:
+        err = RuntimeError('`x --timeout 1` exited 1: {"error":{"code":"agent_pane_busy"}}')
+        self.assertEqual(turns.herdr_error_code(err), "agent_pane_busy")
+        self.assertIsNone(turns.herdr_error_code(RuntimeError("boom")))
+
     def test_run_turn_spawn_requires_agent_and_single_pane(self) -> None:
         code, split, *_rest, log = self._run_spawn(agent_kind=None)
         self.assertEqual(code, 2)
@@ -4387,6 +4454,11 @@ class TurnSpawnTests(unittest.TestCase):
 
 
 class HubStopAndSnapshotTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {"HERDR_PANE_ID": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
     def test_turn_stop_signals_recorded_runner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             notes = Path(tmp)
@@ -4465,5 +4537,216 @@ class HubStopAndSnapshotTests(unittest.TestCase):
             self.assertIsNone(turns.create_reader_snapshot(Path(tmp), "x"))
 
 
+class PaneDialogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._pane = os.environ.pop("HERDR_PANE_ID", None)
+
+    def tearDown(self) -> None:
+        if self._pane is not None:
+            os.environ["HERDR_PANE_ID"] = self._pane
+
+    def test_extract_argv(self) -> None:
+        self.assertIsNone(turns.extract_turn_dialog_argv(["turn-run", "x"]))
+        opts = turns.extract_turn_dialog_argv(
+            ["turn-dialog", "--to=reviewer", "--rounds", "4", "--topic=-x, y", "--daemon"]
+        )
+        self.assertEqual(opts["to"], "reviewer")
+        self.assertEqual(opts["rounds"], "4")
+        self.assertEqual(opts["topic"], "-x, y")
+        self.assertTrue(opts["daemon"])
+        bare = turns.extract_turn_dialog_argv(["turn-dialog", "--to", "a", "hello", "there"])
+        self.assertEqual(bare["topic"], "hello there")
+
+    def _panes(self, panes, agents=()):
+        def fake(herdr, args, env=None):
+            if args[:2] == ["pane", "list"]:
+                return {"result": {"panes": panes}}
+            if args[:2] == ["agent", "list"]:
+                return {"result": {"agents": list(agents)}}
+            raise AssertionError(args)
+
+        return mock.patch.object(turns, "herdr_json", side_effect=fake)
+
+    def test_resolve_pane_by_name(self) -> None:
+        panes = [
+            {"pane_id": "w1:p1", "label": "boss"},
+            {"pane_id": "w1:p2", "label": "dup"},
+            {"pane_id": "w1:p3", "label": "dup"},
+            {"pane_id": "w1:p4"},
+        ]
+        agents = [{"pane_id": "w1:p4", "name": "coder", "agent": "claude"}]
+        with self._panes(panes, agents):
+            self.assertEqual(turns.resolve_pane_by_name("h", "boss"), "w1:p1")
+            self.assertEqual(turns.resolve_pane_by_name("h", "w1:p2"), "w1:p2")
+            self.assertEqual(turns.resolve_pane_by_name("h", "coder"), "w1:p4")
+            with self.assertRaisesRegex(RuntimeError, "2 panes"):
+                turns.resolve_pane_by_name("h", "dup")
+            with self.assertRaisesRegex(RuntimeError, "no pane named"):
+                turns.resolve_pane_by_name("h", "ghost")
+
+    def _drive(self, rounds, replies):
+        """Run the dialog with agents that write *replies* in order."""
+        calls = []
+        replies = list(replies)
+
+        def fake_prompt(herdr, pane, text, timeout_ms, env=None):
+            calls.append((pane, text))
+            marker = "ファイル "
+            if "に保存してください" in text and marker in text and replies:
+                path = text.split(marker, 1)[1].split(" ", 1)[0]
+                Path(path).write_text(replies.pop(0), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            with mock.patch.object(turns, "prompt_and_wait", side_effect=fake_prompt):
+                code = turns.run_pane_dialog(
+                    herdr="h",
+                    source_pane="w1:p1",
+                    target_pane="w1:p2",
+                    source_name="boss",
+                    target_name="reviewer",
+                    topic="design",
+                    rounds=rounds,
+                    run_dir=run_dir,
+                    timeout_ms=1000,
+                )
+            transcript = (run_dir / "transcript.md").read_text(encoding="utf-8")
+        return code, calls, transcript
+
+    def test_two_rounds_alternate_and_finish_on_source(self) -> None:
+        code, calls, transcript = self._drive(2, ["A1", "B1", "A2", "B2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [pane for pane, _ in calls], ["w1:p1", "w1:p2", "w1:p1", "w1:p2", "w1:p1"]
+        )
+        self.assertIn("A1", calls[1][1])
+        self.assertIn("B2", calls[4][1])
+        self.assertIn("返信は不要", calls[4][1])
+        for text in ("A1", "B1", "A2", "B2"):
+            self.assertIn(text, transcript)
+
+    def test_end_marker_stops_early(self) -> None:
+        code, calls, _ = self._drive(5, ["A1", "[END] done"])
+        self.assertEqual(code, 0)
+        self.assertEqual([pane for pane, _ in calls], ["w1:p1", "w1:p2", "w1:p1"])
+        self.assertIn("返信は不要", calls[2][1])
+
+    def test_missing_reply_file_fails_after_one_reminder(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "reviewer did not write"):
+            self._drive(1, ["A1"])
+
+    def test_run_turn_dialog_rejects_self_and_non_agent(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": "w1:p1", "label": "boss"}, {"pane_id": "w1:p2", "label": "sh"}]
+        agents = [{"pane_id": "w1:p1", "agent": "claude"}]
+        base = {"rounds": "2", "topic": "t", "timeout_min": "1", "dry_run": True}
+        with self._panes(panes, agents), mock.patch.object(turns, "notify_herdr") as note:
+            self.assertEqual(turns.run_turn_dialog(herdr="h", opts={**base, "to": "boss"}), 2)
+            self.assertEqual(turns.run_turn_dialog(herdr="h", opts={**base, "to": "sh"}), 2)
+            self.assertEqual(
+                turns.run_turn_dialog(herdr="h", opts={**base, "to": "boss", "rounds": "21"}), 2
+            )
+            self.assertEqual(note.call_count, 3)
+        agents.append({"pane_id": "w1:p2", "agent": "codex"})
+        with self._panes(panes, agents), mock.patch.object(turns, "notify_herdr"):
+            self.assertEqual(turns.run_turn_dialog(herdr="h", opts={**base, "to": "sh"}), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixRegressionTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {"HERDR_PANE_ID": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+    def test_status_with_trailing_prose_is_honored(self) -> None:
+        for text, want in [
+            ("STATUS: DONE — goal met", "DONE"),
+            ("**STATUS:** DONE.", "DONE"),
+            ("STATUS: ESCALATE (need owner)", "ESCALATE"),
+        ]:
+            directive = turns.parse_leader_directive(text, known_agents=["agent-a"])
+            self.assertEqual(directive.status, want, text)
+        template = turns.parse_leader_directive(
+            "STATUS: CONTINUE | DONE | STOP", known_agents=["agent-a"]
+        )
+        self.assertEqual(template.status, "CONTINUE")
+
+    def test_code_review_role_is_read(self) -> None:
+        self.assertEqual(turns.resolve_hub_assignment_mode("code review"), "read")
+        spec = turns.lookup_hub_role("レビュー (QA.REVIEW)")
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec.key, "qa.review")
+
+    def test_auto_yes_danger_patterns(self) -> None:
+        for text in [
+            "rm -r -f x", "rm --recursive --force x", "git push origin +main",
+            "git push --delete origin b", "DELETE FROM users", "git restore .",
+            "git branch -D x",
+        ]:
+            self.assertIsNotNone(turns.auto_yes_dangerous_match(text), text)
+        for text in ["git branch -d merged", "sudo\nfoo", "git push origin main\n-f"]:
+            self.assertIsNone(turns.auto_yes_dangerous_match(text), text)
+
+    def test_agent_read_text_keeps_bottom_of_screen(self) -> None:
+        screen = "\n".join(f"line {i}" for i in range(2000)) + "\nSTATUS: DONE"
+        completed = mock.Mock(returncode=0, stdout=screen, stderr="")
+        with mock.patch.object(turns.subprocess, "run", return_value=completed):
+            text = turns.agent_read_text("herdr", "boss", max_chars=500)
+        self.assertTrue(text.rstrip().endswith("STATUS: DONE"))
+
+    def test_stop_handler_only_sets_flag(self) -> None:
+        previous = turns.install_hub_stop_handler()
+        try:
+            handler = turns.signal.getsignal(turns.signal.SIGTERM)
+            handler(turns.signal.SIGTERM, None)  # must not raise
+            self.assertTrue(turns._HUB_STOP.is_set())
+        finally:
+            turns._HUB_STOP.clear()
+            turns.restore_hub_stop_handler(previous)
+
+    def test_pid_check_ignores_unrelated_command_lines(self) -> None:
+        with mock.patch.object(turns, "_pid_is_running", return_value=True):
+            with mock.patch.object(
+                turns, "_pid_command_args",
+                return_value=["less", "herdr-turns-notes/TURN1.md"],
+            ):
+                self.assertFalse(turns._pid_runs_turns_runner(42))
+            with mock.patch.object(
+                turns, "_pid_command_args",
+                return_value=["/usr/bin/python3", "/x/herdr_agent_turns.py", "--daemon"],
+            ):
+                self.assertTrue(turns._pid_runs_turns_runner(42))
+            with mock.patch.object(turns, "_pid_command_args", return_value=None):
+                self.assertFalse(turns._pid_runs_turns_runner(42))
+
+    def test_write_hub_pid_refuses_second_live_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            (notes / turns.HUB_PID_NAME).write_text('{"pid": 999999}', encoding="utf-8")
+            with mock.patch.object(turns, "_pid_runs_turns_runner", return_value=True):
+                with self.assertRaises(RuntimeError):
+                    turns.write_hub_pid(notes, leader="boss")
+            with mock.patch.object(turns, "_pid_runs_turns_runner", return_value=False):
+                turns.write_hub_pid(notes, leader="boss")
+
+    def test_turn_stop_finds_hub_via_pane_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            turns.tempfile, "gettempdir", return_value=tmp
+        ), mock.patch.object(turns, "notify_herdr"):
+            hub_notes = Path(tmp) / "repo" / "hub-notes"
+            hub_notes.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
+                turns.write_hub_pid(hub_notes, leader="boss")
+                elsewhere = Path(tmp) / "repo" / "sub" / "hub-notes"
+                with mock.patch.object(turns, "_pid_runs_turns_runner", return_value=True), \
+                        mock.patch.object(turns.os, "kill") as kill:
+                    self.assertEqual(
+                        turns.run_turn_stop(herdr="herdr", notes_dir=elsewhere), 0
+                    )
+                kill.assert_called_once_with(os.getpid(), turns.signal.SIGTERM)
+                turns.clear_hub_pid(hub_notes)
+                self.assertFalse(turns.hub_registry_path("w1:p1").exists())

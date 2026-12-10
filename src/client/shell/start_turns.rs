@@ -8,6 +8,9 @@ pub(super) const START_TURNS_MAX: u32 = 10;
 pub(super) const SPAWN_REPORTS_DEFAULT: u32 = 3;
 pub(super) const SPAWN_REPORTS_MIN: u32 = 1;
 pub(super) const SPAWN_REPORTS_MAX: u32 = 7;
+pub(super) const DIALOG_ROUNDS_DEFAULT: u32 = 3;
+pub(super) const DIALOG_ROUNDS_MIN: u32 = 1;
+pub(super) const DIALOG_ROUNDS_MAX: u32 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StartTurnsLaunch {
@@ -42,6 +45,90 @@ pub(super) fn validate_spawn_reports(reports: &str) -> Result<u32, String> {
         return Err(message());
     }
     Ok(parsed)
+}
+
+/// Validate the pane-dialog form (on-screen order: topic, rounds, target).
+pub(super) fn validate_dialog_form(
+    topic: &str,
+    rounds: &str,
+    target: &str,
+    own_label: Option<&str>,
+) -> Result<(String, u32, String), String> {
+    let topic = topic.trim();
+    if topic.is_empty() {
+        return Err("topic is required".into());
+    }
+    let message = || format!("rounds must be {DIALOG_ROUNDS_MIN}-{DIALOG_ROUNDS_MAX}");
+    let rounds: u32 = rounds.trim().parse().map_err(|_| message())?;
+    if !(DIALOG_ROUNDS_MIN..=DIALOG_ROUNDS_MAX).contains(&rounds) {
+        return Err(message());
+    }
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("target pane name is required".into());
+    }
+    if own_label == Some(target) {
+        return Err("target must be another pane".into());
+    }
+    Ok((topic.to_owned(), rounds, target.to_owned()))
+}
+
+/// Build ``herdr-turns turn-dialog --to NAME --rounds N --topic=...``.
+pub(super) fn build_pane_dialog_launch(
+    pane_id: &str,
+    workdir: &Path,
+    topic: &str,
+    rounds: u32,
+    target: &str,
+    program: &str,
+) -> StartTurnsLaunch {
+    StartTurnsLaunch {
+        program: program.to_owned(),
+        args: vec![
+            "turn-dialog".into(),
+            format!("--to={target}"),
+            "--rounds".into(),
+            rounds.to_string(),
+            format!("--topic={topic}"),
+            "--notes-dir".into(),
+            workdir.join("dialog-notes").display().to_string(),
+            "--daemon".into(),
+        ],
+        env: vec![
+            ("HERDR_ENV".into(), "1".into()),
+            ("HERDR_PANE_ID".into(), pane_id.to_owned()),
+        ],
+        workdir: workdir.to_path_buf(),
+    }
+}
+
+/// Pick a sensible default dialog partner: another agent pane in the same
+/// tab, then any other pane in the tab, then any other agent pane.
+pub(super) fn default_dialog_target(
+    snapshot: &crate::protocol::ClientShellSnapshot,
+    pane_id: &str,
+) -> Option<String> {
+    let me = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+    let is_agent = |id: &str| {
+        snapshot.agents.iter().any(|agent| {
+            agent.pane_id == id
+                && agent
+                    .agent
+                    .as_deref()
+                    .is_some_and(|kind| !kind.trim().is_empty())
+        })
+    };
+    let others = || {
+        snapshot
+            .panes
+            .iter()
+            .filter(move |pane| pane.pane_id != pane_id && pane.label.is_some())
+    };
+    others()
+        .find(|pane| pane.tab_id == me.tab_id && is_agent(&pane.pane_id))
+        .or_else(|| others().find(|pane| pane.tab_id == me.tab_id))
+        .or_else(|| others().find(|pane| is_agent(&pane.pane_id)))
+        .and_then(|pane| pane.label.clone())
 }
 
 pub(super) fn build_start_turns_launch(
@@ -167,9 +254,10 @@ pub(super) fn next_start_turns_field(
 ) -> ClientStartTurnsField {
     match (field, mode) {
         (ClientStartTurnsField::Goal, _) => ClientStartTurnsField::Turns,
-        (ClientStartTurnsField::Turns, ClientStartTurnsMode::Spawn) => {
-            ClientStartTurnsField::Reports
-        }
+        (
+            ClientStartTurnsField::Turns,
+            ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog,
+        ) => ClientStartTurnsField::Reports,
         (ClientStartTurnsField::Turns, _) | (ClientStartTurnsField::Reports, _) => {
             ClientStartTurnsField::Goal
         }
@@ -197,10 +285,15 @@ fn spawn_start_turns_launch(launch: &StartTurnsLaunch) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command
+    let mut child = command
         .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("failed to start {}: {err}", launch.program))
+        .map_err(|err| format!("failed to start {}: {err}", launch.program))?;
+    // Reap the launcher when it exits so it does not linger as a zombie for
+    // the client's lifetime (turn-spawn / turn-stop exit quickly).
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn pane_workdir(state: &ClientShellState, pane_id: &str) -> String {
@@ -242,6 +335,15 @@ impl ClientShellState {
         let default_turns = match mode {
             ClientStartTurnsMode::FromHere => START_TURNS_DEFAULT,
             ClientStartTurnsMode::LeaderHub | ClientStartTurnsMode::Spawn => 3,
+            ClientStartTurnsMode::Dialog => DIALOG_ROUNDS_DEFAULT,
+        };
+        let third = if mode == ClientStartTurnsMode::Dialog {
+            self.snapshot
+                .as_deref()
+                .and_then(|snapshot| default_dialog_target(snapshot, &pane_id))
+                .unwrap_or_default()
+        } else {
+            SPAWN_REPORTS_DEFAULT.to_string()
         };
         self.overlay = Some(ClientShellOverlay::StartTurns(ClientStartTurnsOverlay {
             pane_id,
@@ -249,7 +351,7 @@ impl ClientShellState {
             mode,
             goal: TextEditor::default(),
             turns: TextEditor::new(&default_turns.to_string(), true),
-            reports: TextEditor::new(&SPAWN_REPORTS_DEFAULT.to_string(), true),
+            reports: TextEditor::new(&third, true),
             focused: ClientStartTurnsField::Goal,
             error: None,
             starting: false,
@@ -354,7 +456,10 @@ impl ClientShellState {
         if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
             if !start.starting
                 && (field != ClientStartTurnsField::Reports
-                    || start.mode == ClientStartTurnsMode::Spawn)
+                    || matches!(
+                        start.mode,
+                        ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog
+                    ))
             {
                 start.focused = field;
             }
@@ -373,6 +478,45 @@ impl ClientShellState {
         let pane_id = start.pane_id.clone();
         let workdir = PathBuf::from(&start.workdir);
         let mode = start.mode;
+        if mode == ClientStartTurnsMode::Dialog {
+            let target = start.reports.to_string();
+            let own_label = self
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.panes.iter().find(|pane| pane.pane_id == pane_id))
+                .and_then(|pane| pane.label.clone());
+            let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
+                return;
+            };
+            let (topic, rounds, target) =
+                match validate_dialog_form(&goal, &turns, &target, own_label.as_deref()) {
+                    Ok(valid) => valid,
+                    Err(error) => {
+                        start.error = Some(error);
+                        outcome.repaint = true;
+                        return;
+                    }
+                };
+            let launch = build_pane_dialog_launch(
+                &pane_id,
+                &workdir,
+                &topic,
+                rounds,
+                &target,
+                "herdr-turns",
+            );
+            self.launch_start_turns(&launch, outcome);
+            return;
+        }
+        // Validate in on-screen order: goal, turns, then reports.
+        let (goal, turns) = match validate_start_turns_form(&goal, &turns) {
+            Ok(valid) => valid,
+            Err(error) => {
+                start.error = Some(error);
+                outcome.repaint = true;
+                return;
+            }
+        };
         let reports = if mode == ClientStartTurnsMode::Spawn {
             match validate_spawn_reports(&start.reports.to_string()) {
                 Ok(reports) => reports,
@@ -385,43 +529,38 @@ impl ClientShellState {
         } else {
             SPAWN_REPORTS_DEFAULT
         };
-        match validate_start_turns_form(&goal, &turns) {
-            Ok((goal, turns)) => {
-                let launch = match mode {
-                    ClientStartTurnsMode::FromHere => {
-                        build_start_turns_launch(&pane_id, &workdir, &goal, turns, "herdr-turns")
-                    }
-                    ClientStartTurnsMode::LeaderHub => {
-                        build_hub_turn_run_launch(&pane_id, &workdir, &goal, turns, "herdr-turns")
-                    }
-                    ClientStartTurnsMode::Spawn => build_turn_spawn_launch(
-                        &pane_id,
-                        &workdir,
-                        &goal,
-                        turns,
-                        reports,
-                        "herdr-turns",
-                    ),
-                };
-                start.starting = true;
-                start.error = None;
+        let launch = match mode {
+            ClientStartTurnsMode::FromHere => {
+                build_start_turns_launch(&pane_id, &workdir, &goal, turns, "herdr-turns")
+            }
+            ClientStartTurnsMode::LeaderHub => {
+                build_hub_turn_run_launch(&pane_id, &workdir, &goal, turns, "herdr-turns")
+            }
+            ClientStartTurnsMode::Spawn => {
+                build_turn_spawn_launch(&pane_id, &workdir, &goal, turns, reports, "herdr-turns")
+            }
+            ClientStartTurnsMode::Dialog => return,
+        };
+        self.launch_start_turns(&launch, outcome);
+    }
+
+    fn launch_start_turns(&mut self, launch: &StartTurnsLaunch, outcome: &mut ClientShellInput) {
+        let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
+            return;
+        };
+        start.starting = true;
+        start.error = None;
+        outcome.repaint = true;
+        match spawn_start_turns_launch(launch) {
+            Ok(()) => {
+                self.overlay = None;
                 outcome.repaint = true;
-                match spawn_start_turns_launch(&launch) {
-                    Ok(()) => {
-                        self.overlay = None;
-                        outcome.repaint = true;
-                    }
-                    Err(error) => {
-                        if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
-                            start.starting = false;
-                            start.error = Some(error);
-                        }
-                        outcome.repaint = true;
-                    }
-                }
             }
             Err(error) => {
-                start.error = Some(error);
+                if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
+                    start.starting = false;
+                    start.error = Some(error);
+                }
                 outcome.repaint = true;
             }
         }
@@ -541,6 +680,44 @@ mod tests {
         assert_eq!(next_start_turns_field(spawn, Turns), Reports);
         assert_eq!(next_start_turns_field(spawn, Reports), Goal);
         assert_eq!(next_start_turns_field(hub, Turns), Goal);
+    }
+
+    #[test]
+    fn dialog_validation_and_launch_args() {
+        assert!(validate_dialog_form("", "3", "x", None).is_err());
+        assert!(validate_dialog_form("t", "0", "x", None).is_err());
+        assert!(validate_dialog_form("t", "21", "x", None).is_err());
+        assert!(validate_dialog_form("t", "3", " ", None).is_err());
+        assert!(validate_dialog_form("t", "3", "me", Some("me")).is_err());
+        assert_eq!(
+            validate_dialog_form(" t ", "20", " pane-2 ", Some("me")),
+            Ok(("t".into(), 20, "pane-2".into()))
+        );
+        let launch = build_pane_dialog_launch(
+            "w1:p1",
+            Path::new("/repo"),
+            "-leading dash",
+            4,
+            "reviewer",
+            "herdr-turns",
+        );
+        assert_eq!(
+            launch.args,
+            vec![
+                "turn-dialog".to_string(),
+                "--to=reviewer".to_string(),
+                "--rounds".to_string(),
+                "4".to_string(),
+                "--topic=-leading dash".to_string(),
+                "--notes-dir".to_string(),
+                "/repo/dialog-notes".to_string(),
+                "--daemon".to_string(),
+            ]
+        );
+        use ClientStartTurnsField::*;
+        let dialog = ClientStartTurnsMode::Dialog;
+        assert_eq!(next_start_turns_field(dialog, Turns), Reports);
+        assert_eq!(next_start_turns_field(dialog, Reports), Goal);
     }
 
     #[test]

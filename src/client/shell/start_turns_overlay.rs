@@ -10,8 +10,13 @@ pub(super) fn render_start_turns_overlay(
         ClientStartTurnsMode::FromHere => crate::i18n::Msg::CtxStartTurns,
         ClientStartTurnsMode::LeaderHub => crate::i18n::Msg::CtxHubTurnRun,
         ClientStartTurnsMode::Spawn => crate::i18n::Msg::CtxTurnSpawn,
+        ClientStartTurnsMode::Dialog => crate::i18n::Msg::CtxPaneDialog,
     };
-    let spawn = start.mode == ClientStartTurnsMode::Spawn;
+    let dialog = start.mode == ClientStartTurnsMode::Dialog;
+    let has_third = matches!(
+        start.mode,
+        ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog
+    );
     let title = crate::i18n::t(language, title_msg)
         .trim_end_matches("...")
         .trim_end_matches('…');
@@ -33,7 +38,11 @@ pub(super) fn render_start_turns_overlay(
         inner.x,
         inner.y + 2,
         inner.width,
-        " goal",
+        if dialog {
+            " topic (first message to start the conversation)"
+        } else {
+            " goal"
+        },
         Style::default().fg(p.overlay0).bg(p.panel_bg),
     );
     let goal = Rect::new(inner.x, inner.y + 3, inner.width, 1);
@@ -54,7 +63,11 @@ pub(super) fn render_start_turns_overlay(
         inner.x,
         inner.y + 5,
         inner.width,
-        " turns (1-10)",
+        if dialog {
+            " rounds (1-20)"
+        } else {
+            " turns (1-10)"
+        },
         Style::default().fg(p.overlay0).bg(p.panel_bg),
     );
     let turns = Rect::new(inner.x, inner.y + 6, inner.width.min(12), 1);
@@ -70,18 +83,40 @@ pub(super) fn render_start_turns_overlay(
         &start.turns,
         Style::default().fg(p.text).bg(turns_bg),
     );
-    // Spawn mode: report count next to turns (same AI kind as this pane).
-    let reports_x = inner.x.saturating_add(20);
-    let (reports, reports_cursor) = if spawn && inner.width > 34 {
+    // Third field next to turns: report count (Spawn, same AI kind as this
+    // pane) or the partner's pane name (Dialog). Narrow overlays put it on its
+    // own row below turns, so the field is always visible whenever it can
+    // take focus.
+    let (reports, reports_cursor) = if has_third {
+        let wide = inner.width > 34;
+        let (wide_label, narrow_label, field_cap) = if dialog {
+            (" to (pane name)", " to", 32)
+        } else {
+            (" reports (1-7, same AI as this pane)", " reports", 12)
+        };
+        let (label_x, label_y, label, field_x, field_y) = if wide {
+            let x = inner.x.saturating_add(20);
+            (x, inner.y + 5, wide_label, x, inner.y + 6)
+        } else {
+            (
+                inner.x,
+                inner.y + 7,
+                narrow_label,
+                inner.x.saturating_add(9),
+                inner.y + 7,
+            )
+        };
         put_text(
             b,
-            reports_x,
-            inner.y + 5,
-            inner.width.saturating_sub(20),
-            " reports (1-7, same AI as this pane)",
+            label_x,
+            label_y,
+            inner.width.saturating_sub(label_x.saturating_sub(inner.x)),
+            label,
             Style::default().fg(p.overlay0).bg(p.panel_bg),
         );
-        let reports = Rect::new(reports_x, inner.y + 6, 12, 1);
+        let field_width =
+            field_cap.min(inner.width.saturating_sub(field_x.saturating_sub(inner.x)));
+        let reports = Rect::new(field_x, field_y, field_width, 1);
         let reports_bg = if start.focused == ClientStartTurnsField::Reports {
             p.surface0
         } else {

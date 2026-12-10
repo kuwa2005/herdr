@@ -66,6 +66,11 @@ impl App {
             return Ok(resolved);
         }
 
+        let label_matches = self.label_terminal_targets(target, |_| true);
+        if let Some(resolved) = self.single_terminal_match(target, label_matches)? {
+            return Ok(resolved);
+        }
+
         Err(TerminalTargetError::NotFound {
             target: target.to_string(),
         })
@@ -98,9 +103,29 @@ impl App {
             return Ok(resolved);
         }
 
+        // Fall back to the manual pane label so callers can address an agent
+        // by the name shown in the UI. Only agent panes are considered.
+        let label_matches =
+            self.label_terminal_targets(target, |resolved| self.target_is_agent(resolved));
+        if let Some(resolved) = self.single_terminal_match(target, label_matches)? {
+            return Ok(resolved);
+        }
+
         Err(TerminalTargetError::NotFound {
             target: target.to_string(),
         })
+    }
+
+    fn label_terminal_targets(
+        &self,
+        label: &str,
+        keep: impl Fn(&TerminalTarget) -> bool,
+    ) -> Vec<TerminalTarget> {
+        self.panes_with_label(label)
+            .into_iter()
+            .filter_map(|(ws_idx, pane_id)| self.terminal_target_for_pane(ws_idx, pane_id))
+            .filter(|resolved| keep(resolved))
+            .collect()
     }
 
     fn target_is_agent(&self, target: &TerminalTarget) -> bool {

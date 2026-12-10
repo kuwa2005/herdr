@@ -532,6 +532,12 @@ impl HeadlessServer {
                 crate::render_prof::event("full_render_cause.default_workspace");
             }
 
+            // Structural changes (new panes, cleared labels) only arrive with a
+            // full render request, so the label scan stays off the PTY path.
+            if needs_full_render && self.app.assign_default_pane_labels() {
+                needs_render = true;
+            }
+
             if self.expire_native_graphics(now) {
                 needs_render = true;
                 needs_full_render = true;

@@ -494,6 +494,51 @@ fn pane_context_menu_single_pane_with_agent_offers_turn_spawn() {
 }
 
 #[test]
+fn pane_context_menu_offers_dialog_only_for_agent_panes() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let actions = right_click_pane_actions(&mut state);
+    assert!(!actions.contains(&ClientContextMenuAction::PaneDialog));
+
+    let mut snap = snapshot();
+    snap.agents.push(pane_agent("claude"));
+    state.set_snapshot(Box::new(snap));
+    let actions = right_click_pane_actions(&mut state);
+    assert!(actions.contains(&ClientContextMenuAction::PaneDialog));
+}
+
+#[test]
+fn dialog_overlay_shows_target_field_and_validates_it() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snap = snapshot();
+    snap.panes[0].label = Some("me".into());
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Dialog);
+    state.compose(106, 20).expect("dialog overlay");
+    assert!(state.hits.start_turns_reports.width > 0);
+    state.insert_start_turns_overlay_text("compare designs");
+    state.submit_start_turns(&mut ClientShellInput::default());
+    let error = |state: &ClientShellState| match state.overlay.as_ref() {
+        Some(ClientShellOverlay::StartTurns(overlay)) => overlay.error.clone(),
+        other => panic!("expected dialog overlay, got {other:?}"),
+    };
+    assert_eq!(
+        error(&state).as_deref(),
+        Some("target pane name is required")
+    );
+
+    state.focus_start_turns_field(ClientStartTurnsField::Reports);
+    state.insert_start_turns_overlay_text("me");
+    state.submit_start_turns(&mut ClientShellInput::default());
+    assert_eq!(
+        error(&state).as_deref(),
+        Some("target must be another pane")
+    );
+}
+
+#[test]
 fn turn_spawn_overlay_has_reports_field_and_validates_it() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));
@@ -862,4 +907,23 @@ fn agent_pane_context_menu_hides_hub_and_self_evolve() {
         }
         _ => panic!("pane context menu"),
     }
+}
+
+#[test]
+fn turn_spawn_overlay_keeps_reports_field_visible_when_narrow() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Spawn);
+    state.compose(38, 20).expect("narrow spawn overlay");
+    let reports = state.hits.start_turns_reports;
+    assert!(
+        reports.width > 0,
+        "reports field must stay visible when narrow"
+    );
+    let turns = state.hits.start_turns_turns;
+    assert!(
+        reports.y > turns.y,
+        "narrow layout puts reports below turns"
+    );
 }
