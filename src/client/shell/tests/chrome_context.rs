@@ -659,6 +659,35 @@ fn team_overlay_picks_agent_panes_roles_and_modes() {
 }
 
 #[test]
+fn team_overlay_shows_roles_in_the_ui_language() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.config.language = crate::config::UiLanguage::Ja;
+    state.set_snapshot(Box::new(team_snapshot()));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
+    state.click_team_hit(ClientTeamHit::Add);
+    state.click_team_hit(ClientTeamHit::RoleNext(1));
+    let frame = state.compose(106, 24).expect("team overlay");
+    let buffer = frame.to_ratatui_buffer().expect("buffer");
+    // Full-width glyphs leave a blank continuation cell; drop blanks.
+    let text: String = buffer
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .filter(|symbol| !symbol.trim().is_empty())
+        .collect();
+    for label in ["役割", "実装", "レビュー", "書込", "読取", "リーダー"] {
+        assert!(text.contains(label), "missing {label}");
+    }
+    // The launch still uses the ASCII role keys.
+    let overlay = team_overlay(&state);
+    let (_, _, specs) =
+        super::start_turns::validate_team_form("g", "6", &overlay.team, &overlay.team_candidates)
+            .expect("valid");
+    assert_eq!(specs, vec!["a=impl:write", "b=review:read"]);
+}
+
+#[test]
 fn team_overlay_without_other_agents_cannot_start() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut snap = snapshot();

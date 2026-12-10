@@ -8625,6 +8625,14 @@ TEAM_PLAN_STATUSES = ("CONTINUE", "DONE", "ASK", "STOP")
 TEAM_ROLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TEAM_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 TEAM_TASK_MAX_CHARS = 8000
+# Display titles for the role presets of the "start a team" form; the role
+# key itself (impl, review, ...) stays ASCII for plans and the CLI.
+TEAM_PRESET_TITLES = {
+    "impl": "実装",
+    "review": "レビュー",
+    "test": "検証",
+    "research": "調査",
+}
 TEAM_RESULT_MAX_CHARS = 3000
 
 _TEAM_STOP = threading.Event()
@@ -8721,7 +8729,11 @@ def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
                 None if requested is None else str(requested),
                 str(raw.get("instructions") or ""),
             )
-            title = str(raw.get("title") or (spec.title if spec else role))
+            title = str(
+                raw.get("title")
+                or TEAM_PRESET_TITLES.get(role)
+                or (spec.title if spec else role)
+            )
         members.append(
             TeamMember(
                 role=role,
@@ -8878,7 +8890,7 @@ def team_roster_text(members: list[TeamMember]) -> str:
     rows = []
     for m in members:
         mode = "書き込み（1 人ずつ順番）" if m.mode == HUB_MODE_WRITE else "読み取り（並列可）"
-        line = f"- {m.role}（{m.title}、ペイン「{m.name}」、{mode}）"
+        line = f"- {m.title}（role: {m.role}、ペイン「{m.name}」、{mode}）"
         if m.instructions:
             line += f"：{m.instructions}"
         if m.deliverable:
@@ -9032,10 +9044,16 @@ class TeamRun:
             ]
             for t in self.tasks:
                 lines.append(
-                    f"| {t.step} | {t.id} | {t.role} | {t.state}"
+                    f"| {t.step} | {t.id} | {self.role_label(t.role)} | {t.state}"
                     f"{'（' + t.error + '）' if t.error else ''} | {t.reply_path or '-'} |"
                 )
             (self.run_dir / "status.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def role_label(self, role: str) -> str:
+        member = self.workers.get(role)
+        if member is None or member.title == role:
+            return role
+        return f"{member.title}（{role}）"
 
     def show(self, member: TeamMember, text: str) -> None:
         args = [

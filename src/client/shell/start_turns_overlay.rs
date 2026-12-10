@@ -253,7 +253,9 @@ fn render_team_start_overlay(
     language: crate::config::UiLanguage,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    use super::start_turns::{TEAM_MEMBERS_MAX, TEAM_ROLE_CUSTOM, TEAM_ROLE_PRESETS};
+    use super::start_turns::{team_role_label, TEAM_MEMBERS_MAX, TEAM_ROLE_CUSTOM};
+    use crate::i18n::Msg;
+    let tr = |msg: Msg| crate::i18n::t(language, msg);
     let title = crate::i18n::t(language, crate::i18n::Msg::CtxTeamStart)
         .trim_end_matches("...")
         .trim_end_matches('…');
@@ -267,7 +269,7 @@ fn render_team_start_overlay(
             inner.x,
             inner.y,
             inner.width,
-            " window too small for the team form (esc)",
+            &format!(" {}", tr(Msg::TeamTooSmall)),
             Style::default().fg(p.red).bg(p.panel_bg),
         );
         return Some(OverlayRender {
@@ -280,13 +282,20 @@ fn render_team_start_overlay(
         inner.x,
         inner.y,
         inner.width,
-        &format!(" {title}  (leader: {})", start.team_leader),
+        &format!(" {title}  ({}: {})", tr(Msg::TeamLeader), start.team_leader),
         Style::default()
             .fg(p.text)
             .bg(p.panel_bg)
             .add_modifier(Modifier::BOLD),
     );
-    put_text(b, inner.x, inner.y + 2, inner.width, " goal", label);
+    put_text(
+        b,
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        &format!(" {}", tr(Msg::TeamGoal)),
+        label,
+    );
     let goal = Rect::new(inner.x, inner.y + 3, inner.width, 1);
     let goal_style = field_style(p, start.focused == ClientStartTurnsField::Goal);
     b.set_style(goal, goal_style);
@@ -296,9 +305,16 @@ fn render_team_start_overlay(
         &start.goal,
         goal_style,
     );
-    put_text(b, inner.x, inner.y + 4, 16, " steps (1-20)", label);
+    put_text(
+        b,
+        inner.x,
+        inner.y + 4,
+        18,
+        &format!(" {}", tr(Msg::TeamSteps)),
+        label,
+    );
     let turns = Rect::new(
-        inner.x.saturating_add(16),
+        inner.x.saturating_add(18),
         inner.y + 4,
         6.min(inner.width),
         1,
@@ -311,14 +327,23 @@ fn render_team_start_overlay(
         &start.turns,
         turns_style,
     );
-    put_text(
-        b,
-        inner.x,
-        inner.y + 6,
-        inner.width,
-        " members        pane              role            mode",
-        label,
-    );
+    // Column headers sit at the same x as the fields below them, so
+    // full-width labels cannot push them out of line.
+    for (x, width, msg) in [
+        (0, 16, Msg::TeamMembers),
+        (16, 18, Msg::TeamColPane),
+        (34, 16, Msg::TeamColRole),
+        (50, 9, Msg::TeamColMode),
+    ] {
+        put_text(
+            b,
+            inner.x + x,
+            inner.y + 6,
+            width,
+            &format!(" {}", tr(msg)),
+            label,
+        );
+    }
     let mut hits = Vec::new();
     let mut role_cursor = None;
     for (i, row) in start.team.iter().enumerate() {
@@ -353,7 +378,7 @@ fn render_team_start_overlay(
                     body.x + 1,
                     y,
                     body.width.saturating_sub(2),
-                    "custom",
+                    tr(Msg::TeamRoleCustom),
                     label.bg(role_style.bg.unwrap_or(p.panel_bg)),
                 );
             }
@@ -364,7 +389,7 @@ fn render_team_start_overlay(
             hits.push((body, ClientTeamHit::Role(i)));
             hits.push((next, ClientTeamHit::RoleNext(i)));
         } else {
-            let name = TEAM_ROLE_PRESETS.get(row.role).map_or("", |(key, _)| *key);
+            let name = team_role_label(language, row.role);
             let (prev, body, next) = picker(b, role_x, y, 14, name, role_style);
             hits.push((prev, ClientTeamHit::RolePrev(i)));
             hits.push((body, ClientTeamHit::Role(i)));
@@ -380,13 +405,22 @@ fn render_team_start_overlay(
         button(
             b,
             mode,
-            if row.write { "write" } else { "read" },
+            tr(if row.write {
+                Msg::TeamModeWrite
+            } else {
+                Msg::TeamModeRead
+            }),
             mode_style,
         );
         hits.push((mode, ClientTeamHit::Mode(i)));
         if start.team.len() > 1 {
             let remove = Rect::new(inner.x + 59, y, 3, 1);
-            button(b, remove, "[-]", Style::default().fg(p.red).bg(p.panel_bg));
+            button(
+                b,
+                remove,
+                tr(Msg::TeamRemove),
+                Style::default().fg(p.red).bg(p.panel_bg),
+            );
             hits.push((remove, ClientTeamHit::Remove(i)));
         }
     }
@@ -396,7 +430,7 @@ fn render_team_start_overlay(
             inner.x,
             inner.y + 7,
             inner.width,
-            "  no other pane runs an AI agent",
+            &format!("  {}", tr(Msg::TeamNoAgents)),
             Style::default().fg(p.red).bg(p.panel_bg),
         );
     } else if start.team.len() < TEAM_MEMBERS_MAX && start.team.len() < start.team_candidates.len()
@@ -405,7 +439,7 @@ fn render_team_start_overlay(
         button(
             b,
             add,
-            "[+ add]",
+            tr(Msg::TeamAdd),
             Style::default().fg(p.accent).bg(p.panel_bg),
         );
         hits.push((add, ClientTeamHit::Add));
@@ -420,7 +454,7 @@ fn render_team_start_overlay(
     );
     let (message, style) = if start.starting {
         (
-            " starting…".to_owned(),
+            format!(" {}", tr(Msg::TeamStarting)),
             Style::default().fg(p.accent).bg(p.panel_bg),
         )
     } else if let Some(error) = start.error.as_deref() {
@@ -429,10 +463,7 @@ fn render_team_start_overlay(
             Style::default().fg(p.red).bg(p.panel_bg),
         )
     } else {
-        (
-            " tab field  ←→ change  space read/write  + add  - remove  ↵ start".to_owned(),
-            label,
-        )
+        (format!(" {}", tr(Msg::TeamHint)), label)
     };
     put_text(b, inner.x, inner.y + 12, inner.width, &message, style);
     let buttons = row(inner, &[16, 12], 2, 14);
@@ -442,7 +473,7 @@ fn render_team_start_overlay(
     button(
         b,
         *primary,
-        " ↵ start ",
+        tr(Msg::TeamStartButton),
         Style::default()
             .fg(contrast(p))
             .bg(p.accent)
@@ -451,7 +482,7 @@ fn render_team_start_overlay(
     button(
         b,
         *cancel,
-        " esc cancel ",
+        tr(Msg::TeamCancelButton),
         Style::default()
             .fg(p.text)
             .bg(p.surface0)

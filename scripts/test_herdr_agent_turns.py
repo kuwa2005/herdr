@@ -4931,6 +4931,18 @@ class TeamStage0Tests(unittest.TestCase):
         self.assertEqual(members[1].mode, "write")  # unknown role → safe default
         self.assertEqual(members[2].mode, "read")
         self.assertEqual(members[2].title, "検証")
+        presets = turns.build_team(
+            [
+                {"pane": "p1", "role": "leader"},
+                {"pane": "p2", "role": "impl"},
+                {"pane": "p3", "role": "review", "mode": "read"},
+                {"pane": "p4", "role": "legal"},
+            ]
+        )
+        self.assertEqual(
+            [m.title for m in presets], ["リーダー", "実装", "レビュー", "legal"]
+        )
+        self.assertIn("- 実装（role: impl、", turns.team_roster_text(presets))
         bad = [
             ([{"pane": "a", "role": "leader"}], "2-4 panes"),
             ([{"pane": "a", "role": "impl"}, {"pane": "b", "role": "qa"}], "exactly one"),
@@ -5125,6 +5137,7 @@ class TeamStage0Tests(unittest.TestCase):
         self.assertEqual(saved["tasks"][0]["result"], "impl ok")
         self.assertEqual(active["max_writers"], 1)
         self.assertIn("| 1 | q1 | qa | done |", status_md)
+        self.assertIn("| 1 | a1 | 実装（impl） | done |", status_md)
         leader_second = [t for p, t in prompts if p == "p1"][1]
         self.assertIn("a1（impl）: done", leader_second)
         self.assertIn("impl ok", leader_second)

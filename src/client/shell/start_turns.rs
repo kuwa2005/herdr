@@ -196,6 +196,20 @@ pub(super) fn team_candidates(
     out
 }
 
+/// On-screen name of a role preset (or "custom") in the UI language; the
+/// key sent to ``herdr-turns`` stays the ASCII preset key.
+pub(super) fn team_role_label(language: crate::config::UiLanguage, role: usize) -> &'static str {
+    use crate::i18n::Msg;
+    let msg = match role {
+        0 => Msg::TeamRoleImpl,
+        1 => Msg::TeamRoleReview,
+        2 => Msg::TeamRoleTest,
+        3 => Msg::TeamRoleResearch,
+        _ => Msg::TeamRoleCustom,
+    };
+    crate::i18n::t(language, msg)
+}
+
 /// The role key a member row stands for.
 pub(super) fn team_row_role_key(row: &ClientTeamMemberRow) -> String {
     match TEAM_ROLE_PRESETS.get(row.role) {
@@ -1192,6 +1206,18 @@ mod tests {
         let dialog = ClientStartTurnsMode::Dialog;
         assert_eq!(next_start_turns_field(dialog, Turns), Reports);
         assert_eq!(next_start_turns_field(dialog, Reports), Goal);
+    }
+
+    #[test]
+    fn team_role_labels_follow_the_preset_order() {
+        use crate::config::UiLanguage;
+        let keys: Vec<_> = TEAM_ROLE_PRESETS.iter().map(|(key, _)| *key).collect();
+        assert_eq!(keys, vec!["impl", "review", "test", "research"]);
+        let ja: Vec<_> = (0..=TEAM_ROLE_CUSTOM)
+            .map(|role| team_role_label(UiLanguage::Ja, role))
+            .collect();
+        assert_eq!(ja, vec!["実装", "レビュー", "検証", "調査", "自由入力"]);
+        assert_eq!(team_role_label(UiLanguage::En, 0), "impl");
     }
 
     #[test]
