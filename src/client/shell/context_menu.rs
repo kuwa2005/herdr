@@ -115,6 +115,7 @@ impl ClientContextMenuOverlay {
                     items.push(item(Msg::CtxPaneDialogStop, Action::PaneDialogStop));
                 } else if *has_agent && !*in_team {
                     items.push(item(Msg::CtxPaneDialog, Action::PaneDialog));
+                    items.push(item(Msg::CtxTeamStart, Action::TeamStart));
                 }
                 // Team members (any of them) can stop the running team.
                 if *in_team {
@@ -553,6 +554,10 @@ impl ClientShellState {
             }
             ClientContextMenuAction::PaneDialog => {
                 self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::Dialog);
+                outcome.repaint = true;
+            }
+            ClientContextMenuAction::TeamStart => {
+                self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::Team);
                 outcome.repaint = true;
             }
             ClientContextMenuAction::ClosePane => self.request_pane_close(pane_id, outcome),

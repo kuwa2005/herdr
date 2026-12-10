@@ -539,6 +539,141 @@ fn pane_context_menu_offers_team_stop_and_no_dialog_for_team_members() {
     assert!(actions.contains(&ClientContextMenuAction::TeamStop));
     assert!(!actions.contains(&ClientContextMenuAction::PaneDialog));
     assert!(!actions.contains(&ClientContextMenuAction::PaneDialogStop));
+    assert!(!actions.contains(&ClientContextMenuAction::TeamStart));
+}
+
+/// Leader ``pane_1`` ("boss-1") plus agent panes a/b/c and one plain shell.
+fn team_snapshot() -> ClientShellSnapshot {
+    let mut snap = snapshot();
+    snap.panes[0].label = Some("lead".into());
+    for (id, label) in [
+        ("pane_2", "a"),
+        ("pane_3", "b"),
+        ("pane_4", "c"),
+        ("pane_5", "shell"),
+    ] {
+        let mut pane = snap.panes[0].clone();
+        pane.pane_id = id.into();
+        pane.label = Some(label.into());
+        snap.panes.push(pane);
+        if label != "shell" {
+            let mut agent = pane_agent("codex");
+            agent.pane_id = id.into();
+            agent.focused = false;
+            snap.agents.push(agent);
+        }
+    }
+    snap.agents.push(pane_agent("claude"));
+    snap
+}
+
+fn team_overlay(state: &ClientShellState) -> &ClientStartTurnsOverlay {
+    match state.overlay.as_ref() {
+        Some(ClientShellOverlay::StartTurns(overlay)) => overlay,
+        other => panic!("expected team overlay, got {other:?}"),
+    }
+}
+
+#[test]
+fn pane_context_menu_offers_team_start_for_agent_panes() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snap = snapshot();
+    snap.agents.push(pane_agent("claude"));
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(surface());
+    let actions = right_click_pane_actions(&mut state);
+    assert!(actions.contains(&ClientContextMenuAction::TeamStart));
+}
+
+#[test]
+fn team_overlay_picks_agent_panes_roles_and_modes() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(team_snapshot()));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
+    let overlay = team_overlay(&state);
+    assert_eq!(overlay.team_leader, "lead");
+    assert_eq!(overlay.team_candidates, vec!["a", "b", "c"]);
+    assert_eq!(overlay.team.len(), 1);
+    assert_eq!(
+        (overlay.team[0].pane.as_str(), overlay.team[0].write),
+        ("a", true)
+    );
+    assert_eq!(overlay.turns.as_str(), "6");
+
+    state.compose(106, 20).expect("team overlay");
+    assert!(state
+        .hits
+        .team_hits
+        .iter()
+        .any(|(_, hit)| *hit == ClientTeamHit::Add));
+    state.click_team_hit(ClientTeamHit::Add);
+    state.click_team_hit(ClientTeamHit::Add);
+    state.click_team_hit(ClientTeamHit::Add);
+    let overlay = team_overlay(&state);
+    let panes: Vec<_> = overlay.team.iter().map(|row| row.pane.as_str()).collect();
+    assert_eq!(panes, vec!["a", "b", "c"]);
+    assert!(overlay
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("at most 3")));
+
+    // Cycling skips panes other rows use: only "a" ↔ (taken) so stays put.
+    state.click_team_hit(ClientTeamHit::Remove(2));
+    state.click_team_hit(ClientTeamHit::PaneNext(0));
+    assert_eq!(team_overlay(&state).team[0].pane, "c");
+
+    // Role presets switch read/write; the mode can be flipped by hand.
+    state.click_team_hit(ClientTeamHit::RoleNext(1));
+    let row = &team_overlay(&state).team[1];
+    assert_eq!((row.role, row.write), (1, false));
+    state.click_team_hit(ClientTeamHit::Mode(1));
+    assert!(team_overlay(&state).team[1].write);
+
+    // Keyboard: goal, then submit runs validation before launching.
+    state.focus_start_turns_field(ClientStartTurnsField::Goal);
+    state.submit_start_turns(&mut ClientShellInput::default());
+    assert_eq!(
+        team_overlay(&state).error.as_deref(),
+        Some("goal is required")
+    );
+    state.insert_start_turns_overlay_text("ship it");
+    // Custom role: pick it with ←/→ and type an invalid key.
+    state.focus_start_turns_field(ClientStartTurnsField::MemberRole(0));
+    // impl is first, so one step back wraps to "custom".
+    state.click_team_hit(ClientTeamHit::RolePrev(0));
+    let row = &team_overlay(&state).team[0];
+    assert_eq!(row.role, super::start_turns::TEAM_ROLE_CUSTOM);
+    state.insert_start_turns_overlay_text("Legal");
+    state.submit_start_turns(&mut ClientShellInput::default());
+    assert!(team_overlay(&state)
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("role must be lowercase")));
+    // "+"/"-" on a picker field add and remove rows.
+    state.focus_start_turns_field(ClientStartTurnsField::MemberPane(1));
+    state.insert_start_turns_overlay_text("-");
+    assert_eq!(team_overlay(&state).team.len(), 1);
+    state.insert_start_turns_overlay_text("+");
+    assert_eq!(team_overlay(&state).team.len(), 2);
+}
+
+#[test]
+fn team_overlay_without_other_agents_cannot_start() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snap = snapshot();
+    snap.agents.push(pane_agent("claude"));
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
+    assert!(team_overlay(&state).team.is_empty());
+    state.compose(106, 20).expect("team overlay");
+    state.insert_start_turns_overlay_text("goal");
+    state.submit_start_turns(&mut ClientShellInput::default());
+    assert!(team_overlay(&state)
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("no other pane runs an AI agent")));
 }
 
 #[test]

@@ -309,6 +309,9 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             focused: ClientStartTurnsField::Goal,
             error: None,
             starting: false,
+            team: Vec::new(),
+            team_candidates: Vec::new(),
+            team_leader: String::new(),
         }),
         ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Tab {

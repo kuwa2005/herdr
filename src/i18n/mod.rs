@@ -74,6 +74,7 @@ pub enum Msg {
     CtxHubTurnStop,
     CtxPaneDialog,
     CtxPaneDialogStop,
+    CtxTeamStart,
     CtxTeamStop,
     CtxClosePane,
 }
@@ -147,6 +148,7 @@ fn en(msg: Msg) -> &'static str {
         Msg::CtxHubTurnStop => "Stop hub turns",
         Msg::CtxPaneDialog => "Talk with another pane...",
         Msg::CtxPaneDialogStop => "Stop pane dialog",
+        Msg::CtxTeamStart => "Start a team...",
         Msg::CtxTeamStop => "Stop team",
         Msg::CtxClosePane => "Close pane",
     }
@@ -212,6 +214,7 @@ fn ja(msg: Msg) -> Option<&'static str> {
         Msg::CtxHubTurnStop => "ターン停止",
         Msg::CtxPaneDialog => "ペイン間で対話...",
         Msg::CtxPaneDialogStop => "対話を停止",
+        Msg::CtxTeamStart => "チームを開始...",
         Msg::CtxTeamStop => "チームを停止",
         Msg::CtxClosePane => "ペインを閉じる",
     })
@@ -277,6 +280,7 @@ fn zh_cn(msg: Msg) -> Option<&'static str> {
         Msg::CtxHubTurnStop => "停止回合",
         Msg::CtxPaneDialog => "与其他窗格对话...",
         Msg::CtxPaneDialogStop => "停止窗格对话",
+        Msg::CtxTeamStart => "组建团队...",
         Msg::CtxTeamStop => "停止团队",
         Msg::CtxClosePane => "关闭窗格",
     })
@@ -300,6 +304,7 @@ mod tests {
             Msg::CtxHubTurnStop,
             Msg::CtxPaneDialog,
             Msg::CtxPaneDialogStop,
+            Msg::CtxTeamStart,
             Msg::CtxTeamStop,
         ] {
             assert!(!t(UiLanguage::En, msg).is_empty());

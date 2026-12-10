@@ -123,6 +123,7 @@ pub(super) struct ShellHitMap {
     pub(super) start_turns_goal: Rect,
     pub(super) start_turns_turns: Rect,
     pub(super) start_turns_reports: Rect,
+    pub(super) team_hits: Vec<(Rect, ClientTeamHit)>,
     pub(super) navigator_popup: Rect,
     pub(super) navigator_search: Rect,
     pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
@@ -449,6 +450,36 @@ pub(super) enum ClientStartTurnsField {
     /// Third field: report count in ``Spawn`` mode, target pane name in
     /// ``Dialog`` mode. Hidden in the other modes.
     Reports,
+    /// ``Team`` mode member row *n*: pane picker, role picker (or the custom
+    /// role key editor), read/write toggle.
+    MemberPane(usize),
+    MemberRole(usize),
+    MemberMode(usize),
+}
+
+/// One member row of the ``Team`` start form.
+#[derive(Debug, Clone)]
+pub(super) struct ClientTeamMemberRow {
+    /// Pane name (label) of an agent pane.
+    pub(super) pane: String,
+    /// Index into ``TEAM_ROLE_PRESETS``; ``TEAM_ROLE_CUSTOM`` means a typed key.
+    pub(super) role: usize,
+    pub(super) custom_role: TextEditor,
+    pub(super) write: bool,
+}
+
+/// Clickable parts of the ``Team`` start form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClientTeamHit {
+    PanePrev(usize),
+    Pane(usize),
+    PaneNext(usize),
+    RolePrev(usize),
+    Role(usize),
+    RoleNext(usize),
+    Mode(usize),
+    Remove(usize),
+    Add,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +496,9 @@ pub(super) enum ClientStartTurnsMode {
     /// Two agents talk back and forth for N round trips; the other side is
     /// addressed by its pane name (``herdr-turns turn-dialog``).
     Dialog,
+    /// This pane leads a team of up to three other agent panes, each with a
+    /// role and read/write mode (``herdr-turns turn-team start``).
+    Team,
 }
 
 #[derive(Debug)]
@@ -478,6 +512,11 @@ pub(super) struct ClientStartTurnsOverlay {
     pub(super) focused: ClientStartTurnsField,
     pub(super) error: Option<String>,
     pub(super) starting: bool,
+    /// ``Team`` mode only: member rows, the agent panes they may pick
+    /// (leader excluded), and the leader's pane name.
+    pub(super) team: Vec<ClientTeamMemberRow>,
+    pub(super) team_candidates: Vec<String>,
+    pub(super) team_leader: String,
 }
 
 #[derive(Debug, Clone)]
@@ -580,6 +619,7 @@ pub(super) enum ClientContextMenuAction {
     HubTurnRun,
     HubTurnStop,
     PaneDialog,
+    TeamStart,
     PaneDialogStop,
     TeamStop,
     ClosePane,

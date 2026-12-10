@@ -17,6 +17,21 @@ pub(super) const DIALOG_METADATA_TOKEN: &str = "herdr_dialog";
 /// Display-metadata token that ``herdr-turns turn-team`` sets on every
 /// member while a team runs.
 pub(super) const TEAM_METADATA_TOKEN: &str = "herdr_team";
+pub(super) const TEAM_STEPS_DEFAULT: u32 = 6;
+pub(super) const TEAM_STEPS_MIN: u32 = 1;
+pub(super) const TEAM_STEPS_MAX: u32 = 20;
+/// Members besides the leader (the runner allows 4 panes in total).
+pub(super) const TEAM_MEMBERS_MAX: usize = 3;
+/// Role presets for team members: ``(role key, writes files)``.
+pub(super) const TEAM_ROLE_PRESETS: [(&str, bool); 4] = [
+    ("impl", true),
+    ("review", false),
+    ("test", false),
+    ("research", false),
+];
+/// Role index meaning "type your own role key".
+pub(super) const TEAM_ROLE_CUSTOM: usize = TEAM_ROLE_PRESETS.len();
+const TEAM_ROLE_KEY_MAX: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StartTurnsLaunch {
@@ -139,6 +154,253 @@ pub(super) fn build_team_stop_launch(
             ("HERDR_PANE_ID".into(), pane_id.to_owned()),
         ],
         workdir: workdir.to_path_buf(),
+    }
+}
+
+/// Pane names of agent panes the leader can add to its team: same tab
+/// first, then the rest, without the leader and without unnamed panes.
+pub(super) fn team_candidates(
+    snapshot: &crate::protocol::ClientShellSnapshot,
+    leader_pane_id: &str,
+) -> Vec<String> {
+    let leader_tab = snapshot
+        .panes
+        .iter()
+        .find(|pane| pane.pane_id == leader_pane_id)
+        .map(|pane| pane.tab_id.as_str());
+    let is_agent = |id: &str| {
+        snapshot.agents.iter().any(|agent| {
+            agent.pane_id == id
+                && agent
+                    .agent
+                    .as_deref()
+                    .is_some_and(|kind| !kind.trim().is_empty())
+        })
+    };
+    let mut panes: Vec<_> = snapshot
+        .panes
+        .iter()
+        .filter(|pane| pane.pane_id != leader_pane_id && is_agent(&pane.pane_id))
+        .filter_map(|pane| {
+            let label = pane.label.as_deref()?.trim();
+            (!label.is_empty()).then(|| (Some(pane.tab_id.as_str()) != leader_tab, label))
+        })
+        .collect();
+    panes.sort_by_key(|(other_tab, _)| *other_tab);
+    let mut out: Vec<String> = Vec::new();
+    for (_, label) in panes {
+        if !out.iter().any(|seen| seen == label) {
+            out.push(label.to_owned());
+        }
+    }
+    out
+}
+
+/// The role key a member row stands for.
+pub(super) fn team_row_role_key(row: &ClientTeamMemberRow) -> String {
+    match TEAM_ROLE_PRESETS.get(row.role) {
+        Some((key, _)) => (*key).to_owned(),
+        None => row.custom_role.as_str().trim().to_owned(),
+    }
+}
+
+/// Cycle a row's pane to the next/previous candidate not used by another row.
+pub(super) fn cycle_team_pane(
+    candidates: &[String],
+    rows: &[ClientTeamMemberRow],
+    row: usize,
+    forward: bool,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let current = rows
+        .get(row)
+        .and_then(|r| candidates.iter().position(|c| *c == r.pane));
+    let taken = |name: &str| {
+        rows.iter()
+            .enumerate()
+            .any(|(i, other)| i != row && other.pane == name)
+    };
+    let len = candidates.len();
+    let start = current.unwrap_or(if forward { len - 1 } else { 0 });
+    (1..=len)
+        .map(|step| {
+            if forward {
+                (start + step) % len
+            } else {
+                (start + len - step % len) % len
+            }
+        })
+        .map(|index| &candidates[index])
+        .find(|name| !taken(name))
+        .cloned()
+}
+
+/// Set a row's role preset; presets also set read/write, custom keeps the
+/// safe default (write) until the user flips it.
+pub(super) fn set_team_role(row: &mut ClientTeamMemberRow, role: usize) {
+    row.role = role.min(TEAM_ROLE_CUSTOM);
+    row.write = TEAM_ROLE_PRESETS
+        .get(row.role)
+        .is_none_or(|(_, write)| *write);
+}
+
+pub(super) fn new_team_row(pane: String) -> ClientTeamMemberRow {
+    let mut row = ClientTeamMemberRow {
+        pane,
+        role: 0,
+        custom_role: TextEditor::default(),
+        write: true,
+    };
+    set_team_role(&mut row, 0);
+    row
+}
+
+/// Check the team form; returns ``(goal, steps, PANE=ROLE:MODE specs)``.
+pub(super) fn validate_team_form(
+    goal: &str,
+    steps: &str,
+    rows: &[ClientTeamMemberRow],
+    candidates: &[String],
+) -> Result<(String, u32, Vec<String>), String> {
+    let goal = goal.trim();
+    if goal.is_empty() {
+        return Err("goal is required".into());
+    }
+    let steps = steps
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|steps| (TEAM_STEPS_MIN..=TEAM_STEPS_MAX).contains(steps))
+        .ok_or_else(|| format!("steps must be {TEAM_STEPS_MIN}-{TEAM_STEPS_MAX}"))?;
+    if candidates.is_empty() || rows.is_empty() {
+        return Err("no other pane runs an AI agent; start one first".into());
+    }
+    if rows.len() > TEAM_MEMBERS_MAX {
+        return Err(format!("at most {TEAM_MEMBERS_MAX} members"));
+    }
+    let mut specs = Vec::new();
+    let mut roles: Vec<String> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let n = index + 1;
+        if !candidates.contains(&row.pane) {
+            return Err(format!("member {n}: pick an AI pane"));
+        }
+        if rows[..index].iter().any(|other| other.pane == row.pane) {
+            return Err(format!("member {n}: {} is already in the team", row.pane));
+        }
+        let role = team_row_role_key(row);
+        let valid_key = role.len() <= TEAM_ROLE_KEY_MAX
+            && role.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && role
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+        if !valid_key {
+            return Err(format!(
+                "member {n}: role must be lowercase letters, digits, - or _ (e.g. legal)"
+            ));
+        }
+        if role == "leader" {
+            return Err(format!("member {n}: role 'leader' is this pane"));
+        }
+        if roles.contains(&role) {
+            return Err(format!("member {n}: role {role} is used twice"));
+        }
+        let mode = if row.write { "write" } else { "read" };
+        specs.push(format!("{}={role}:{mode}", row.pane));
+        roles.push(role);
+    }
+    Ok((goal.to_owned(), steps, specs))
+}
+
+/// Build ``herdr-turns turn-team start --daemon`` for the form.
+pub(super) fn build_team_start_launch(
+    pane_id: &str,
+    workdir: &Path,
+    leader: &str,
+    goal: &str,
+    steps: u32,
+    members: &[String],
+    program: &str,
+) -> StartTurnsLaunch {
+    let mut args = vec![
+        "turn-team".to_owned(),
+        "start".to_owned(),
+        format!("--leader={leader}"),
+    ];
+    args.extend(members.iter().map(|spec| format!("--member={spec}")));
+    args.push(format!("--goal={goal}"));
+    args.push(format!("--steps={steps}"));
+    args.push("--daemon".to_owned());
+    StartTurnsLaunch {
+        program: program.to_owned(),
+        args,
+        env: vec![
+            ("HERDR_ENV".into(), "1".into()),
+            ("HERDR_PANE_ID".into(), pane_id.to_owned()),
+        ],
+        workdir: workdir.to_path_buf(),
+    }
+}
+
+/// Tab order of the team form: goal, steps, then each row's pane/role/mode.
+pub(super) fn next_team_field(field: ClientStartTurnsField, rows: usize) -> ClientStartTurnsField {
+    use ClientStartTurnsField::*;
+    match field {
+        Goal => Turns,
+        Turns | Reports if rows > 0 => MemberPane(0),
+        MemberPane(i) => MemberRole(i),
+        MemberRole(i) => MemberMode(i),
+        MemberMode(i) if i + 1 < rows => MemberPane(i + 1),
+        _ => Goal,
+    }
+}
+
+/// ←/→ (or a click on ◀ ▶) on a focused member field: cycle the pane or
+/// role, or flip read/write.
+pub(super) fn step_team_field(start: &mut ClientStartTurnsOverlay, forward: bool) {
+    match start.focused {
+        ClientStartTurnsField::MemberPane(i) => {
+            if let Some(pane) = cycle_team_pane(&start.team_candidates, &start.team, i, forward) {
+                if let Some(row) = start.team.get_mut(i) {
+                    row.pane = pane;
+                }
+            }
+        }
+        ClientStartTurnsField::MemberRole(i) => {
+            if let Some(row) = start.team.get_mut(i) {
+                let count = TEAM_ROLE_CUSTOM + 1;
+                let next = if forward {
+                    (row.role + 1) % count
+                } else {
+                    (row.role + count - 1) % count
+                };
+                set_team_role(row, next);
+            }
+        }
+        ClientStartTurnsField::MemberMode(i) => {
+            if let Some(row) = start.team.get_mut(i) {
+                row.write = !row.write;
+            }
+        }
+        _ => return,
+    }
+    start.error = None;
+}
+
+/// The text editor behind the focused field, if it is a text field.
+fn focused_start_turns_editor(start: &mut ClientStartTurnsOverlay) -> Option<&mut TextEditor> {
+    match start.focused {
+        ClientStartTurnsField::Goal => Some(&mut start.goal),
+        ClientStartTurnsField::Turns => Some(&mut start.turns),
+        ClientStartTurnsField::Reports => Some(&mut start.reports),
+        ClientStartTurnsField::MemberRole(i) => start
+            .team
+            .get_mut(i)
+            .filter(|row| row.role == TEAM_ROLE_CUSTOM)
+            .map(|row| &mut row.custom_role),
+        ClientStartTurnsField::MemberPane(_) | ClientStartTurnsField::MemberMode(_) => None,
     }
 }
 
@@ -298,9 +560,7 @@ pub(super) fn next_start_turns_field(
             ClientStartTurnsField::Turns,
             ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog,
         ) => ClientStartTurnsField::Reports,
-        (ClientStartTurnsField::Turns, _) | (ClientStartTurnsField::Reports, _) => {
-            ClientStartTurnsField::Goal
-        }
+        _ => ClientStartTurnsField::Goal,
     }
 }
 
@@ -376,7 +636,27 @@ impl ClientShellState {
             ClientStartTurnsMode::FromHere => START_TURNS_DEFAULT,
             ClientStartTurnsMode::LeaderHub | ClientStartTurnsMode::Spawn => 3,
             ClientStartTurnsMode::Dialog => DIALOG_ROUNDS_DEFAULT,
+            ClientStartTurnsMode::Team => TEAM_STEPS_DEFAULT,
         };
+        let (team_candidates, team_leader) = if mode == ClientStartTurnsMode::Team {
+            let snapshot = self.snapshot.as_deref();
+            let leader = snapshot
+                .and_then(|snapshot| snapshot.panes.iter().find(|pane| pane.pane_id == pane_id))
+                .and_then(|pane| pane.label.clone())
+                .unwrap_or_else(|| pane_id.clone());
+            let candidates = snapshot
+                .map(|snapshot| team_candidates(snapshot, &pane_id))
+                .unwrap_or_default();
+            (candidates, leader)
+        } else {
+            (Vec::new(), String::new())
+        };
+        let team: Vec<ClientTeamMemberRow> = team_candidates
+            .first()
+            .cloned()
+            .map(new_team_row)
+            .into_iter()
+            .collect();
         let third = if mode == ClientStartTurnsMode::Dialog {
             self.snapshot
                 .as_deref()
@@ -395,7 +675,79 @@ impl ClientShellState {
             focused: ClientStartTurnsField::Goal,
             error: None,
             starting: false,
+            team,
+            team_candidates,
+            team_leader,
         }));
+    }
+
+    /// Add a member row with the first free agent pane (no-op at the limit).
+    pub(super) fn add_team_member(&mut self) {
+        let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
+            return;
+        };
+        if start.starting || start.mode != ClientStartTurnsMode::Team {
+            return;
+        }
+        if start.team.len() >= TEAM_MEMBERS_MAX {
+            start.error = Some(format!("at most {TEAM_MEMBERS_MAX} members"));
+            return;
+        }
+        let free = start
+            .team_candidates
+            .iter()
+            .find(|name| !start.team.iter().any(|row| row.pane == **name))
+            .cloned();
+        match free {
+            Some(pane) => {
+                start.team.push(new_team_row(pane));
+                start.focused = ClientStartTurnsField::MemberPane(start.team.len() - 1);
+                start.error = None;
+            }
+            None => start.error = Some("no other free AI pane to add".into()),
+        }
+    }
+
+    pub(super) fn remove_team_member(&mut self, index: usize) {
+        let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
+            return;
+        };
+        if start.starting || start.team.len() <= 1 || index >= start.team.len() {
+            return;
+        }
+        start.team.remove(index);
+        start.focused = ClientStartTurnsField::MemberPane(index.min(start.team.len() - 1));
+        start.error = None;
+    }
+
+    /// Apply a click on the team form.
+    pub(super) fn click_team_hit(&mut self, hit: ClientTeamHit) {
+        use ClientStartTurnsField::*;
+        match hit {
+            ClientTeamHit::Add => return self.add_team_member(),
+            ClientTeamHit::Remove(i) => return self.remove_team_member(i),
+            _ => {}
+        }
+        let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
+            return;
+        };
+        if start.starting {
+            return;
+        }
+        let (field, step) = match hit {
+            ClientTeamHit::PanePrev(i) => (MemberPane(i), -1),
+            ClientTeamHit::Pane(i) => (MemberPane(i), 0),
+            ClientTeamHit::PaneNext(i) => (MemberPane(i), 1),
+            ClientTeamHit::RolePrev(i) => (MemberRole(i), -1),
+            ClientTeamHit::Role(i) => (MemberRole(i), 0),
+            ClientTeamHit::RoleNext(i) => (MemberRole(i), 1),
+            ClientTeamHit::Mode(i) => (MemberMode(i), 1),
+            ClientTeamHit::Add | ClientTeamHit::Remove(_) => return,
+        };
+        start.focused = field;
+        if step != 0 {
+            step_team_field(start, step > 0);
+        }
     }
 
     pub(super) fn run_turn_init(&mut self, pane_id: String, outcome: &mut ClientShellInput) {
@@ -446,18 +798,24 @@ impl ClientShellState {
         if start.starting {
             return true;
         }
-        match start.focused {
-            ClientStartTurnsField::Goal => {
-                start.goal.insert(text);
-            }
-            ClientStartTurnsField::Turns => {
-                start.turns.insert(text);
-            }
-            ClientStartTurnsField::Reports => {
-                start.reports.insert(text);
-            }
+        if let Some(editor) = focused_start_turns_editor(start) {
+            editor.insert(text);
+            start.error = None;
+            return true;
         }
-        start.error = None;
+        // Picker fields: "+" adds a member, "-" removes this one, space flips.
+        let row = match start.focused {
+            ClientStartTurnsField::MemberPane(i)
+            | ClientStartTurnsField::MemberRole(i)
+            | ClientStartTurnsField::MemberMode(i) => i,
+            _ => return true,
+        };
+        match text {
+            "+" => self.add_team_member(),
+            "-" => self.remove_team_member(row),
+            " " => step_team_field(start, true),
+            _ => {}
+        }
         true
     }
 
@@ -478,17 +836,33 @@ impl ClientShellState {
         );
         if !starting {
             if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
-                let editor = match start.focused {
-                    ClientStartTurnsField::Goal => &mut start.goal,
-                    ClientStartTurnsField::Turns => &mut start.turns,
-                    ClientStartTurnsField::Reports => &mut start.reports,
-                };
-                if let Some(content_changed) = editor.handle_key(key) {
-                    if content_changed {
-                        start.error = None;
-                    }
+                let (code, _) = crate::config::normalize_key_combo((key.code, key.modifiers));
+                let picker = matches!(
+                    start.focused,
+                    ClientStartTurnsField::MemberPane(_)
+                        | ClientStartTurnsField::MemberRole(_)
+                        | ClientStartTurnsField::MemberMode(_)
+                );
+                // Up/Down always cycle a member field (also out of a custom
+                // role being typed); Left/Right cycle when it is a picker.
+                if picker
+                    && key.kind != crossterm::event::KeyEventKind::Release
+                    && (matches!(code, KeyCode::Up | KeyCode::Down)
+                        || (focused_start_turns_editor(start).is_none()
+                            && matches!(code, KeyCode::Left | KeyCode::Right)))
+                {
+                    step_team_field(start, matches!(code, KeyCode::Right | KeyCode::Down));
                     outcome.repaint = true;
                     return true;
+                }
+                if let Some(editor) = focused_start_turns_editor(start) {
+                    if let Some(content_changed) = editor.handle_key(key) {
+                        if content_changed {
+                            start.error = None;
+                        }
+                        outcome.repaint = true;
+                        return true;
+                    }
                 }
             }
         }
@@ -500,7 +874,11 @@ impl ClientShellState {
             }
             KeyCode::Tab if !starting => {
                 if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
-                    start.focused = next_start_turns_field(start.mode, start.focused);
+                    start.focused = if start.mode == ClientStartTurnsMode::Team {
+                        next_team_field(start.focused, start.team.len())
+                    } else {
+                        next_start_turns_field(start.mode, start.focused)
+                    };
                 }
                 outcome.repaint = true;
             }
@@ -512,13 +890,19 @@ impl ClientShellState {
 
     pub(super) fn focus_start_turns_field(&mut self, field: ClientStartTurnsField) {
         if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
-            if !start.starting
-                && (field != ClientStartTurnsField::Reports
-                    || matches!(
-                        start.mode,
-                        ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog
-                    ))
-            {
+            let allowed = match field {
+                ClientStartTurnsField::Goal | ClientStartTurnsField::Turns => true,
+                ClientStartTurnsField::Reports => matches!(
+                    start.mode,
+                    ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog
+                ),
+                ClientStartTurnsField::MemberPane(i)
+                | ClientStartTurnsField::MemberRole(i)
+                | ClientStartTurnsField::MemberMode(i) => {
+                    start.mode == ClientStartTurnsMode::Team && i < start.team.len()
+                }
+            };
+            if !start.starting && allowed {
                 start.focused = field;
             }
         }
@@ -536,6 +920,28 @@ impl ClientShellState {
         let pane_id = start.pane_id.clone();
         let workdir = PathBuf::from(&start.workdir);
         let mode = start.mode;
+        if mode == ClientStartTurnsMode::Team {
+            let leader = start.team_leader.clone();
+            match validate_team_form(&goal, &turns, &start.team, &start.team_candidates) {
+                Ok((goal, steps, members)) => {
+                    let launch = build_team_start_launch(
+                        &pane_id,
+                        &workdir,
+                        &leader,
+                        &goal,
+                        steps,
+                        &members,
+                        "herdr-turns",
+                    );
+                    self.launch_start_turns(&launch, outcome);
+                }
+                Err(error) => {
+                    start.error = Some(error);
+                    outcome.repaint = true;
+                }
+            }
+            return;
+        }
         if mode == ClientStartTurnsMode::Dialog {
             let target = start.reports.to_string();
             let own_label = self
@@ -597,7 +1003,7 @@ impl ClientShellState {
             ClientStartTurnsMode::Spawn => {
                 build_turn_spawn_launch(&pane_id, &workdir, &goal, turns, reports, "herdr-turns")
             }
-            ClientStartTurnsMode::Dialog => return,
+            ClientStartTurnsMode::Dialog | ClientStartTurnsMode::Team => return,
         };
         self.launch_start_turns(&launch, outcome);
     }
@@ -786,6 +1192,79 @@ mod tests {
         let dialog = ClientStartTurnsMode::Dialog;
         assert_eq!(next_start_turns_field(dialog, Turns), Reports);
         assert_eq!(next_start_turns_field(dialog, Reports), Goal);
+    }
+
+    #[test]
+    fn team_form_validation_launch_and_tab_order() {
+        let candidates = vec!["a".to_string(), "b".to_string()];
+        let mut rows = vec![new_team_row("a".into()), new_team_row("b".into())];
+        set_team_role(&mut rows[1], 1);
+        let (goal, steps, specs) = validate_team_form(" g ", "4", &rows, &candidates).unwrap();
+        assert_eq!((goal.as_str(), steps), ("g", 4));
+        assert_eq!(specs, vec!["a=impl:write", "b=review:read"]);
+        assert!(validate_team_form("g", "21", &rows, &candidates).is_err());
+        assert!(validate_team_form("g", "4", &[], &candidates).is_err());
+        let mut dup = rows.clone();
+        dup[1].role = 0;
+        assert!(validate_team_form("g", "4", &dup, &candidates)
+            .unwrap_err()
+            .contains("used twice"));
+        let mut custom = rows.clone();
+        set_team_role(&mut custom[1], TEAM_ROLE_CUSTOM);
+        assert!(custom[1].write);
+        custom[1].custom_role = TextEditor::new("leader", false);
+        assert!(validate_team_form("g", "4", &custom, &candidates).is_err());
+        custom[1].custom_role = TextEditor::new("legal-2", false);
+        assert_eq!(
+            validate_team_form("g", "4", &custom, &candidates)
+                .unwrap()
+                .2[1],
+            "b=legal-2:write"
+        );
+        let mut gone = rows.clone();
+        gone[1].pane = "z".into();
+        assert!(validate_team_form("g", "4", &gone, &candidates).is_err());
+
+        let launch = build_team_start_launch(
+            "w1:p1",
+            Path::new("/repo"),
+            "lead",
+            "g",
+            4,
+            &specs,
+            "herdr-turns",
+        );
+        assert_eq!(
+            launch.args,
+            vec![
+                "turn-team",
+                "start",
+                "--leader=lead",
+                "--member=a=impl:write",
+                "--member=b=review:read",
+                "--goal=g",
+                "--steps=4",
+                "--daemon",
+            ]
+        );
+        assert!(launch
+            .env
+            .contains(&("HERDR_PANE_ID".into(), "w1:p1".into())));
+
+        use ClientStartTurnsField::*;
+        assert_eq!(next_team_field(Goal, 2), Turns);
+        assert_eq!(next_team_field(Turns, 2), MemberPane(0));
+        assert_eq!(next_team_field(MemberMode(0), 2), MemberPane(1));
+        assert_eq!(next_team_field(MemberMode(1), 2), Goal);
+        assert_eq!(next_team_field(Turns, 0), Goal);
+        assert_eq!(
+            cycle_team_pane(&candidates, &rows, 0, true).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            cycle_team_pane(&candidates, &rows[..1], 0, true).as_deref(),
+            Some("b")
+        );
     }
 
     #[test]

@@ -1504,6 +1504,15 @@ impl ClientShellState {
                     } else if super::contains(self.hits.start_turns_reports, point) {
                         self.focus_start_turns_field(ClientStartTurnsField::Reports);
                         outcome.repaint = true;
+                    } else if let Some((_, hit)) = self
+                        .hits
+                        .team_hits
+                        .iter()
+                        .find(|(rect, _)| super::contains(*rect, point))
+                        .copied()
+                    {
+                        self.click_team_hit(hit);
+                        outcome.repaint = true;
                     } else if let Some((_, index)) = self
                         .hits
                         .worktree_rows

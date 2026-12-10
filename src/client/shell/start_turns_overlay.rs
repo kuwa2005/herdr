@@ -6,7 +6,11 @@ pub(super) fn render_start_turns_overlay(
     language: crate::config::UiLanguage,
     p: &Palette,
 ) -> Option<OverlayRender> {
+    if start.mode == ClientStartTurnsMode::Team {
+        return render_team_start_overlay(b, start, language, p);
+    }
     let title_msg = match start.mode {
+        ClientStartTurnsMode::Team => crate::i18n::Msg::CtxTeamStart,
         ClientStartTurnsMode::FromHere => crate::i18n::Msg::CtxStartTurns,
         ClientStartTurnsMode::LeaderHub => crate::i18n::Msg::CtxHubTurnRun,
         ClientStartTurnsMode::Spawn => crate::i18n::Msg::CtxTurnSpawn,
@@ -198,6 +202,7 @@ pub(super) fn render_start_turns_overlay(
             ClientStartTurnsField::Goal => goal_cursor,
             ClientStartTurnsField::Turns => turns_cursor,
             ClientStartTurnsField::Reports => reports_cursor,
+            _ => None,
         }
     };
     Some(OverlayRender {
@@ -208,6 +213,268 @@ pub(super) fn render_start_turns_overlay(
         start_turns_goal: goal,
         start_turns_turns: turns,
         start_turns_reports: reports,
+        cursor,
+        ..OverlayRender::default()
+    })
+}
+
+fn field_style(p: &Palette, focused: bool) -> Style {
+    Style::default()
+        .fg(p.text)
+        .bg(if focused { p.surface0 } else { p.panel_bg })
+}
+
+/// ``◀ value ▶`` picker; returns the hit rects (prev, body, next).
+fn picker(
+    b: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: u16,
+    value: &str,
+    style: Style,
+) -> (Rect, Rect, Rect) {
+    let area = Rect::new(x, y, width, 1);
+    b.set_style(area, style);
+    put_text(b, x, y, 1, "◀", style);
+    put_text(b, x + 2, y, width.saturating_sub(4), value, style);
+    put_text(b, x + width.saturating_sub(1), y, 1, "▶", style);
+    (
+        Rect::new(x, y, 1, 1),
+        Rect::new(x + 1, y, width.saturating_sub(2), 1),
+        Rect::new(x + width.saturating_sub(1), y, 1, 1),
+    )
+}
+
+/// The team form: goal, steps, then up to three member rows
+/// ``◀ pane ▶  ◀ role ▶  [write]  [−]`` and ``[+ add]``.
+fn render_team_start_overlay(
+    b: &mut Buffer,
+    start: &ClientStartTurnsOverlay,
+    language: crate::config::UiLanguage,
+    p: &Palette,
+) -> Option<OverlayRender> {
+    use super::start_turns::{TEAM_MEMBERS_MAX, TEAM_ROLE_CUSTOM, TEAM_ROLE_PRESETS};
+    let title = crate::i18n::t(language, crate::i18n::Msg::CtxTeamStart)
+        .trim_end_matches("...")
+        .trim_end_matches('…');
+    let popup = popup(b.area, 72, 17)?;
+    let inner = panel(b, popup, p.accent, p.panel_bg)?;
+    let label = Style::default().fg(p.overlay0).bg(p.panel_bg);
+    if inner.width < 63 || inner.height < 15 {
+        // The member rows need about 63×15 cells; never draw past the panel.
+        put_text(
+            b,
+            inner.x,
+            inner.y,
+            inner.width,
+            " window too small for the team form (esc)",
+            Style::default().fg(p.red).bg(p.panel_bg),
+        );
+        return Some(OverlayRender {
+            area: popup,
+            ..OverlayRender::default()
+        });
+    }
+    put_text(
+        b,
+        inner.x,
+        inner.y,
+        inner.width,
+        &format!(" {title}  (leader: {})", start.team_leader),
+        Style::default()
+            .fg(p.text)
+            .bg(p.panel_bg)
+            .add_modifier(Modifier::BOLD),
+    );
+    put_text(b, inner.x, inner.y + 2, inner.width, " goal", label);
+    let goal = Rect::new(inner.x, inner.y + 3, inner.width, 1);
+    let goal_style = field_style(p, start.focused == ClientStartTurnsField::Goal);
+    b.set_style(goal, goal_style);
+    let goal_cursor = text_editor::render(
+        b,
+        Rect::new(goal.x + 1, goal.y, goal.width.saturating_sub(1), 1),
+        &start.goal,
+        goal_style,
+    );
+    put_text(b, inner.x, inner.y + 4, 16, " steps (1-20)", label);
+    let turns = Rect::new(
+        inner.x.saturating_add(16),
+        inner.y + 4,
+        6.min(inner.width),
+        1,
+    );
+    let turns_style = field_style(p, start.focused == ClientStartTurnsField::Turns);
+    b.set_style(turns, turns_style);
+    let turns_cursor = text_editor::render(
+        b,
+        Rect::new(turns.x + 1, turns.y, turns.width.saturating_sub(1), 1),
+        &start.turns,
+        turns_style,
+    );
+    put_text(
+        b,
+        inner.x,
+        inner.y + 6,
+        inner.width,
+        " members        pane              role            mode",
+        label,
+    );
+    let mut hits = Vec::new();
+    let mut role_cursor = None;
+    for (i, row) in start.team.iter().enumerate() {
+        let y = inner.y + 7 + i as u16;
+        put_text(b, inner.x, y, 4, &format!("  {}", i + 1), label);
+        let pane_focus = start.focused == ClientStartTurnsField::MemberPane(i);
+        let (prev, body, next) = picker(
+            b,
+            inner.x + 16,
+            y,
+            16,
+            &row.pane,
+            field_style(p, pane_focus),
+        );
+        hits.push((prev, ClientTeamHit::PanePrev(i)));
+        hits.push((body, ClientTeamHit::Pane(i)));
+        hits.push((next, ClientTeamHit::PaneNext(i)));
+        let role_focus = start.focused == ClientStartTurnsField::MemberRole(i);
+        let role_style = field_style(p, role_focus);
+        let role_x = inner.x + 34;
+        if row.role == TEAM_ROLE_CUSTOM {
+            let (prev, body, next) = picker(b, role_x, y, 14, "", role_style);
+            let cursor = text_editor::render(
+                b,
+                Rect::new(body.x + 1, y, body.width.saturating_sub(2), 1),
+                &row.custom_role,
+                role_style,
+            );
+            if row.custom_role.as_str().is_empty() && !role_focus {
+                put_text(
+                    b,
+                    body.x + 1,
+                    y,
+                    body.width.saturating_sub(2),
+                    "custom",
+                    label.bg(role_style.bg.unwrap_or(p.panel_bg)),
+                );
+            }
+            if role_focus {
+                role_cursor = cursor;
+            }
+            hits.push((prev, ClientTeamHit::RolePrev(i)));
+            hits.push((body, ClientTeamHit::Role(i)));
+            hits.push((next, ClientTeamHit::RoleNext(i)));
+        } else {
+            let name = TEAM_ROLE_PRESETS.get(row.role).map_or("", |(key, _)| *key);
+            let (prev, body, next) = picker(b, role_x, y, 14, name, role_style);
+            hits.push((prev, ClientTeamHit::RolePrev(i)));
+            hits.push((body, ClientTeamHit::Role(i)));
+            hits.push((next, ClientTeamHit::RoleNext(i)));
+        }
+        let mode_focus = start.focused == ClientStartTurnsField::MemberMode(i);
+        let mode = Rect::new(inner.x + 50, y, 7, 1);
+        let mode_style = if row.write {
+            field_style(p, mode_focus).fg(p.accent)
+        } else {
+            field_style(p, mode_focus)
+        };
+        button(
+            b,
+            mode,
+            if row.write { "write" } else { "read" },
+            mode_style,
+        );
+        hits.push((mode, ClientTeamHit::Mode(i)));
+        if start.team.len() > 1 {
+            let remove = Rect::new(inner.x + 59, y, 3, 1);
+            button(b, remove, "[-]", Style::default().fg(p.red).bg(p.panel_bg));
+            hits.push((remove, ClientTeamHit::Remove(i)));
+        }
+    }
+    if start.team.is_empty() {
+        put_text(
+            b,
+            inner.x,
+            inner.y + 7,
+            inner.width,
+            "  no other pane runs an AI agent",
+            Style::default().fg(p.red).bg(p.panel_bg),
+        );
+    } else if start.team.len() < TEAM_MEMBERS_MAX && start.team.len() < start.team_candidates.len()
+    {
+        let add = Rect::new(inner.x + 16, inner.y + 7 + start.team.len() as u16, 9, 1);
+        button(
+            b,
+            add,
+            "[+ add]",
+            Style::default().fg(p.accent).bg(p.panel_bg),
+        );
+        hits.push((add, ClientTeamHit::Add));
+    }
+    put_text(
+        b,
+        inner.x,
+        inner.y + 11,
+        inner.width,
+        &format!(" cwd {}", start.workdir),
+        Style::default().fg(p.subtext0).bg(p.panel_bg),
+    );
+    let (message, style) = if start.starting {
+        (
+            " starting…".to_owned(),
+            Style::default().fg(p.accent).bg(p.panel_bg),
+        )
+    } else if let Some(error) = start.error.as_deref() {
+        (
+            format!(" {error}"),
+            Style::default().fg(p.red).bg(p.panel_bg),
+        )
+    } else {
+        (
+            " tab field  ←→ change  space read/write  + add  - remove  ↵ start".to_owned(),
+            label,
+        )
+    };
+    put_text(b, inner.x, inner.y + 12, inner.width, &message, style);
+    let buttons = row(inner, &[16, 12], 2, 14);
+    let [primary, cancel] = buttons.as_slice() else {
+        return None;
+    };
+    button(
+        b,
+        *primary,
+        " ↵ start ",
+        Style::default()
+            .fg(contrast(p))
+            .bg(p.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    button(
+        b,
+        *cancel,
+        " esc cancel ",
+        Style::default()
+            .fg(p.text)
+            .bg(p.surface0)
+            .add_modifier(Modifier::BOLD),
+    );
+    let cursor = if start.starting {
+        None
+    } else {
+        match start.focused {
+            ClientStartTurnsField::Goal => goal_cursor,
+            ClientStartTurnsField::Turns => turns_cursor,
+            ClientStartTurnsField::MemberRole(_) => role_cursor,
+            _ => None,
+        }
+    };
+    Some(OverlayRender {
+        area: popup,
+        primary: *primary,
+        clear: Rect::default(),
+        cancel: *cancel,
+        start_turns_goal: goal,
+        start_turns_turns: turns,
+        team_hits: hits,
         cursor,
         ..OverlayRender::default()
     })
