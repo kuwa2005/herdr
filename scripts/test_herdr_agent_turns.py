@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import time
 import tempfile
 import unittest
 from datetime import datetime
@@ -4750,3 +4752,487 @@ class ReviewFixRegressionTests(unittest.TestCase):
                 kill.assert_called_once_with(os.getpid(), turns.signal.SIGTERM)
                 turns.clear_hub_pid(hub_notes)
                 self.assertFalse(turns.hub_registry_path("w1:p1").exists())
+
+
+class PaneDialogStopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._pane = os.environ.pop("HERDR_PANE_ID", None)
+        self._tmp = tempfile.TemporaryDirectory()
+        patcher = mock.patch.object(
+            turns.tempfile, "gettempdir", return_value=self._tmp.name
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def tearDown(self) -> None:
+        os.environ.pop("HERDR_PANE_ID", None)
+        if self._pane is not None:
+            os.environ["HERDR_PANE_ID"] = self._pane
+
+    def _alive(self, *pids):
+        alive = set(pids)
+        return mock.patch.object(
+            turns, "_pid_runs_turns_runner", side_effect=lambda pid: pid in alive
+        )
+
+    def test_register_live_stale_and_unregister(self) -> None:
+        record = {"pid": 4242, "panes": ["w1:p1", "w1:p2"]}
+        turns.register_dialog(["w1:p1", "w1:p2"], record)
+        with self._alive(4242):
+            self.assertEqual(turns.live_dialog_record("w1:p2")["pid"], 4242)
+        with self._alive():
+            self.assertIsNone(turns.live_dialog_record("w1:p1"))
+        self.assertFalse(turns.dialog_registry_path("w1:p1").exists())
+        # Only the owner pid removes records.
+        turns.unregister_dialog(["w1:p2"], pid=1)
+        self.assertTrue(turns.dialog_registry_path("w1:p2").exists())
+        turns.unregister_dialog(["w1:p2"], pid=4242)
+        self.assertFalse(turns.dialog_registry_path("w1:p2").exists())
+
+    def test_register_is_all_or_nothing(self) -> None:
+        real_write = Path.write_text
+        calls = {"n": 0}
+
+        def flaky(path, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full")
+            return real_write(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", flaky):
+            with self.assertRaisesRegex(RuntimeError, "could not record"):
+                turns.register_dialog(["w1:p1", "w1:p2"], {"pid": 1})
+        self.assertFalse(turns.dialog_registry_path("w1:p1").exists())
+        self.assertFalse(turns.dialog_registry_path("w1:p2").exists())
+
+    def test_panes_busy_in_dialog_or_hub_are_refused(self) -> None:
+        turns.register_dialog(["w1:p2", "w1:p9"], {"pid": 77})
+        with self._alive(77):
+            with self.assertRaisesRegex(RuntimeError, "reviewer is already in a dialog"):
+                turns.check_dialog_panes_free([("w1:p1", "boss"), ("w1:p2", "reviewer")])
+        hub = turns.hub_registry_path("w1:p1")
+        hub.parent.mkdir(parents=True, exist_ok=True)
+        hub.write_text(json.dumps({"pid": 88, "notes_dir": "/x"}), encoding="utf-8")
+        with self._alive(88):
+            with self.assertRaisesRegex(RuntimeError, "leader hub"):
+                turns.check_dialog_panes_free([("w1:p1", "boss")])
+
+    def test_hub_refuses_to_start_in_a_dialog_pane(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        turns.register_dialog(["w1:p1"], {"pid": 99})
+        with self._alive(99), tempfile.TemporaryDirectory() as notes:
+            with self.assertRaisesRegex(RuntimeError, "pane-to-pane dialog"):
+                turns.write_hub_pid(Path(notes), leader="boss")
+
+    def _run_dialog(self, outcome):
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": "w1:p1", "label": "boss"}, {"pane_id": "w1:p2", "label": "rev"}]
+        agents = [{"pane_id": "w1:p1", "agent": "claude"}, {"pane_id": "w1:p2", "agent": "codex"}]
+
+        def fake_json(herdr, args, env=None):
+            if args[:2] == ["pane", "list"]:
+                return {"result": {"panes": panes}}
+            return {"result": {"agents": agents}}
+
+        seen_records = []
+
+        def fake_run(**kwargs):
+            kwargs["on_round"](0)
+            kwargs["on_round"](2)
+            seen_records.append(turns._read_dialog_record("w1:p2"))
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return 0
+
+        with tempfile.TemporaryDirectory() as run_dir, \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "herdr_run") as herdr_run, \
+                mock.patch.object(turns, "run_pane_dialog", side_effect=fake_run), \
+                mock.patch.object(turns, "notify_herdr") as note:
+            code = turns.run_turn_dialog(
+                herdr="h",
+                opts={"to": "rev", "rounds": "3", "topic": "t", "timeout_min": "1",
+                      "run_dir": Path(run_dir)},
+            )
+        metadata = [c.args[1] for c in herdr_run.call_args_list]
+        return code, metadata, seen_records, [c.args[1] for c in note.call_args_list]
+
+    def test_dialog_reports_progress_and_always_cleans_up(self) -> None:
+        for outcome, expected in (
+            (None, 0),
+            (turns.HubStopRequested("stop"), 1),
+            (RuntimeError("boom"), 1),
+        ):
+            with self.subTest(outcome=outcome):
+                code, metadata, seen, titles = self._run_dialog(outcome)
+                self.assertEqual(code, expected)
+                self.assertEqual(seen[0]["panes"], ["w1:p1", "w1:p2"])
+                progress = [m for m in metadata if "--token" in m]
+                self.assertIn("herdr_dialog=2/3 ⇄ rev", progress[-2])
+                self.assertIn("herdr_dialog=2/3 ⇄ boss", progress[-1])
+                cleared = [m[2] for m in metadata if "--clear-token" in m]
+                self.assertEqual(sorted(cleared), ["w1:p1", "w1:p2"])
+                self.assertFalse(turns.dialog_registry_path("w1:p1").exists())
+                self.assertFalse(turns.dialog_registry_path("w1:p2").exists())
+                if isinstance(outcome, turns.HubStopRequested):
+                    self.assertIn("2/3 往復で終了", titles[-1])
+
+    def test_stop_signals_live_dialog_from_either_pane(self) -> None:
+        turns.register_dialog(
+            ["w1:p1", "w1:p2"], {"pid": 4242, "panes": ["w1:p1", "w1:p2"], "timeout_min": 7}
+        )
+        os.environ["HERDR_PANE_ID"] = "w1:p2"
+        with self._alive(4242), mock.patch.object(turns.os, "kill") as kill, \
+                mock.patch.object(turns, "notify_herdr") as note:
+            self.assertEqual(turns.run_turn_dialog_stop(herdr="h"), 0)
+        kill.assert_called_once_with(4242, turns.signal.SIGTERM)
+        self.assertIn("最大 7 分", note.call_args.args[2])
+
+    def test_stop_on_stale_dialog_clears_records_and_display(self) -> None:
+        turns.register_dialog(["w1:p1", "w1:p2"], {"pid": 4242, "panes": ["w1:p1", "w1:p2"]})
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        with self._alive(), mock.patch.object(turns.os, "kill") as kill, \
+                mock.patch.object(turns, "herdr_run") as herdr_run, \
+                mock.patch.object(turns, "notify_herdr"):
+            self.assertEqual(turns.run_turn_dialog_stop(herdr="h"), 1)
+        kill.assert_not_called()
+        self.assertFalse(turns.dialog_registry_path("w1:p2").exists())
+        cleared = sorted(c.args[1][2] for c in herdr_run.call_args_list)
+        self.assertEqual(cleared, ["w1:p1", "w1:p2"])
+
+
+class TeamStage0Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._pane = os.environ.pop("HERDR_PANE_ID", None)
+        self._tmp = tempfile.TemporaryDirectory()
+        patcher = mock.patch.object(turns.tempfile, "gettempdir", return_value=self._tmp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+        turns._TEAM_STOP.clear()
+        self.addCleanup(turns._TEAM_STOP.clear)
+
+    def tearDown(self) -> None:
+        os.environ.pop("HERDR_PANE_ID", None)
+        if self._pane is not None:
+            os.environ["HERDR_PANE_ID"] = self._pane
+
+    # -- definition ---------------------------------------------------------
+    def test_build_team_validates_and_orders_leader_first(self) -> None:
+        members = turns.build_team(
+            [
+                {"pane": "pane-2", "role": "impl"},
+                {"pane": "pane-1", "role": "leader"},
+                {"pane": "pane-3", "role": "qa", "mode": "read", "title": "検証"},
+            ]
+        )
+        self.assertEqual([m.role for m in members], ["leader", "impl", "qa"])
+        self.assertEqual(members[1].mode, "write")  # unknown role → safe default
+        self.assertEqual(members[2].mode, "read")
+        self.assertEqual(members[2].title, "検証")
+        bad = [
+            ([{"pane": "a", "role": "leader"}], "2-4 panes"),
+            ([{"pane": "a", "role": "impl"}, {"pane": "b", "role": "qa"}], "exactly one"),
+            ([{"pane": "a", "role": "leader"}, {"pane": "a", "role": "qa"}], "used twice"),
+            ([{"pane": "a", "role": "leader"}, {"pane": "b", "role": "Bad"}], "must match"),
+            ([{"pane": "a", "role": "leader"}, {"pane": "b", "role": "qa", "mode": "x"}], "read or write"),
+            ([{"pane": str(i), "role": r} for i, r in enumerate(["leader", "a", "b", "c", "d"])], "2-4 panes"),
+        ]
+        for raw, message in bad:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    turns.build_team(raw)
+
+    def test_team_file_and_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "team.toml"
+            path.write_text(
+                'goal = "ship"\nsteps = 3\n'
+                '[[member]]\npane = "pane-1"\nrole = "leader"\n'
+                '[[member]]\npane = "pane-2"\nrole = "impl"\ninstructions = "実装"\n',
+                encoding="utf-8",
+            )
+            settings, raw = turns.load_team_file(path)
+        self.assertEqual(settings, {"goal": "ship", "steps": 3})
+        self.assertEqual(raw[1]["instructions"], "実装")
+        opts = turns.extract_turn_team_argv(
+            ["turn-team", "start", "--leader", "boss", "--member=pane-3=qa:read", "--goal=-x", "--daemon"]
+        )
+        self.assertEqual(opts["action"], "start")
+        self.assertEqual(opts["members"], ["pane-3=qa:read"])
+        self.assertEqual(opts["goal"], "-x")
+        self.assertEqual(turns.extract_turn_team_argv(["turn-team", "stop"])["action"], "stop")
+        self.assertEqual(
+            turns.parse_team_member_spec("pane-3=qa:read"),
+            {"pane": "pane-3", "role": "qa", "mode": "read"},
+        )
+        with self.assertRaises(RuntimeError):
+            turns.parse_team_member_spec("pane-3")
+
+    # -- replies and plans --------------------------------------------------
+    def test_parse_team_reply(self) -> None:
+        self.assertEqual(turns.parse_team_reply("", "n1"), ("missing", ""))
+        self.assertEqual(turns.parse_team_reply(None, "n1"), ("missing", ""))
+        self.assertEqual(turns.parse_team_reply("other\nbody", "n1"), ("mismatch", ""))
+        self.assertEqual(
+            turns.parse_team_reply("\nn1\nline 1\nline 2\nREPLY_END\n", "n1"),
+            ("ok", "line 1\nline 2"),
+        )
+
+    def _workers(self):
+        members = turns.build_team(
+            [{"pane": "p1", "role": "leader"}, {"pane": "p2", "role": "impl"}]
+        )
+        return {m.role: m for m in members[1:]}
+
+    def test_validate_team_plan(self) -> None:
+        workers = self._workers()
+        good = {
+            "schema_version": 1,
+            "nonce": "N",
+            "status": "CONTINUE",
+            "summary": "s",
+            "tasks": [{"id": "t1", "to": "impl", "instructions": "do"}],
+        }
+        plan, errors = turns.validate_team_plan(
+            json.dumps(good), nonce="N", workers=workers, used_ids=set()
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(plan["tasks"][0]["to"], "impl")
+        cases = [
+            ({"nonce": "X"}, "nonce"),
+            ({"schema_version": 2}, "schema_version"),
+            ({"status": "MAYBE"}, "status"),
+            ({"tasks": []}, "at least one task"),
+            ({"tasks": [{"id": "t1", "to": "leader", "instructions": "x"}]}, "not the leader"),
+            ({"tasks": [{"id": "t 1", "to": "impl", "instructions": "x"}]}, "id must match"),
+            ({"tasks": [{"id": "t1", "to": "impl", "instructions": ""}]}, "instructions is required"),
+            (
+                {"tasks": [{"id": "t1", "to": "impl", "instructions": "a"},
+                           {"id": "t1", "to": "impl", "instructions": "b"}]},
+                "already used",
+            ),
+        ]
+        for patch, message in cases:
+            with self.subTest(message=message):
+                plan, errors = turns.validate_team_plan(
+                    json.dumps({**good, **patch}), nonce="N", workers=workers, used_ids=set()
+                )
+                self.assertIsNone(plan)
+                self.assertTrue(any(message in e for e in errors), errors)
+        _, errors = turns.validate_team_plan(
+            json.dumps(good), nonce="N", workers=workers, used_ids={"t1"}
+        )
+        self.assertTrue(any("already used" in e for e in errors))
+        self.assertEqual(
+            turns.validate_team_plan("{", nonce="N", workers=workers, used_ids=set())[0], None
+        )
+        done, errors = turns.validate_team_plan(
+            json.dumps({**good, "status": "DONE"}), nonce="N", workers=workers, used_ids=set()
+        )
+        self.assertEqual((done["status"], done["tasks"], errors), ("DONE", [], []))
+
+    # -- end to end ---------------------------------------------------------
+    def _run(self, leader_plans, worker_reply, *, roles=(("impl", "write"), ("qa", "read")),
+             before_step=None):
+        """Drive TeamRun with fake agents.
+
+        *leader_plans* is a list of callables(step, nonce) -> dict|str written
+        as plan.json; *worker_reply(role, nonce, text) -> str|None*.
+        """
+        members = turns.build_team(
+            [{"pane": "p1", "role": "leader"}]
+            + [{"pane": f"p{i + 2}", "role": r, "mode": m} for i, (r, m) in enumerate(roles)]
+        )
+        for m in members:
+            m.pane, m.name = m.pane_ref, m.pane_ref
+        plans = list(leader_plans)
+        active = {"writers": 0, "max_writers": 0}
+        prompts = []
+
+        def fake_prompt(herdr, pane, text, timeout_ms, env=None):
+            prompts.append((pane, text))
+            if pane == "p1":
+                path = Path(re.search(r"ファイル (\S+plan\.json)", text).group(1))
+                nonce = re.search(r"nonce は必ず (\w+) のまま", text).group(1)
+                step = int(re.search(r"step (\d+)/", text).group(1))
+                if before_step:
+                    before_step(step)
+                content = plans.pop(0)(step, nonce)
+                path.write_text(
+                    content if isinstance(content, str) else json.dumps(content),
+                    encoding="utf-8",
+                )
+                return
+            role = next(m.role for m in members if m.pane == pane)
+            match = re.search(r"reply=(\S+)\]", text)
+            if not match:  # reminder prompt
+                match = re.search(r"ファイル (\S+reply\.md)", text)
+            nonce = re.search(r"1 行目に(?:は必ず)? (\w+)", text).group(1)
+            if role == "impl":
+                active["writers"] += 1
+                active["max_writers"] = max(active["max_writers"], active["writers"])
+                time.sleep(0.01)
+                active["writers"] -= 1
+            reply = worker_reply(role, nonce, text)
+            if reply is not None:
+                Path(match.group(1)).write_text(reply, encoding="utf-8")
+
+        def read_file(path, **kwargs):
+            try:
+                return Path(path).read_text(encoding="utf-8")
+            except OSError:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(turns, "prompt_and_wait", side_effect=fake_prompt), \
+                mock.patch.object(turns, "wait_for_stable_file", side_effect=read_file), \
+                mock.patch.object(turns, "create_reader_snapshot", return_value=None), \
+                mock.patch.object(turns, "interrupt_agent_if_busy"), \
+                mock.patch.object(turns, "herdr_run") as herdr_run:
+            run = turns.TeamRun(
+                herdr="h", goal="g", members=members, run_dir=Path(tmp), steps=3,
+                timeout_ms=1000, workdir=Path(tmp),
+            )
+            outcome = run.run()
+            run.clear_display()
+            saved = json.loads((Path(tmp) / "tasks.json").read_text(encoding="utf-8"))
+            status_md = (Path(tmp) / "status.md").read_text(encoding="utf-8")
+        return outcome, run, saved, status_md, prompts, active, herdr_run
+
+    @staticmethod
+    def _plan(status, tasks=()):
+        return lambda step, nonce: {
+            "schema_version": 1, "nonce": nonce, "status": status,
+            "summary": f"step {step}", "tasks": list(tasks),
+        }
+
+    def test_two_steps_dispatch_in_parallel_and_finish(self) -> None:
+        plans = [
+            self._plan("CONTINUE", [
+                {"id": "a1", "to": "impl", "instructions": "implement"},
+                {"id": "a2", "to": "impl", "instructions": "more"},
+                {"id": "q1", "to": "qa", "instructions": "prepare tests"},
+            ]),
+            self._plan("DONE"),
+        ]
+        outcome, run, saved, status_md, prompts, active, herdr_run = self._run(
+            plans, lambda role, nonce, text: f"{nonce}\n{role} ok\nREPLY_END\n"
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual([t["state"] for t in saved["tasks"]], ["done", "done", "done"])
+        self.assertEqual(saved["tasks"][0]["result"], "impl ok")
+        self.assertEqual(active["max_writers"], 1)
+        self.assertIn("| 1 | q1 | qa | done |", status_md)
+        leader_second = [t for p, t in prompts if p == "p1"][1]
+        self.assertIn("a1（impl）: done", leader_second)
+        self.assertIn("impl ok", leader_second)
+        worker_prompt = next(t for p, t in prompts if p == "p3")
+        self.assertIn("task=q1", worker_prompt)
+        self.assertIn("ファイルを編集しないでください", worker_prompt)
+        cleared = [c.args[1][2] for c in herdr_run.call_args_list if "--clear-token" in c.args[1]]
+        self.assertEqual(sorted(cleared), ["p1", "p2", "p3"])
+
+    def test_invalid_plan_gets_one_retry_then_stops(self) -> None:
+        bad = lambda step, nonce: "not json"
+        outcome, run, saved, *_ = self._run([bad, bad], lambda *a: None)
+        self.assertEqual(outcome, "plan-invalid")
+        self.assertEqual(saved["tasks"], [])
+        self.assertEqual(len(saved["plans"]), 2)
+        outcome, _, _, _, prompts, *_ = self._run(
+            [bad, self._plan("DONE")], lambda *a: None
+        )
+        self.assertEqual(outcome, "done")
+        self.assertIn("受け付けられませんでした", [t for p, t in prompts if p == "p1"][1])
+
+    def test_missing_reply_gets_one_reminder_and_mismatch_fails_at_once(self) -> None:
+        plans = [
+            self._plan("CONTINUE", [
+                {"id": "a1", "to": "impl", "instructions": "x"},
+                {"id": "q1", "to": "qa", "instructions": "y"},
+            ]),
+            self._plan("DONE"),
+        ]
+        calls = {"impl": 0, "qa": 0}
+
+        def reply(role, nonce, text):
+            calls[role] += 1
+            if role == "impl":
+                return None  # never writes
+            return "wrong-nonce\nbody\n"
+
+        outcome, run, saved, *_ = self._run(plans, reply)
+        states = {t["id"]: (t["state"], t["error"]) for t in saved["tasks"]}
+        self.assertEqual(states["a1"], ("failed", "返信がありません"))
+        self.assertEqual(states["q1"], ("failed", "nonce が一致しません"))
+        self.assertEqual(calls, {"impl": 2, "qa": 1})
+
+    def test_stop_flag_holds_queued_tasks_and_skips_the_leader(self) -> None:
+        plans = [
+            self._plan("CONTINUE", [{"id": "a1", "to": "impl", "instructions": "x"}]),
+            self._plan("DONE"),
+        ]
+
+        def reply(role, nonce, text):
+            turns._TEAM_STOP.set()  # stop arrives while a1 runs
+            return f"{nonce}\nok\n"
+
+        outcome, run, saved, _, prompts, *_ = self._run(plans, reply)
+        self.assertEqual(outcome, "stopped")
+        self.assertEqual(saved["tasks"][0]["state"], "done")  # running task finished
+        self.assertEqual(len([p for p, _ in prompts if p == "p1"]), 1)
+
+    def test_queued_tasks_after_stop_become_held(self) -> None:
+        plans = [
+            self._plan("CONTINUE", [
+                {"id": "a1", "to": "impl", "instructions": "x"},
+                {"id": "a2", "to": "impl", "instructions": "y"},
+            ]),
+        ]
+
+        def reply(role, nonce, text):
+            turns._TEAM_STOP.set()
+            return f"{nonce}\nok\n"
+
+        outcome, run, saved, *_ = self._run(plans, reply)
+        self.assertEqual([t["state"] for t in saved["tasks"]], ["done", "held"])
+
+    # -- exclusivity and stop command ----------------------------------------
+    def _alive(self, *pids):
+        alive = set(pids)
+        return mock.patch.object(turns, "_pid_runs_turns_runner", side_effect=lambda pid: pid in alive)
+
+    def test_team_dialog_and_hub_exclude_each_other(self) -> None:
+        member = turns.TeamMember(role="impl", pane_ref="x", title="t", mode="write", pane="w1:p2", name="impl")
+        turns.register_dialog(["w1:p2"], {"pid": 11})
+        with self._alive(11):
+            with self.assertRaisesRegex(RuntimeError, "dialog"):
+                turns.check_team_panes_free([member])
+        turns.unregister_dialog(["w1:p2"], pid=11)
+        turns._register_runner("teams", ["w1:p2"], {"pid": 22})
+        with self._alive(22):
+            with self.assertRaisesRegex(RuntimeError, "running team"):
+                turns.check_team_panes_free([member])
+            with self.assertRaisesRegex(RuntimeError, "member of a running team"):
+                turns.check_dialog_panes_free([("w1:p2", "impl")])
+            os.environ["HERDR_PANE_ID"] = "w1:p2"
+            with tempfile.TemporaryDirectory() as notes:
+                with self.assertRaisesRegex(RuntimeError, "member of a running team"):
+                    turns.write_hub_pid(Path(notes), leader="boss")
+
+    def test_team_stop_signals_live_runner_and_cleans_stale(self) -> None:
+        turns._register_runner("teams", ["w1:p1", "w1:p3"], {"pid": 33, "panes": ["w1:p1", "w1:p3"], "timeout_min": 9})
+        os.environ["HERDR_PANE_ID"] = "w1:p3"
+        with self._alive(33), mock.patch.object(turns.os, "kill") as kill, \
+                mock.patch.object(turns, "notify_herdr") as note:
+            self.assertEqual(turns.run_turn_team(herdr="h", opts={"action": "stop"}), 0)
+        kill.assert_called_once_with(33, turns.signal.SIGTERM)
+        self.assertIn("最大 9 分", note.call_args.args[2])
+        with self._alive(), mock.patch.object(turns.os, "kill") as kill, \
+                mock.patch.object(turns, "herdr_run") as herdr_run, \
+                mock.patch.object(turns, "notify_herdr"):
+            self.assertEqual(turns.run_turn_team(herdr="h", opts={"action": "stop"}), 1)
+        kill.assert_not_called()
+        self.assertFalse(turns.team_registry_path("w1:p1").exists())
+        self.assertEqual(sorted(c.args[1][2] for c in herdr_run.call_args_list), ["w1:p1", "w1:p3"])

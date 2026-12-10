@@ -72,6 +72,8 @@ impl ClientContextMenuOverlay {
                 single_pane_tab,
                 is_hub_leader,
                 has_agent,
+                in_dialog,
+                in_team,
                 ..
             } => {
                 let mut items = vec![item(Msg::CtxRenamePane, Action::RenamePane)];
@@ -107,9 +109,16 @@ impl ClientContextMenuOverlay {
                     items.push(item(Msg::CtxHubTurnRun, Action::HubTurnRun));
                     items.push(item(Msg::CtxHubTurnStop, Action::HubTurnStop));
                 }
-                // Agent-to-agent conversation, addressed by pane name.
-                if *has_agent {
+                // Agent-to-agent conversation, addressed by pane name. While a
+                // dialog runs, offer only its stop (never start and stop).
+                if *in_dialog {
+                    items.push(item(Msg::CtxPaneDialogStop, Action::PaneDialogStop));
+                } else if *has_agent && !*in_team {
                     items.push(item(Msg::CtxPaneDialog, Action::PaneDialog));
+                }
+                // Team members (any of them) can stop the running team.
+                if *in_team {
+                    items.push(item(Msg::CtxTeamStop, Action::TeamStop));
                 }
                 items.push(item(Msg::CtxClosePane, Action::ClosePane));
                 items
@@ -203,6 +212,16 @@ impl ClientShellState {
         let has_agent = pane_agent
             .and_then(|agent| agent.agent.as_deref())
             .is_some_and(|kind| !kind.trim().is_empty());
+        let has_token = |token: &str| {
+            pane_agent.is_some_and(|agent| {
+                agent
+                    .tokens
+                    .iter()
+                    .any(|(name, value)| name == token && !value.is_empty())
+            })
+        };
+        let in_dialog = has_token(super::start_turns::DIALOG_METADATA_TOKEN);
+        let in_team = has_token(super::start_turns::TEAM_METADATA_TOKEN);
         let is_hub_leader = pane
             .label
             .as_deref()
@@ -218,6 +237,8 @@ impl ClientShellState {
                 single_pane_tab,
                 is_hub_leader,
                 has_agent,
+                in_dialog,
+                in_team,
             },
             x,
             y,
@@ -523,6 +544,12 @@ impl ClientShellState {
             ClientContextMenuAction::HubTurnRun => {
                 self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::LeaderHub);
                 outcome.repaint = true;
+            }
+            ClientContextMenuAction::TeamStop => {
+                self.run_team_stop(pane_id, outcome);
+            }
+            ClientContextMenuAction::PaneDialogStop => {
+                self.run_turn_dialog_stop(pane_id, outcome);
             }
             ClientContextMenuAction::PaneDialog => {
                 self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::Dialog);

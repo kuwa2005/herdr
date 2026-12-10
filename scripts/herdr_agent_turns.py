@@ -70,6 +70,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -2334,7 +2335,19 @@ def registered_hub_notes_dir(pane_id: str | None) -> Path | None:
 
 
 def write_hub_pid(notes_dir: Path, *, leader: str) -> Path:
-    """Record this hub's pid; refuse when another live hub owns *notes_dir*."""
+    """Record this hub's pid; refuse when another live hub owns *notes_dir*
+    or when the leader pane is taking part in a pane-to-pane dialog."""
+    leader_pane = os.environ.get("HERDR_PANE_ID", "").strip()
+    if leader_pane and live_dialog_record(leader_pane) is not None:
+        raise RuntimeError(
+            "this pane is in a pane-to-pane dialog; stop the dialog before "
+            "starting the leader hub"
+        )
+    if leader_pane and live_team_record(leader_pane) is not None:
+        raise RuntimeError(
+            "this pane is a member of a running team; stop the team before "
+            "starting the leader hub"
+        )
     path = notes_dir / HUB_PID_NAME
     try:
         existing = json.loads(path.read_text(encoding="utf-8"))
@@ -7898,6 +7911,195 @@ DIALOG_INLINE_MAX_CHARS = 4000
 DIALOG_END_MARKER = "[END]"
 
 
+DIALOG_METADATA_SOURCE = "user:herdr-dialog"
+DIALOG_METADATA_TOKEN = "herdr_dialog"
+DIALOG_METADATA_GRACE_MS = 5 * 60_000
+
+
+def _runner_registry_path(kind: str, pane_id: str) -> Path:
+    """Per-user ``pane → running runner`` record (``kind``: dialogs/teams)."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", pane_id) or "pane"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(tempfile.gettempdir()) / f"herdr-turns-{kind}-{uid}" / f"{safe}.json"
+
+
+def _read_runner_record(kind: str, pane_id: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(_runner_registry_path(kind, pane_id).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dialog_record_pid(data: dict[str, Any]) -> int | None:
+    try:
+        return int(data.get("pid"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _live_runner_record(kind: str, pane_id: str) -> dict[str, Any] | None:
+    """The pane's record when its runner is alive; drops stale ones."""
+    data = _read_runner_record(kind, pane_id)
+    if data is None:
+        return None
+    pid = _dialog_record_pid(data)
+    if pid is not None and _pid_runs_turns_runner(pid):
+        return data
+    try:
+        _runner_registry_path(kind, pane_id).unlink()
+    except OSError:
+        pass
+    return None
+
+
+def _register_runner(kind: str, panes: list[str], record: dict[str, Any]) -> None:
+    """Record the runner for every participant, all or nothing."""
+    written: list[Path] = []
+    try:
+        for pane_id in panes:
+            path = _runner_registry_path(kind, pane_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+            written.append(path)
+    except OSError as err:
+        for path in written:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise RuntimeError(f"could not record the run: {err}") from err
+
+
+def _unregister_runner(kind: str, panes: list[str], *, pid: int | None = None) -> None:
+    """Remove records owned by *pid* (default: this process)."""
+    owner = os.getpid() if pid is None else pid
+    for pane_id in panes:
+        data = _read_runner_record(kind, pane_id)
+        if data is not None and _dialog_record_pid(data) == owner:
+            try:
+                _runner_registry_path(kind, pane_id).unlink()
+            except OSError:
+                pass
+
+
+def dialog_registry_path(pane_id: str) -> Path:
+    """Per-user ``pane → running dialog`` record (both participants)."""
+    return _runner_registry_path("dialogs", pane_id)
+
+
+def _read_dialog_record(pane_id: str) -> dict[str, Any] | None:
+    return _read_runner_record("dialogs", pane_id)
+
+
+def live_dialog_record(pane_id: str) -> dict[str, Any] | None:
+    """The pane's dialog record when its runner is alive; drops stale ones."""
+    return _live_runner_record("dialogs", pane_id)
+
+
+def team_registry_path(pane_id: str) -> Path:
+    """Per-user ``pane → running team`` record (every member)."""
+    return _runner_registry_path("teams", pane_id)
+
+
+def live_team_record(pane_id: str) -> dict[str, Any] | None:
+    return _live_runner_record("teams", pane_id)
+
+
+def pane_runs_hub(pane_id: str) -> bool:
+    """True when a live leader hub is registered for *pane_id*."""
+    try:
+        data = json.loads(hub_registry_path(pane_id).read_text(encoding="utf-8"))
+        pid = int(data.get("pid"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return False
+    return _pid_runs_turns_runner(pid)
+
+
+def check_dialog_panes_free(panes: list[tuple[str, str]]) -> None:
+    """Raise when a participant is already in a dialog or leads a hub."""
+    for pane_id, name in panes:
+        record = live_dialog_record(pane_id)
+        if record is not None and _dialog_record_pid(record) != os.getpid():
+            raise RuntimeError(
+                f"{name} is already in a dialog (pid {record.get('pid')}); "
+                "stop it first"
+            )
+        if pane_runs_hub(pane_id):
+            raise RuntimeError(
+                f"{name} is running a leader hub; stop the hub before starting a dialog"
+            )
+        if live_team_record(pane_id) is not None:
+            raise RuntimeError(
+                f"{name} is a member of a running team; stop the team before "
+                "starting a dialog"
+            )
+
+
+def register_dialog(panes: list[str], record: dict[str, Any]) -> None:
+    """Record the dialog for every participant, all or nothing."""
+    try:
+        _register_runner("dialogs", panes, record)
+    except RuntimeError as err:
+        raise RuntimeError(str(err).replace("the run", "the dialog")) from err
+
+
+def unregister_dialog(panes: list[str], *, pid: int | None = None) -> None:
+    """Remove dialog records owned by *pid* (default: this process)."""
+    _unregister_runner("dialogs", panes, pid=pid)
+
+
+def report_dialog_metadata(
+    herdr: str,
+    pane_id: str,
+    text: str,
+    *,
+    ttl_ms: int,
+    env: dict[str, str | None] | None = None,
+) -> None:
+    """Show dialog progress on the pane (sidebar state text); best effort."""
+    args = [
+        "pane",
+        "report-metadata",
+        pane_id,
+        "--source",
+        DIALOG_METADATA_SOURCE,
+        "--token",
+        f"{DIALOG_METADATA_TOKEN}={text}",
+        "--state-label",
+        f"working=対話中 {text}",
+        "--state-label",
+        f"idle=対話 {text}",
+        "--state-label",
+        f"done=対話 {text}",
+        "--ttl-ms",
+        str(ttl_ms),
+    ]
+    try:
+        herdr_run(herdr, args, env=env, allow_empty=True)
+    except RuntimeError as err:
+        print(f"turn-dialog: metadata for {pane_id} failed: {err}", flush=True)
+
+
+def clear_dialog_metadata(
+    herdr: str, pane_id: str, *, env: dict[str, str | None] | None = None
+) -> None:
+    args = [
+        "pane",
+        "report-metadata",
+        pane_id,
+        "--source",
+        DIALOG_METADATA_SOURCE,
+        "--clear-token",
+        DIALOG_METADATA_TOKEN,
+        "--clear-state-labels",
+    ]
+    try:
+        herdr_run(herdr, args, env=env, allow_empty=True)
+    except RuntimeError as err:
+        print(f"turn-dialog: clearing metadata for {pane_id} failed: {err}", flush=True)
+
+
 def extract_turn_dialog_argv(argv: list[str]) -> dict[str, Any] | None:
     """Detect ``turn-dialog``; return parsed options or None.
 
@@ -8104,8 +8306,12 @@ def run_pane_dialog(
     run_dir: Path,
     timeout_ms: int,
     env: dict[str, str | None] | None = None,
+    on_round: Any = None,
 ) -> int:
-    """Drive the conversation; return 0 on completion, 1 on failure."""
+    """Drive the conversation; return 0 on completion, 1 on failure.
+
+    *on_round(round_no)* is called before each round (0 = opening message).
+    """
     run_dir.mkdir(parents=True, exist_ok=True)
     transcript = run_dir / "transcript.md"
     with transcript.open("w", encoding="utf-8") as fh:
@@ -8131,6 +8337,8 @@ def run_pane_dialog(
     }
     previous = install_hub_stop_handler()
     try:
+        if on_round is not None:
+            on_round(0)
         path = next_path("a")
         message = _dialog_ask(
             herdr,
@@ -8151,6 +8359,8 @@ def run_pane_dialog(
         record(source_name, message)
         speaker = "a"
         for round_no in range(1, rounds + 1):
+            if on_round is not None:
+                on_round(round_no)
             for _half in range(2):
                 listener = "b" if speaker == "a" else "a"
                 listener_pane, listener_name = sides[listener]
@@ -8219,6 +8429,7 @@ def run_turn_dialog(*, herdr: str, opts: dict[str, Any]) -> int:
         target_name = _dialog_pane_name(herdr, target_pane, env=env)
         _dialog_require_agent(herdr, source_pane, source_name, env=env)
         _dialog_require_agent(herdr, target_pane, target_name, env=env)
+        check_dialog_panes_free([(source_pane, source_name), (target_pane, target_name)])
     except RuntimeError as err:
         return fail(str(err))
 
@@ -8277,10 +8488,40 @@ def run_turn_dialog(*, herdr: str, opts: dict[str, Any]) -> int:
         )
         return 0
 
+    panes = [source_pane, target_pane]
+    timeout_ms = int(timeout_min * 60_000)
+    try:
+        register_dialog(
+            panes,
+            {
+                "pid": os.getpid(),
+                "run_dir": str(run_dir),
+                "panes": panes,
+                "names": [source_name, target_name],
+                "rounds": rounds,
+                "timeout_min": timeout_min,
+            },
+        )
+    except RuntimeError as err:
+        return fail(str(err), 1)
+    progress = {"round": 0}
+
+    def on_round(round_no: int) -> None:
+        progress["round"] = round_no
+        shown = max(round_no, 1)
+        for pane_id, partner in ((source_pane, target_name), (target_pane, source_name)):
+            report_dialog_metadata(
+                herdr,
+                pane_id,
+                f"{shown}/{rounds} ⇄ {partner}",
+                ttl_ms=timeout_ms * 2 + DIALOG_METADATA_GRACE_MS,
+                env=env,
+            )
+
     notify_herdr(
         herdr,
-        f"ペイン間対話を開始: {source_name} ⇄ {target_name}",
-        f"{rounds} 往復 / 記録: {run_dir / 'transcript.md'} / 停止: kill {os.getpid()}",
+        f"ペイン間対話を開始: {source_name} ⇄ {target_name}（{rounds} 往復）",
+        f"記録: {run_dir / 'transcript.md'} / 止めるときは右クリック「対話を停止」",
         env=env,
     )
     try:
@@ -8293,11 +8534,17 @@ def run_turn_dialog(*, herdr: str, opts: dict[str, Any]) -> int:
             topic=topic,
             rounds=rounds,
             run_dir=run_dir,
-            timeout_ms=int(timeout_min * 60_000),
+            timeout_ms=timeout_ms,
             env=env,
+            on_round=on_round,
         )
     except HubStopRequested:
-        notify_herdr(herdr, "ペイン間対話を停止しました", str(run_dir / "transcript.md"), env=env)
+        notify_herdr(
+            herdr,
+            f"ペイン間対話を停止しました（{progress['round']}/{rounds} 往復で終了）",
+            str(run_dir / "transcript.md"),
+            env=env,
+        )
         return 1
     except (RuntimeError, TimeoutError) as err:
         print(f"turn-dialog: {err}", file=sys.stderr, flush=True)
@@ -8308,11 +8555,982 @@ def run_turn_dialog(*, herdr: str, opts: dict[str, Any]) -> int:
             env=env,
         )
         return 1
+    finally:
+        for pane_id in panes:
+            clear_dialog_metadata(herdr, pane_id, env=env)
+        unregister_dialog(panes)
     notify_herdr(
         herdr,
         f"ペイン間対話が終了: {source_name} ⇄ {target_name}",
         f"記録: {run_dir / 'transcript.md'}",
         env=env,
+    )
+    return 0
+
+
+def run_turn_dialog_stop(*, herdr: str) -> int:
+    """Stop the dialog this pane (``HERDR_PANE_ID``) takes part in."""
+    pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not pane_id:
+        print("turn-dialog-stop: HERDR_PANE_ID is not set", file=sys.stderr)
+        return 2
+    data = _read_dialog_record(pane_id)
+    pid = _dialog_record_pid(data) if data else None
+    panes = [p for p in (data or {}).get("panes") or [] if isinstance(p, str)] or [pane_id]
+    if pid is None or not _pid_runs_turns_runner(pid):
+        # Stale: the runner died without cleaning up. Drop records and the
+        # progress display so the start menu comes back.
+        if pid is not None:
+            unregister_dialog(panes, pid=pid)
+        for pane in panes:
+            clear_dialog_metadata(herdr, pane)
+        print("turn-dialog-stop: no running dialog for this pane", file=sys.stderr)
+        notify_herdr(herdr, "実行中のペイン間対話はありません", "表示が残っていたので消しました")
+        return 1
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as err:
+        print(f"turn-dialog-stop: could not signal {pid}: {err}", file=sys.stderr)
+        return 1
+    try:
+        wait_min = float((data or {}).get("timeout_min") or DIALOG_DEFAULT_TIMEOUT_MIN)
+    except (TypeError, ValueError):
+        wait_min = float(DIALOG_DEFAULT_TIMEOUT_MIN)
+    print(f"turn-dialog-stop: sent stop to dialog pid {pid}")
+    notify_herdr(
+        herdr,
+        "ペイン間対話を停止しています",
+        f"相手の返信待ちのため、最大 {wait_min:g} 分は動き続けることがあります",
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# turn-team (stage 0): one leader + up to 3 members, one case, no deps.
+# The leader only plans and judges; this runner dispatches, waits, records.
+# ---------------------------------------------------------------------------
+
+TEAM_MAX_PANES = 4
+TEAM_LEADER_ROLE = "leader"
+TEAM_CASE = "main"
+TEAM_METADATA_SOURCE = "user:herdr-team"
+TEAM_METADATA_TOKEN = "herdr_team"
+TEAM_DEFAULT_STEPS = 6
+TEAM_MAX_STEPS = 20
+TEAM_DEFAULT_TIMEOUT_MIN = 30.0
+TEAM_REPLY_STABLE_SECONDS = 2.0
+TEAM_REPLY_END = "REPLY_END"
+TEAM_PLAN_SCHEMA_VERSION = 1
+TEAM_PLAN_STATUSES = ("CONTINUE", "DONE", "ASK", "STOP")
+TEAM_ROLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+TEAM_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+TEAM_TASK_MAX_CHARS = 8000
+TEAM_RESULT_MAX_CHARS = 3000
+
+_TEAM_STOP = threading.Event()
+
+
+@dataclass
+class TeamMember:
+    role: str
+    pane_ref: str
+    title: str
+    mode: str
+    instructions: str = ""
+    deliverable: str = ""
+    report_to: str = TEAM_LEADER_ROLE
+    pane: str = ""
+    name: str = ""
+
+
+@dataclass
+class TeamTask:
+    id: str
+    role: str
+    instructions: str
+    step: int
+    state: str = "queued"
+    attempt: int = 1
+    nonce: str = ""
+    reply_path: str = ""
+    result: str = ""
+    error: str = ""
+
+
+def parse_team_member_spec(spec: str) -> dict[str, str]:
+    """``PANE=ROLE[:MODE]`` → member dict."""
+    pane, sep, rest = spec.partition("=")
+    if not sep or not pane.strip() or not rest.strip():
+        raise RuntimeError(f"--member must be PANE=ROLE[:MODE], got {spec!r}")
+    role, _, mode = rest.partition(":")
+    out = {"pane": pane.strip(), "role": role.strip()}
+    if mode.strip():
+        out["mode"] = mode.strip()
+    return out
+
+
+def load_team_file(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read ``team.toml``: optional goal/steps/timeout_min + ``[[member]]``."""
+    import tomllib
+
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise RuntimeError(f"cannot read team file {path}: {err}") from err
+    members = data.get("member") or data.get("members") or []
+    if not isinstance(members, list) or not all(isinstance(m, dict) for m in members):
+        raise RuntimeError(f"{path}: [[member]] entries are required")
+    settings = {k: data[k] for k in ("goal", "steps", "timeout_min") if k in data}
+    return settings, members
+
+
+def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
+    """Validate a team definition (leader first in the result)."""
+    if not 2 <= len(raw_members) <= TEAM_MAX_PANES:
+        raise RuntimeError(
+            f"a team needs 2-{TEAM_MAX_PANES} panes (one leader), got {len(raw_members)}"
+        )
+    members: list[TeamMember] = []
+    roles: set[str] = set()
+    panes: set[str] = set()
+    for raw in raw_members:
+        role = str(raw.get("role") or "").strip()
+        pane = str(raw.get("pane") or "").strip()
+        if not TEAM_ROLE_KEY_RE.match(role):
+            raise RuntimeError(
+                f"role {role!r} must match [a-z][a-z0-9_-]* (e.g. impl, qa, legal)"
+            )
+        if role in roles:
+            raise RuntimeError(f"role {role!r} is used twice")
+        if not pane:
+            raise RuntimeError(f"role {role!r} has no pane")
+        if pane in panes:
+            raise RuntimeError(f"pane {pane!r} is used twice")
+        roles.add(role)
+        panes.add(pane)
+        spec = lookup_hub_role(role) or lookup_hub_role(str(raw.get("title") or ""))
+        requested = raw.get("mode")
+        if requested is not None and normalize_hub_mode(str(requested)) is None:
+            raise RuntimeError(f"role {role!r}: mode must be read or write")
+        if role == TEAM_LEADER_ROLE:
+            mode = HUB_MODE_READ
+            title = str(raw.get("title") or "リーダー")
+        else:
+            mode = resolve_hub_assignment_mode(
+                role if spec is None else spec.key,
+                None if requested is None else str(requested),
+                str(raw.get("instructions") or ""),
+            )
+            title = str(raw.get("title") or (spec.title if spec else role))
+        members.append(
+            TeamMember(
+                role=role,
+                pane_ref=pane,
+                title=title,
+                mode=mode,
+                instructions=str(raw.get("instructions") or (spec.duty if spec else "")),
+                deliverable=str(raw.get("deliverable") or ""),
+                report_to=str(raw.get("report_to") or TEAM_LEADER_ROLE),
+            )
+        )
+    leaders = [m for m in members if m.role == TEAM_LEADER_ROLE]
+    if len(leaders) != 1:
+        raise RuntimeError(f"a team needs exactly one role {TEAM_LEADER_ROLE!r}")
+    return leaders + [m for m in members if m.role != TEAM_LEADER_ROLE]
+
+
+def resolve_team_panes(
+    herdr: str, members: list[TeamMember], *, env: dict[str, str | None] | None = None
+) -> None:
+    seen: set[str] = set()
+    for member in members:
+        member.pane = resolve_pane_by_name(herdr, member.pane_ref, env=env)
+        if member.pane in seen:
+            raise RuntimeError(f"{member.pane_ref!r} is the same pane as another member")
+        seen.add(member.pane)
+        member.name = _dialog_pane_name(herdr, member.pane, env=env)
+        _dialog_require_agent(herdr, member.pane, member.name, env=env)
+
+
+def check_team_panes_free(members: list[TeamMember]) -> None:
+    for member in members:
+        record = live_team_record(member.pane)
+        if record is not None and _dialog_record_pid(record) != os.getpid():
+            raise RuntimeError(f"{member.name} is already in a running team")
+        if live_dialog_record(member.pane) is not None:
+            raise RuntimeError(f"{member.name} is in a pane-to-pane dialog; stop it first")
+        if pane_runs_hub(member.pane):
+            raise RuntimeError(f"{member.name} is running a leader hub; stop it first")
+
+
+def new_team_nonce() -> str:
+    return secrets.token_hex(12)
+
+
+def wait_for_stable_file(
+    path: Path, *, stable_seconds: float = TEAM_REPLY_STABLE_SECONDS, tries: int = 5
+) -> str | None:
+    """Return the file text once its size stopped changing ('' if empty)."""
+    for _ in range(tries):
+        try:
+            before = path.stat().st_size
+        except OSError:
+            return None
+        time.sleep(stable_seconds)
+        try:
+            after = path.stat().st_size
+        except OSError:
+            return None
+        if before == after:
+            try:
+                return path.read_text(encoding="utf-8")
+            except OSError:
+                return None
+    return None
+
+
+def parse_team_reply(text: str | None, nonce: str) -> tuple[str, str]:
+    """``(status, body)``; status is ok / missing / mismatch.
+
+    The first non-empty line must carry the nonce; a trailing ``REPLY_END``
+    line is optional and stripped.
+    """
+    if text is None or not text.strip():
+        return "missing", ""
+    lines = text.strip().splitlines()
+    if nonce not in lines[0]:
+        return "mismatch", ""
+    body = lines[1:]
+    if body and body[-1].strip() == TEAM_REPLY_END:
+        body = body[:-1]
+    return "ok", "\n".join(body).strip()
+
+
+def validate_team_plan(
+    text: str | None,
+    *,
+    nonce: str,
+    workers: dict[str, TeamMember],
+    used_ids: set[str],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Strictly validate the leader's plan.json; never partially accept."""
+    errors: list[str] = []
+    if text is None or not text.strip():
+        return None, ["plan file is missing or empty"]
+    try:
+        plan = json.loads(text)
+    except json.JSONDecodeError as err:
+        return None, [f"plan is not valid JSON: {err}"]
+    if not isinstance(plan, dict):
+        return None, ["plan must be a JSON object"]
+    if plan.get("schema_version") != TEAM_PLAN_SCHEMA_VERSION:
+        errors.append(f"schema_version must be {TEAM_PLAN_SCHEMA_VERSION}")
+    if plan.get("nonce") != nonce:
+        errors.append("nonce does not match this request")
+    status = plan.get("status")
+    if status not in TEAM_PLAN_STATUSES:
+        errors.append(f"status must be one of {', '.join(TEAM_PLAN_STATUSES)}")
+    summary = plan.get("summary", "")
+    if not isinstance(summary, str):
+        errors.append("summary must be a string")
+    tasks = plan.get("tasks", [])
+    if not isinstance(tasks, list):
+        errors.append("tasks must be a list")
+        tasks = []
+    if status == "CONTINUE" and not tasks:
+        errors.append("status CONTINUE needs at least one task")
+    seen: set[str] = set()
+    normalized: list[dict[str, str]] = []
+    for index, task in enumerate(tasks):
+        where = f"tasks[{index}]"
+        if not isinstance(task, dict):
+            errors.append(f"{where} must be an object")
+            continue
+        task_id = task.get("id")
+        to = task.get("to")
+        instructions = task.get("instructions")
+        if not isinstance(task_id, str) or not TEAM_TASK_ID_RE.match(task_id):
+            errors.append(f"{where}.id must match [A-Za-z0-9][A-Za-z0-9_-]*")
+        elif task_id in seen or task_id in used_ids:
+            errors.append(f"{where}.id {task_id!r} is already used")
+        else:
+            seen.add(task_id)
+        if to not in workers:
+            errors.append(
+                f"{where}.to must be one of {', '.join(workers)} (not the leader)"
+            )
+        if not isinstance(instructions, str) or not instructions.strip():
+            errors.append(f"{where}.instructions is required")
+        elif len(instructions) > TEAM_TASK_MAX_CHARS:
+            errors.append(f"{where}.instructions is longer than {TEAM_TASK_MAX_CHARS} chars")
+        if isinstance(task_id, str) and isinstance(to, str) and isinstance(instructions, str):
+            normalized.append({"id": task_id, "to": to, "instructions": instructions.strip()})
+    if errors:
+        return None, errors
+    return {
+        "status": status,
+        "summary": summary.strip(),
+        "tasks": normalized if status == "CONTINUE" else [],
+    }, []
+
+
+def team_roster_text(members: list[TeamMember]) -> str:
+    rows = []
+    for m in members:
+        mode = "書き込み（1 人ずつ順番）" if m.mode == HUB_MODE_WRITE else "読み取り（並列可）"
+        line = f"- {m.role}（{m.title}、ペイン「{m.name}」、{mode}）"
+        if m.instructions:
+            line += f"：{m.instructions}"
+        if m.deliverable:
+            line += f" / 成果物：{m.deliverable}"
+        rows.append(line)
+    return "\n".join(rows)
+
+
+def team_leader_prompt(
+    *,
+    goal: str,
+    members: list[TeamMember],
+    step: int,
+    steps: int,
+    plan_path: Path,
+    nonce: str,
+    results_text: str,
+    errors: list[str] | None = None,
+) -> str:
+    workers = [m.role for m in members if m.role != TEAM_LEADER_ROLE]
+    example = {
+        "schema_version": TEAM_PLAN_SCHEMA_VERSION,
+        "nonce": nonce,
+        "status": "CONTINUE",
+        "summary": "今の状況と判断の要約",
+        "tasks": [{"id": f"s{step}-1", "to": workers[0], "instructions": "具体的な依頼内容"}],
+    }
+    parts = [
+        f"[チーム運営 step {step}/{steps}] あなたはこのチームのリーダーです。",
+        "あなた自身は作業せず、作業の分解・割り当てと、結果の判定だけを行います。",
+        f"目的: {goal}",
+        "",
+        "メンバー:",
+        team_roster_text(members),
+        "",
+    ]
+    if results_text:
+        parts += ["前の step の結果:", results_text, ""]
+    if errors:
+        parts += [
+            "前回の計画ファイルは次の理由で受け付けられませんでした。直して書き直してください:",
+            *[f"- {e}" for e in errors],
+            "",
+        ]
+    parts += [
+        f"次の形式の JSON だけを、ファイル {plan_path} に書いてください（ほかのパスには書かない）。",
+        json.dumps(example, ensure_ascii=False, indent=2),
+        "",
+        "- status: CONTINUE（tasks を実行する）/ DONE（目的を達成）/ ASK（ユーザーの判断が必要、summary に質問を書く）/ STOP（中止）",
+        f"- tasks[].to は {', '.join(workers)} のどれか。id はこの実行の中で重複しない英数字。",
+        "- 同じメンバーへの複数の task は順番に、書き込みメンバーの task は 1 つずつ実行されます。",
+        f"- nonce は必ず {nonce} のままにしてください。",
+        "書き終えたら、それ以上の作業はせずに待機してください。",
+    ]
+    return "\n".join(parts)
+
+
+def team_task_prompt(
+    *,
+    member: TeamMember,
+    task: TeamTask,
+    goal: str,
+    reply_path: Path,
+    workdir_note: str,
+) -> str:
+    parts = [
+        f"[case={TEAM_CASE} task={task.id} attempt={task.attempt} from=leader "
+        f"to={member.role} reply={reply_path}]",
+        f"あなたはチームの「{member.title}」（role: {member.role}）です。チームの目的: {goal}",
+    ]
+    if member.instructions:
+        parts.append(f"担当範囲: {member.instructions}")
+    if member.deliverable:
+        parts.append(f"期待する成果物: {member.deliverable}")
+    if member.mode == HUB_MODE_READ:
+        parts.append("あなたは読み取り担当です。ファイルを編集しないでください。")
+    if workdir_note:
+        parts.append(workdir_note)
+    parts += [
+        "",
+        "依頼:",
+        task.instructions,
+        "",
+        f"結果は、ファイル {reply_path} だけに書いてください（ほかのパスや画面だけの回答は受け付けられません）。",
+        f"1 行目には必ず {task.nonce} とだけ書き、2 行目から結果（{member.report_to} への報告）を書き、"
+        f"最後の行に {TEAM_REPLY_END} と書いてください。",
+        "書き終えたら、それ以上の作業はせずに待機してください。",
+    ]
+    return "\n".join(parts)
+
+
+class TeamRun:
+    """State of one team run: tasks.json / status.md / progress display."""
+
+    def __init__(
+        self,
+        *,
+        herdr: str,
+        goal: str,
+        members: list[TeamMember],
+        run_dir: Path,
+        steps: int,
+        timeout_ms: int,
+        workdir: Path,
+        env: dict[str, str | None] | None = None,
+    ) -> None:
+        self.herdr = herdr
+        self.goal = goal
+        self.members = members
+        self.leader = members[0]
+        self.workers = {m.role: m for m in members[1:]}
+        self.run_dir = run_dir
+        self.case_dir = run_dir / "cases" / TEAM_CASE
+        self.steps = steps
+        self.timeout_ms = timeout_ms
+        self.workdir = workdir
+        self.env = env
+        self.tasks: list[TeamTask] = []
+        self.plans: list[dict[str, Any]] = []
+        self.outcome = "running"
+        self.lock = threading.Lock()
+        self.writer_lock = threading.Lock()
+
+    # -- records -----------------------------------------------------------
+    def save(self) -> None:
+        with self.lock:
+            data = {
+                "schema_version": 1,
+                "goal": self.goal,
+                "case": TEAM_CASE,
+                "outcome": self.outcome,
+                "members": [
+                    {"role": m.role, "pane": m.pane, "name": m.name, "title": m.title, "mode": m.mode}
+                    for m in self.members
+                ],
+                "plans": self.plans,
+                "tasks": [vars(t) for t in self.tasks],
+            }
+            self.case_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.run_dir / "tasks.json.tmp"
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.run_dir / "tasks.json")
+            lines = [
+                f"# チームの状況（{datetime.now().isoformat(timespec='seconds')}）",
+                "",
+                f"- 目的: {self.goal}",
+                f"- 状態: {self.outcome}",
+                "",
+                "| step | task | 担当 | 状態 | 返信 |",
+                "|---|---|---|---|---|",
+            ]
+            for t in self.tasks:
+                lines.append(
+                    f"| {t.step} | {t.id} | {t.role} | {t.state}"
+                    f"{'（' + t.error + '）' if t.error else ''} | {t.reply_path or '-'} |"
+                )
+            (self.run_dir / "status.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def show(self, member: TeamMember, text: str) -> None:
+        args = [
+            "pane", "report-metadata", member.pane,
+            "--source", TEAM_METADATA_SOURCE,
+            "--token", f"{TEAM_METADATA_TOKEN}={text}",
+            "--state-label", f"working=チーム {text}",
+            "--state-label", f"idle=チーム {text}",
+            "--state-label", f"done=チーム {text}",
+            "--ttl-ms", str(self.timeout_ms * 2 + DIALOG_METADATA_GRACE_MS),
+        ]
+        try:
+            herdr_run(self.herdr, args, env=self.env, allow_empty=True)
+        except RuntimeError as err:
+            print(f"turn-team: metadata for {member.pane} failed: {err}", flush=True)
+
+    def clear_display(self) -> None:
+        for member in self.members:
+            args = [
+                "pane", "report-metadata", member.pane,
+                "--source", TEAM_METADATA_SOURCE,
+                "--clear-token", TEAM_METADATA_TOKEN,
+                "--clear-state-labels",
+            ]
+            try:
+                herdr_run(self.herdr, args, env=self.env, allow_empty=True)
+            except RuntimeError as err:
+                print(f"turn-team: clearing metadata for {member.pane} failed: {err}", flush=True)
+
+    # -- leader lane -------------------------------------------------------
+    def ask_leader(self, step: int, results_text: str) -> dict[str, Any] | None:
+        """Get one valid plan (one retry on an invalid one); None if unusable."""
+        used = {t.id for t in self.tasks}
+        errors: list[str] | None = None
+        for attempt in (1, 2):
+            nonce = new_team_nonce()
+            plan_path = self.case_dir / "steps" / f"{step:02d}" / f"attempt-{attempt}" / "plan.json"
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text("", encoding="utf-8")
+            self.show(self.leader, f"step {step}/{self.steps} 計画中")
+            prompt_and_wait(
+                self.herdr,
+                self.leader.pane,
+                team_leader_prompt(
+                    goal=self.goal,
+                    members=self.members,
+                    step=step,
+                    steps=self.steps,
+                    plan_path=plan_path,
+                    nonce=nonce,
+                    results_text=results_text,
+                    errors=errors,
+                ),
+                timeout_ms=self.timeout_ms,
+                env=self.env,
+            )
+            plan, errors = validate_team_plan(
+                wait_for_stable_file(plan_path),
+                nonce=nonce,
+                workers=self.workers,
+                used_ids=used,
+            )
+            self.plans.append(
+                {"step": step, "attempt": attempt, "path": str(plan_path), "errors": errors}
+            )
+            if plan is not None:
+                self.plans[-1].update({"status": plan["status"], "summary": plan["summary"]})
+                return plan
+            print(f"turn-team: step {step} plan rejected: {errors}", flush=True)
+        return None
+
+    # -- member lanes ------------------------------------------------------
+    def run_task(self, task: TeamTask, workdir_note: str) -> None:
+        member = self.workers[task.role]
+        if _TEAM_STOP.is_set():
+            task.state = "held"
+            self.save()
+            return
+        attempt_dir = self.case_dir / "tasks" / task.id / f"attempt-{task.attempt}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        reply = attempt_dir / "reply.md"
+        reply.write_text("", encoding="utf-8")
+        task.nonce = new_team_nonce()
+        task.reply_path = str(reply)
+        (attempt_dir / "reply.expected").write_text(
+            json.dumps(
+                {"case": TEAM_CASE, "task": task.id, "attempt": task.attempt, "nonce": task.nonce},
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        task.state = "running"
+        self.save()
+        self.show(member, f"{task.id} 実行中")
+        prompt = team_task_prompt(
+            member=member, task=task, goal=self.goal, reply_path=reply, workdir_note=workdir_note
+        )
+        try:
+            prompt_and_wait(self.herdr, member.pane, prompt, timeout_ms=self.timeout_ms, env=self.env)
+            status, body = parse_team_reply(wait_for_stable_file(reply), task.nonce)
+            if status == "missing":
+                prompt_and_wait(
+                    self.herdr,
+                    member.pane,
+                    f"task {task.id} の結果がファイル {reply} に書かれていません。"
+                    f"1 行目に {task.nonce}、最後の行に {TEAM_REPLY_END} を付けて、そのファイルに書いてください。",
+                    timeout_ms=self.timeout_ms,
+                    env=self.env,
+                )
+                status, body = parse_team_reply(wait_for_stable_file(reply), task.nonce)
+            if status == "ok":
+                task.state = "done"
+                task.result = body
+            else:
+                task.state = "failed"
+                task.error = "返信がありません" if status == "missing" else "nonce が一致しません"
+        except (RuntimeError, TimeoutError) as err:
+            task.state = "failed"
+            task.error = _truncate_chars(str(err), 200)
+            interrupt_agent_if_busy(self.herdr, member.pane, env=self.env)
+        finally:
+            self.show(member, "待機中")
+            self.save()
+
+    def run_step(self, step: int, plan: dict[str, Any]) -> None:
+        new_tasks = [
+            TeamTask(id=t["id"], role=t["to"], instructions=t["instructions"], step=step)
+            for t in plan["tasks"]
+        ]
+        self.tasks.extend(new_tasks)
+        self.save()
+        has_writer = any(self.workers[t.role].mode == HUB_MODE_WRITE for t in new_tasks)
+        snapshot = None
+        if has_writer and any(self.workers[t.role].mode == HUB_MODE_READ for t in new_tasks):
+            try:
+                snapshot = create_reader_snapshot(self.workdir, f"team-{step}")
+            except RuntimeError as err:
+                print(f"turn-team: reader snapshot failed: {err}", flush=True)
+        reader_note = (
+            f"作業フォルダ: {snapshot.workdir_view}（参照用のコピー。元のフォルダは書き込み担当が編集中）"
+            if snapshot is not None
+            else ""
+        )
+
+        def lane(role: str) -> None:
+            member = self.workers[role]
+            for task in [t for t in new_tasks if t.role == role]:
+                if member.mode == HUB_MODE_WRITE:
+                    with self.writer_lock:
+                        self.run_task(task, "")
+                else:
+                    self.run_task(task, reader_note)
+
+        threads = [
+            threading.Thread(target=lane, args=(role,), daemon=True)
+            for role in dict.fromkeys(t.role for t in new_tasks)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            remove_reader_snapshot(snapshot)
+
+    def results_text(self, step: int) -> str:
+        rows = []
+        for t in [t for t in self.tasks if t.step == step]:
+            head = f"- {t.id}（{t.role}）: {t.state}"
+            if t.error:
+                head += f"（{t.error}）"
+            rows.append(head)
+            if t.result:
+                rows.append(_truncate_chars(t.result, TEAM_RESULT_MAX_CHARS))
+                rows.append(f"  （全文: {t.reply_path}）")
+        return "\n".join(rows)
+
+    def run(self) -> str:
+        """Run the leader loop; returns the outcome."""
+        results = ""
+        for step in range(1, self.steps + 1):
+            if _TEAM_STOP.is_set():
+                self.outcome = "stopped"
+                break
+            plan = self.ask_leader(step, results)
+            if plan is None:
+                self.outcome = "plan-invalid"
+                break
+            if plan["status"] != "CONTINUE":
+                self.outcome = {"DONE": "done", "ASK": "asking", "STOP": "stopped-by-leader"}[
+                    plan["status"]
+                ]
+                self.plans[-1]["final"] = True
+                break
+            self.show(self.leader, f"step {step}/{self.steps} 実行待ち")
+            self.run_step(step, plan)
+            results = self.results_text(step)
+        else:
+            self.outcome = "step-limit"
+        if _TEAM_STOP.is_set() and self.outcome in {"running", "step-limit"}:
+            self.outcome = "stopped"
+        for task in self.tasks:
+            if task.state == "queued":
+                task.state = "held"
+        self.save()
+        return self.outcome
+
+
+def install_team_stop_handler() -> Any:
+    """SIGTERM → team stop flag only (running tasks finish normally)."""
+    _TEAM_STOP.clear()
+
+    def _handler(signum, frame):  # noqa: ARG001
+        _TEAM_STOP.set()
+
+    try:
+        return signal.signal(signal.SIGTERM, _handler)
+    except (ValueError, OSError):
+        return None
+
+
+def extract_turn_team_argv(argv: list[str]) -> dict[str, Any] | None:
+    """``turn-team start|stop ...`` → options (None when not turn-team)."""
+    if not argv or argv[0] not in {"turn-team", "/turn-team"}:
+        return None
+    items = list(argv[1:])
+    action = items.pop(0) if items and items[0] in {"start", "stop"} else "start"
+    opts: dict[str, Any] = {
+        "action": action,
+        "team": None,
+        "members": [],
+        "leader": None,
+        "goal": "",
+        "steps": None,
+        "timeout_min": None,
+        "notes_dir": None,
+        "run_dir": None,
+        "daemon": False,
+        "dry_run": False,
+    }
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item == "--daemon":
+            opts["daemon"] = True
+            i += 1
+            continue
+        if item in {"--dry-run", "-n"}:
+            opts["dry_run"] = True
+            i += 1
+            continue
+        matched = False
+        for flag, key in (
+            ("--team", "team"),
+            ("--member", "members"),
+            ("--leader", "leader"),
+            ("--goal", "goal"),
+            ("--steps", "steps"),
+            ("--timeout-min", "timeout_min"),
+            ("--notes-dir", "notes_dir"),
+            ("--run-dir", "run_dir"),
+        ):
+            if item == flag and i + 1 < len(items):
+                value = items[i + 1]
+                i += 2
+            elif item.startswith(flag + "="):
+                value = item.split("=", 1)[1]
+                i += 1
+            else:
+                continue
+            if key == "members":
+                opts["members"].append(value)
+            elif key in {"team", "notes_dir", "run_dir"}:
+                opts[key] = Path(value)
+            else:
+                opts[key] = value
+            matched = True
+            break
+        if not matched:
+            opts["goal"] = f"{opts['goal']} {item}".strip()
+            i += 1
+    return opts
+
+
+def _team_definition(opts: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    settings: dict[str, Any] = {}
+    raw: list[dict[str, Any]] = []
+    if opts.get("team") is not None:
+        settings, raw = load_team_file(Path(opts["team"]))
+    if opts.get("leader"):
+        raw = [m for m in raw if str(m.get("role")) != TEAM_LEADER_ROLE]
+        raw.insert(0, {"pane": str(opts["leader"]), "role": TEAM_LEADER_ROLE})
+    for spec in opts.get("members") or []:
+        raw.append(parse_team_member_spec(spec))
+    return raw, settings
+
+
+def run_turn_team(*, herdr: str, opts: dict[str, Any]) -> int:
+    if opts.get("action") == "stop":
+        return run_turn_team_stop(herdr=herdr)
+    env: dict[str, str | None] | None = None
+
+    def fail(message: str, code: int = 2) -> int:
+        print(f"turn-team: {message}", file=sys.stderr, flush=True)
+        notify_herdr(herdr, "チームを開始できません", message, env=env)
+        return code
+
+    try:
+        raw, settings = _team_definition(opts)
+        members = build_team(raw)
+        goal = str(opts.get("goal") or settings.get("goal") or "").strip()
+        if not goal:
+            raise RuntimeError("--goal is required")
+        steps = int(opts.get("steps") or settings.get("steps") or TEAM_DEFAULT_STEPS)
+        if not 1 <= steps <= TEAM_MAX_STEPS:
+            raise RuntimeError(f"steps must be 1-{TEAM_MAX_STEPS}")
+        timeout_min = float(
+            opts.get("timeout_min") or settings.get("timeout_min") or TEAM_DEFAULT_TIMEOUT_MIN
+        )
+        if timeout_min <= 0:
+            raise RuntimeError("timeout_min must be positive")
+        resolve_team_panes(herdr, members, env=env)
+        check_team_panes_free(members)
+    except (RuntimeError, ValueError) as err:
+        return fail(str(err))
+
+    run_dir = opts.get("run_dir")
+    if run_dir is None:
+        notes_dir = opts.get("notes_dir") or Path.cwd() / "team-notes"
+        run_dir = Path(notes_dir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir = Path(run_dir).resolve()
+
+    if opts.get("dry_run"):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "goal": goal,
+                    "steps": steps,
+                    "run_dir": str(run_dir),
+                    "members": [
+                        {"role": m.role, "pane": m.pane, "name": m.name, "mode": m.mode, "title": m.title}
+                        for m in members
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if opts.get("daemon"):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_path = run_dir / "team.log"
+        child = [sys.executable, str(Path(__file__).resolve()), "turn-team", "start"]
+        # Pass the same definition through: the team file (resolved path)
+        # plus any CLI overrides, so the child validates exactly this team.
+        if opts.get("team") is not None:
+            child.append(f"--team={Path(opts['team']).resolve()}")
+        if opts.get("leader"):
+            child.append(f"--leader={opts['leader']}")
+        child += [f"--member={spec}" for spec in opts.get("members") or []]
+        child += [
+            f"--goal={goal}",
+            f"--steps={steps}",
+            f"--timeout-min={timeout_min}",
+            f"--run-dir={run_dir}",
+        ]
+        with open(log_path, "a", encoding="utf-8") as log_f:
+            proc = subprocess.Popen(
+                child,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                env=os.environ.copy(),
+                cwd=str(Path.cwd()),
+            )
+        print(json.dumps({"ok": True, "pid": proc.pid, "log": str(log_path), "run_dir": str(run_dir)}))
+        return 0
+
+    panes = [m.pane for m in members]
+    try:
+        _register_runner(
+            "teams",
+            panes,
+            {
+                "pid": os.getpid(),
+                "run_dir": str(run_dir),
+                "panes": panes,
+                "timeout_min": timeout_min,
+            },
+        )
+    except RuntimeError as err:
+        return fail(str(err), 1)
+    run = TeamRun(
+        herdr=herdr,
+        goal=goal,
+        members=members,
+        run_dir=run_dir,
+        steps=steps,
+        timeout_ms=int(timeout_min * 60_000),
+        workdir=Path.cwd(),
+        env=env,
+    )
+    previous = install_team_stop_handler()
+    names = " / ".join(f"{m.role}={m.name}" for m in members)
+    notify_herdr(
+        herdr,
+        f"チームを開始: {len(members)} ペイン",
+        f"{names} / 状況: {run_dir / 'status.md'} / 止めるときは右クリック「チームを停止」",
+        env=env,
+    )
+    outcome = "failed"
+    try:
+        run.save()
+        outcome = run.run()
+    except (RuntimeError, TimeoutError) as err:
+        run.outcome = outcome = "failed"
+        print(f"turn-team: {err}", file=sys.stderr, flush=True)
+        notify_herdr(herdr, "チームが失敗しました", f"{err} / ログ: {run_dir / 'team.log'}", env=env)
+    finally:
+        try:
+            run.save()
+        except OSError:
+            pass
+        run.clear_display()
+        _unregister_runner("teams", panes)
+        try:
+            signal.signal(signal.SIGTERM, previous or signal.SIG_DFL)
+        except (ValueError, OSError, TypeError):
+            pass
+    messages = {
+        "done": "チームが目的を達成しました",
+        "asking": "リーダーが確認を求めています",
+        "stopped": "チームを停止しました",
+        "stopped-by-leader": "リーダーがチームを中止しました",
+        "plan-invalid": "リーダーの計画が受け付けられず停止しました",
+        "step-limit": "step の上限に達したため終了しました",
+    }
+    if outcome in messages:
+        summary = run.plans[-1].get("summary", "") if run.plans else ""
+        notify_herdr(
+            herdr,
+            messages[outcome],
+            f"{summary} / 状況: {run_dir / 'status.md'}".strip(" /"),
+            env=env,
+        )
+    return 0 if outcome == "done" else 1
+
+
+def run_turn_team_stop(*, herdr: str) -> int:
+    """Stop the team this pane (``HERDR_PANE_ID``) belongs to."""
+    pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not pane_id:
+        print("turn-team stop: HERDR_PANE_ID is not set", file=sys.stderr)
+        return 2
+    data = _read_runner_record("teams", pane_id)
+    pid = _dialog_record_pid(data) if data else None
+    panes = [p for p in (data or {}).get("panes") or [] if isinstance(p, str)] or [pane_id]
+    if pid is None or not _pid_runs_turns_runner(pid):
+        if pid is not None:
+            _unregister_runner("teams", panes, pid=pid)
+        for pane in panes:
+            try:
+                herdr_run(
+                    herdr,
+                    [
+                        "pane", "report-metadata", pane,
+                        "--source", TEAM_METADATA_SOURCE,
+                        "--clear-token", TEAM_METADATA_TOKEN,
+                        "--clear-state-labels",
+                    ],
+                    allow_empty=True,
+                )
+            except RuntimeError:
+                pass
+        print("turn-team stop: no running team for this pane", file=sys.stderr)
+        notify_herdr(herdr, "実行中のチームはありません", "表示が残っていたので消しました")
+        return 1
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as err:
+        print(f"turn-team stop: could not signal {pid}: {err}", file=sys.stderr)
+        return 1
+    try:
+        wait_min = float((data or {}).get("timeout_min") or TEAM_DEFAULT_TIMEOUT_MIN)
+    except (TypeError, ValueError):
+        wait_min = TEAM_DEFAULT_TIMEOUT_MIN
+    print(f"turn-team stop: sent stop to team pid {pid}")
+    notify_herdr(
+        herdr,
+        "チームを停止しています",
+        f"新しい依頼は送りません。実行中の作業が終わるまで最大 {wait_min:g} 分かかることがあります",
     )
     return 0
 
@@ -8370,6 +9588,13 @@ def main(argv: list[str] | None = None) -> int:
             elif item.startswith("--notes-dir="):
                 stop_notes = Path(item.split("=", 1)[1])
         return run_turn_stop(herdr=herdr, notes_dir=stop_notes)
+
+    turn_team = extract_turn_team_argv(raw_argv)
+    if turn_team is not None:
+        return run_turn_team(herdr=herdr, opts=turn_team)
+
+    if raw_argv and raw_argv[0] in {"turn-dialog-stop", "/turn-dialog-stop"}:
+        return run_turn_dialog_stop(herdr=herdr)
 
     turn_dialog = extract_turn_dialog_argv(raw_argv)
     if turn_dialog is not None:

@@ -11,6 +11,12 @@ pub(super) const SPAWN_REPORTS_MAX: u32 = 7;
 pub(super) const DIALOG_ROUNDS_DEFAULT: u32 = 3;
 pub(super) const DIALOG_ROUNDS_MIN: u32 = 1;
 pub(super) const DIALOG_ROUNDS_MAX: u32 = 20;
+/// Display-metadata token that ``herdr-turns turn-dialog`` sets on both
+/// participants while a dialog runs.
+pub(super) const DIALOG_METADATA_TOKEN: &str = "herdr_dialog";
+/// Display-metadata token that ``herdr-turns turn-team`` sets on every
+/// member while a team runs.
+pub(super) const TEAM_METADATA_TOKEN: &str = "herdr_team";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StartTurnsLaunch {
@@ -94,6 +100,40 @@ pub(super) fn build_pane_dialog_launch(
             workdir.join("dialog-notes").display().to_string(),
             "--daemon".into(),
         ],
+        env: vec![
+            ("HERDR_ENV".into(), "1".into()),
+            ("HERDR_PANE_ID".into(), pane_id.to_owned()),
+        ],
+        workdir: workdir.to_path_buf(),
+    }
+}
+
+/// Build ``herdr-turns turn-dialog-stop`` for the pane's running dialog.
+pub(super) fn build_dialog_stop_launch(
+    pane_id: &str,
+    workdir: &Path,
+    program: &str,
+) -> StartTurnsLaunch {
+    StartTurnsLaunch {
+        program: program.to_owned(),
+        args: vec!["turn-dialog-stop".into()],
+        env: vec![
+            ("HERDR_ENV".into(), "1".into()),
+            ("HERDR_PANE_ID".into(), pane_id.to_owned()),
+        ],
+        workdir: workdir.to_path_buf(),
+    }
+}
+
+/// Build ``herdr-turns turn-team stop`` for the pane's running team.
+pub(super) fn build_team_stop_launch(
+    pane_id: &str,
+    workdir: &Path,
+    program: &str,
+) -> StartTurnsLaunch {
+    StartTurnsLaunch {
+        program: program.to_owned(),
+        args: vec!["turn-team".into(), "stop".into()],
         env: vec![
             ("HERDR_ENV".into(), "1".into()),
             ("HERDR_PANE_ID".into(), pane_id.to_owned()),
@@ -375,6 +415,24 @@ impl ClientShellState {
     pub(super) fn run_turn_stop(&mut self, pane_id: String, outcome: &mut ClientShellInput) {
         let workdir = PathBuf::from(pane_workdir(self, &pane_id));
         let launch = build_turn_stop_launch(&pane_id, &workdir, "herdr-turns");
+        if let Err(error) = spawn_start_turns_launch(&launch) {
+            self.set_endpoint_error(error);
+        }
+        outcome.repaint = true;
+    }
+
+    pub(super) fn run_turn_dialog_stop(&mut self, pane_id: String, outcome: &mut ClientShellInput) {
+        let workdir = PathBuf::from(pane_workdir(self, &pane_id));
+        let launch = build_dialog_stop_launch(&pane_id, &workdir, "herdr-turns");
+        if let Err(error) = spawn_start_turns_launch(&launch) {
+            self.set_endpoint_error(error);
+        }
+        outcome.repaint = true;
+    }
+
+    pub(super) fn run_team_stop(&mut self, pane_id: String, outcome: &mut ClientShellInput) {
+        let workdir = PathBuf::from(pane_workdir(self, &pane_id));
+        let launch = build_team_stop_launch(&pane_id, &workdir, "herdr-turns");
         if let Err(error) = spawn_start_turns_launch(&launch) {
             self.set_endpoint_error(error);
         }
@@ -714,6 +772,16 @@ mod tests {
                 "--daemon".to_string(),
             ]
         );
+        let team_stop = build_team_stop_launch("w1:p4", Path::new("/x"), "herdr-turns");
+        assert_eq!(
+            team_stop.args,
+            vec!["turn-team".to_string(), "stop".to_string()]
+        );
+        let stop = build_dialog_stop_launch("w1:p2", Path::new("/elsewhere"), "herdr-turns");
+        assert_eq!(stop.args, vec!["turn-dialog-stop".to_string()]);
+        assert!(stop
+            .env
+            .contains(&("HERDR_PANE_ID".to_string(), "w1:p2".to_string())));
         use ClientStartTurnsField::*;
         let dialog = ClientStartTurnsMode::Dialog;
         assert_eq!(next_start_turns_field(dialog, Turns), Reports);

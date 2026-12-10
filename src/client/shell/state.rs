@@ -580,6 +580,8 @@ pub(super) enum ClientContextMenuAction {
     HubTurnRun,
     HubTurnStop,
     PaneDialog,
+    PaneDialogStop,
+    TeamStop,
     ClosePane,
 }
 
@@ -607,6 +609,11 @@ pub(super) enum ClientContextMenuTarget {
         is_hub_leader: bool,
         /// A detected agent runs in this pane (enables turn-spawn).
         has_agent: bool,
+        /// The pane takes part in a running pane-to-pane dialog (reported
+        /// by ``herdr-turns turn-dialog`` as display metadata).
+        in_dialog: bool,
+        /// The pane is a member of a running ``herdr-turns turn-team``.
+        in_team: bool,
     },
 }
 

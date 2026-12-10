@@ -506,6 +506,39 @@ fn pane_context_menu_offers_dialog_only_for_agent_panes() {
     state.set_snapshot(Box::new(snap));
     let actions = right_click_pane_actions(&mut state);
     assert!(actions.contains(&ClientContextMenuAction::PaneDialog));
+    assert!(!actions.contains(&ClientContextMenuAction::PaneDialogStop));
+}
+
+#[test]
+fn pane_context_menu_offers_only_dialog_stop_while_a_dialog_runs() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snap = snapshot();
+    let mut agent = pane_agent("claude");
+    agent
+        .tokens
+        .push(("herdr_dialog".into(), "2/3 ⇄ pane-3".into()));
+    snap.agents.push(agent);
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(surface());
+    let actions = right_click_pane_actions(&mut state);
+    assert!(actions.contains(&ClientContextMenuAction::PaneDialogStop));
+    assert!(!actions.contains(&ClientContextMenuAction::PaneDialog));
+    assert!(!actions.contains(&ClientContextMenuAction::TeamStop));
+}
+
+#[test]
+fn pane_context_menu_offers_team_stop_and_no_dialog_for_team_members() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snap = snapshot();
+    let mut agent = pane_agent("claude");
+    agent.tokens.push(("herdr_team".into(), "a1 実行中".into()));
+    snap.agents.push(agent);
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(surface());
+    let actions = right_click_pane_actions(&mut state);
+    assert!(actions.contains(&ClientContextMenuAction::TeamStop));
+    assert!(!actions.contains(&ClientContextMenuAction::PaneDialog));
+    assert!(!actions.contains(&ClientContextMenuAction::PaneDialogStop));
 }
 
 #[test]
