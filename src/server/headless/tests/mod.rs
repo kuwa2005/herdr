@@ -4908,6 +4908,95 @@ fn changed_git_refresh_requests_headless_render() {
     assert!(changed);
 }
 
+#[test]
+fn server_stop_preserves_agent_session_through_process_exit_events() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("server-stop");
+    let pane_id = workspace.tabs[0].root_pane;
+    let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    {
+        let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:cursor".into(),
+            agent: "cursor".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("stop-session").unwrap(),
+        });
+    }
+
+    server.should_quit.store(true, Ordering::Release);
+    server.app.state.should_quit = true;
+    assert!(
+        !server.handle_internal_event_with_forwarding(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(crate::detect::Agent::Cursor),
+            state: crate::detect::AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: true,
+            observed_at: Instant::now(),
+        })
+    );
+    assert!(
+        !server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        })
+    );
+    assert!(server.app.find_pane(pane_id).is_some());
+    assert_eq!(
+        server
+            .app
+            .state
+            .terminals
+            .get(&terminal_id)
+            .and_then(|terminal| terminal.persisted_agent_session.as_ref())
+            .map(|session| session.session_ref.value.as_str()),
+        Some("stop-session")
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
+#[test]
+fn agent_exit_while_running_drops_agent_session_so_it_is_not_resumed() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("user-exit");
+    let pane_id = workspace.tabs[0].root_pane;
+    let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    {
+        let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:cursor".into(),
+            agent: "cursor".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("user-exit-session").unwrap(),
+        });
+    }
+
+    server.handle_internal_event_with_forwarding(AppEvent::StateChanged {
+        pane_id,
+        agent: Some(crate::detect::Agent::Cursor),
+        state: crate::detect::AgentState::Idle,
+        visible_blocker: false,
+        visible_working: false,
+        process_exited: true,
+        observed_at: Instant::now(),
+    });
+
+    assert!(server
+        .app
+        .state
+        .terminals
+        .get(&terminal_id)
+        .and_then(|terminal| terminal.persisted_agent_session.as_ref())
+        .is_none());
+    shutdown_test_runtimes(&mut server);
+}
+
 #[tokio::test]
 async fn host_shutdown_preserves_panes_from_queued_and_selected_death_events() {
     let mut server = test_headless_server();

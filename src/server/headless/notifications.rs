@@ -513,7 +513,9 @@ impl HeadlessServer {
     ///
     /// Returns true if the event changed visual state (requiring a re-render).
     pub(super) fn handle_internal_event_with_forwarding(&mut self, mut ev: AppEvent) -> bool {
-        if self.host_shutdown_requested() {
+        // Host shutdown and explicit `server stop` / quit must not apply pane
+        // deaths or agent process exits before the final session save.
+        if self.preserving_session_through_shutdown() {
             return false;
         }
         let focus_response = match &mut ev {
@@ -948,7 +950,7 @@ impl HeadlessServer {
         let mut had_event = false;
         let mut changed = false;
         for _ in 0..limit {
-            if self.host_shutdown_requested() {
+            if self.preserving_session_through_shutdown() {
                 break;
             }
             let Ok(ev) = self.app.event_rx.try_recv() else {

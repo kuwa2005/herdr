@@ -727,6 +727,13 @@ impl HeadlessServer {
         in_progress
     }
 
+    fn preserving_session_through_shutdown(&self) -> bool {
+        self.shutting_down
+            || self.should_quit.load(Ordering::Acquire)
+            || self.app.state.should_quit
+            || self.host_shutdown_requested()
+    }
+
     fn allocate_activity_stamp(&mut self) -> u64 {
         let stamp = self.next_activity_stamp;
         self.next_activity_stamp = self.next_activity_stamp.saturating_add(1);
@@ -3289,7 +3296,7 @@ impl HeadlessServer {
     ///
     /// Similar to the former App scheduler but without terminal resize polling.
     fn handle_scheduled_tasks_headless(&mut self, now: Instant, geometry_dirty: bool) -> bool {
-        if self.host_shutdown_requested() {
+        if self.preserving_session_through_shutdown() {
             return false;
         }
         let mut changed = false;
