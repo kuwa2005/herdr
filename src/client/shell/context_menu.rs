@@ -74,6 +74,8 @@ impl ClientContextMenuOverlay {
                 has_agent,
                 in_dialog,
                 in_team,
+                team_resume,
+                team_board_available,
                 ..
             } => {
                 let mut items = vec![item(Msg::CtxRenamePane, Action::RenamePane)];
@@ -120,6 +122,11 @@ impl ClientContextMenuOverlay {
                 // Team members (any of them) can stop the running team.
                 if *in_team {
                     items.push(item(Msg::CtxTeamStop, Action::TeamStop));
+                } else if !*in_dialog && *has_agent && team_resume.is_some() {
+                    items.push(item(Msg::CtxTeamResume, Action::TeamResume));
+                }
+                if *team_board_available {
+                    items.push(item(Msg::CtxTeamBoard, Action::TeamBoard));
                 }
                 items.push(item(Msg::CtxClosePane, Action::ClosePane));
                 items
@@ -228,6 +235,12 @@ impl ClientShellState {
             .as_deref()
             .or(agent_name)
             .is_some_and(|name| name == "boss");
+        let team_resume =
+            (has_agent && !in_team && !in_dialog && self.active_endpoint_id.is_local())
+                .then(|| super::start_turns::find_team_resume(self, &pane_id))
+                .flatten();
+        let team_board_available =
+            self.active_endpoint_id.is_local() && (in_team || team_resume.is_some());
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Pane {
                 pane_id,
@@ -240,6 +253,8 @@ impl ClientShellState {
                 has_agent,
                 in_dialog,
                 in_team,
+                team_resume,
+                team_board_available,
             },
             x,
             y,
@@ -286,6 +301,23 @@ impl ClientShellState {
                 tab_id,
                 workspace_id,
             } => self.activate_tab_context_action(tab_id, workspace_id, action, outcome),
+            ClientContextMenuTarget::Pane {
+                pane_id,
+                in_team,
+                team_resume,
+                ..
+            } if action == ClientContextMenuAction::TeamBoard => {
+                self.open_team_board(&pane_id, in_team, team_resume);
+            }
+            ClientContextMenuTarget::Pane {
+                pane_id,
+                team_resume,
+                ..
+            } if action == ClientContextMenuAction::TeamResume => {
+                if let Some(resume) = team_resume {
+                    self.open_team_resume_overlay(pane_id, resume);
+                }
+            }
             ClientContextMenuTarget::Pane {
                 pane_id,
                 workspace_id,

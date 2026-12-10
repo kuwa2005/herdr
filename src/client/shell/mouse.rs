@@ -684,6 +684,9 @@ impl ClientShellState {
     /// Hit-test order determines which overlapping control receives the event;
     /// the sidebar toggle takes precedence over the agent scrollbar beneath it.
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+        if self.route_team_board_mouse(mouse, outcome) {
+            return;
+        }
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
         if self.mode == ClientShellMode::Navigate
@@ -1484,6 +1487,12 @@ impl ClientShellState {
                                         ..
                                     })
                                 )
+                            ) && !matches!(
+                                self.overlay,
+                                Some(ClientShellOverlay::StartTurns(ClientStartTurnsOverlay {
+                                    mode: ClientStartTurnsMode::TeamResume,
+                                    ..
+                                }))
                             );
                         if !busy {
                             self.overlay = None;

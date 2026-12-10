@@ -528,6 +528,38 @@ mod remote_bridge;
 mod remote_bridge_tests;
 #[cfg(unix)]
 mod unix_common;
+
+#[cfg(unix)]
+pub(crate) use unix_common::{local_user_id, open_owned_regular_file, owned_by_local_user};
+
+#[cfg(not(unix))]
+pub(crate) fn local_user_id() -> u32 {
+    0
+}
+
+// TODO(windows): ownership is not checked on non-Unix platforms; this always
+// returns true. Files under a shared temp directory are only protected by the
+// directory's ACL there. Check the owner SID (or keep such files under the
+// user profile) before relying on this for security decisions.
+#[cfg(not(unix))]
+pub(crate) fn owned_by_local_user(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Open `path` for reading only if it is a regular file owned by the local
+/// user. The type check runs on the opened handle.
+// TODO(windows): no symlink-safe open and no owner check (see
+// `owned_by_local_user`); only the regular-file check is enforced here.
+#[cfg(not(unix))]
+pub(crate) fn open_owned_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !owned_by_local_user(&metadata) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
 /// Other Unix platforms keep their existing input admission policy.
 /// Their _PC_MAX_CANON values need not describe the actual queue capacity.
 #[cfg(all(unix, not(target_os = "macos")))]

@@ -1,4 +1,5 @@
 use super::*;
+use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 pub(super) fn render_start_turns_overlay(
     b: &mut Buffer,
@@ -6,11 +7,14 @@ pub(super) fn render_start_turns_overlay(
     language: crate::config::UiLanguage,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    if start.mode == ClientStartTurnsMode::Team {
+    if matches!(
+        start.mode,
+        ClientStartTurnsMode::Team | ClientStartTurnsMode::TeamResume
+    ) {
         return render_team_start_overlay(b, start, language, p);
     }
     let title_msg = match start.mode {
-        ClientStartTurnsMode::Team => crate::i18n::Msg::CtxTeamStart,
+        ClientStartTurnsMode::Team | ClientStartTurnsMode::TeamResume => return None,
         ClientStartTurnsMode::FromHere => crate::i18n::Msg::CtxStartTurns,
         ClientStartTurnsMode::LeaderHub => crate::i18n::Msg::CtxHubTurnRun,
         ClientStartTurnsMode::Spawn => crate::i18n::Msg::CtxTurnSpawn,
@@ -224,6 +228,56 @@ fn field_style(p: &Palette, focused: bool) -> Style {
         .bg(if focused { p.surface0 } else { p.panel_bg })
 }
 
+fn team_editor(
+    b: &mut Buffer,
+    area: Rect,
+    editor: &TextEditor,
+    p: &Palette,
+    focused: bool,
+) -> Option<crate::protocol::CursorState> {
+    let style = field_style(p, focused);
+    b.set_style(area, style);
+    text_editor::render(
+        b,
+        Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), 1),
+        editor,
+        style,
+    )
+}
+
+fn team_buttons(
+    b: &mut Buffer,
+    inner: Rect,
+    offset: u16,
+    primary_label: &str,
+    cancel_label: &str,
+    p: &Palette,
+) -> Option<(Rect, Rect)> {
+    let buttons = row(inner, &[16, 12], 2, offset);
+    let [primary, cancel] = buttons.as_slice() else {
+        return None;
+    };
+    button(
+        b,
+        *primary,
+        primary_label,
+        Style::default()
+            .fg(contrast(p))
+            .bg(p.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    button(
+        b,
+        *cancel,
+        cancel_label,
+        Style::default()
+            .fg(p.text)
+            .bg(p.surface0)
+            .add_modifier(Modifier::BOLD),
+    );
+    Some((*primary, *cancel))
+}
+
 /// ``◀ value ▶`` picker; returns the hit rects (prev, body, next).
 fn picker(
     b: &mut Buffer,
@@ -256,14 +310,28 @@ fn render_team_start_overlay(
     use super::start_turns::{team_role_label, TEAM_MEMBERS_MAX, TEAM_ROLE_CUSTOM};
     use crate::i18n::Msg;
     let tr = |msg: Msg| crate::i18n::t(language, msg);
-    let title = crate::i18n::t(language, crate::i18n::Msg::CtxTeamStart)
-        .trim_end_matches("...")
-        .trim_end_matches('…');
-    let popup = popup(b.area, 72, 17)?;
+    let resume = start.team_resume.as_ref();
+    let title = tr(if resume.is_some() {
+        Msg::CtxTeamResume
+    } else {
+        Msg::CtxTeamStart
+    })
+    .trim_end_matches("...")
+    .trim_end_matches('…');
+    let (width, base_height, min_width): (u16, u16, u16) = match resume {
+        Some(resume) => (64, if resume.is_asking() { 12 } else { 10 }, 30),
+        None => (72, 17, 63),
+    };
+    let error_lines = if resume.is_some() && start.error.is_some() {
+        1 + b.area.height.saturating_sub(base_height + 2).min(2)
+    } else {
+        1
+    };
+    let height = base_height + error_lines - 1;
+    let popup = popup(b.area, width, height)?;
     let inner = panel(b, popup, p.accent, p.panel_bg)?;
     let label = Style::default().fg(p.overlay0).bg(p.panel_bg);
-    if inner.width < 63 || inner.height < 15 {
-        // The member rows need about 63×15 cells; never draw past the panel.
+    if inner.width < min_width || inner.height < height - 2 {
         put_text(
             b,
             inner.x,
@@ -277,17 +345,115 @@ fn render_team_start_overlay(
             ..OverlayRender::default()
         });
     }
+    let heading = if resume.is_some() {
+        format!(" {title}")
+    } else {
+        format!(" {title}  ({}: {})", tr(Msg::TeamLeader), start.team_leader)
+    };
     put_text(
         b,
         inner.x,
         inner.y,
         inner.width,
-        &format!(" {title}  ({}: {})", tr(Msg::TeamLeader), start.team_leader),
+        &heading,
         Style::default()
             .fg(p.text)
             .bg(p.panel_bg)
             .add_modifier(Modifier::BOLD),
     );
+    if let Some(resume) = resume {
+        let available = super::start_turns::TEAM_STEPS_MAX - resume.completed_steps;
+        let run_name = resume
+            .run_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        put_text(
+            b,
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            &format!(
+                " {run_name} · {} · {} {}",
+                resume.outcome,
+                tr(Msg::TeamCompletedSteps),
+                resume.completed_steps
+            ),
+            label,
+        );
+        put_text(
+            b,
+            inner.x,
+            inner.y + 2,
+            inner.width,
+            &format!(" {} (1–{available})", tr(Msg::TeamExtraSteps)),
+            label,
+        );
+        let turns = Rect::new(inner.x, inner.y + 3, 6, 1);
+        let steps_focused = start.focused == ClientStartTurnsField::Turns;
+        let steps_cursor = team_editor(b, turns, &start.turns, p, steps_focused);
+        let (reply, reply_cursor) = if resume.is_asking() {
+            put_text(
+                b,
+                inner.x,
+                inner.y + 5,
+                inner.width,
+                &format!(" {}", tr(Msg::TeamOwnerReply)),
+                label,
+            );
+            let rect = Rect::new(inner.x, inner.y + 6, inner.width, 1);
+            (rect, team_editor(b, rect, &start.goal, p, !steps_focused))
+        } else {
+            (Rect::default(), None)
+        };
+        let footer = inner.height - 1;
+        if start.starting {
+            put_text(
+                b,
+                inner.x,
+                inner.y + footer - 1,
+                inner.width,
+                tr(Msg::TeamStarting),
+                Style::default().fg(p.accent).bg(p.panel_bg),
+            );
+        } else if let Some(error) = start.error.as_deref() {
+            Paragraph::new(error)
+                .style(Style::default().fg(p.red).bg(p.panel_bg))
+                .wrap(Wrap { trim: true })
+                .render(
+                    Rect::new(
+                        inner.x,
+                        inner.y + footer - error_lines,
+                        inner.width,
+                        error_lines,
+                    ),
+                    b,
+                );
+        }
+        let (primary, cancel) = team_buttons(
+            b,
+            inner,
+            footer,
+            tr(Msg::TeamResumeButton),
+            tr(Msg::TeamCancelButton),
+            p,
+        )?;
+        return Some(OverlayRender {
+            area: popup,
+            primary,
+            cancel,
+            start_turns_goal: reply,
+            start_turns_turns: turns,
+            cursor: if start.starting {
+                None
+            } else if steps_focused {
+                steps_cursor
+            } else {
+                reply_cursor
+            },
+            ..OverlayRender::default()
+        });
+    }
     put_text(
         b,
         inner.x,
@@ -297,13 +463,12 @@ fn render_team_start_overlay(
         label,
     );
     let goal = Rect::new(inner.x, inner.y + 3, inner.width, 1);
-    let goal_style = field_style(p, start.focused == ClientStartTurnsField::Goal);
-    b.set_style(goal, goal_style);
-    let goal_cursor = text_editor::render(
+    let goal_cursor = team_editor(
         b,
-        Rect::new(goal.x + 1, goal.y, goal.width.saturating_sub(1), 1),
+        goal,
         &start.goal,
-        goal_style,
+        p,
+        start.focused == ClientStartTurnsField::Goal,
     );
     put_text(
         b,
@@ -319,13 +484,12 @@ fn render_team_start_overlay(
         6.min(inner.width),
         1,
     );
-    let turns_style = field_style(p, start.focused == ClientStartTurnsField::Turns);
-    b.set_style(turns, turns_style);
-    let turns_cursor = text_editor::render(
+    let turns_cursor = team_editor(
         b,
-        Rect::new(turns.x + 1, turns.y, turns.width.saturating_sub(1), 1),
+        turns,
         &start.turns,
-        turns_style,
+        p,
+        start.focused == ClientStartTurnsField::Turns,
     );
     // Column headers sit at the same x as the fields below them, so
     // full-width labels cannot push them out of line.
@@ -466,28 +630,14 @@ fn render_team_start_overlay(
         (format!(" {}", tr(Msg::TeamHint)), label)
     };
     put_text(b, inner.x, inner.y + 12, inner.width, &message, style);
-    let buttons = row(inner, &[16, 12], 2, 14);
-    let [primary, cancel] = buttons.as_slice() else {
-        return None;
-    };
-    button(
+    let (primary, cancel) = team_buttons(
         b,
-        *primary,
+        inner,
+        14,
         tr(Msg::TeamStartButton),
-        Style::default()
-            .fg(contrast(p))
-            .bg(p.accent)
-            .add_modifier(Modifier::BOLD),
-    );
-    button(
-        b,
-        *cancel,
         tr(Msg::TeamCancelButton),
-        Style::default()
-            .fg(p.text)
-            .bg(p.surface0)
-            .add_modifier(Modifier::BOLD),
-    );
+        p,
+    )?;
     let cursor = if start.starting {
         None
     } else {
@@ -500,9 +650,9 @@ fn render_team_start_overlay(
     };
     Some(OverlayRender {
         area: popup,
-        primary: *primary,
+        primary,
         clear: Rect::default(),
-        cancel: *cancel,
+        cancel,
         start_turns_goal: goal,
         start_turns_turns: turns,
         team_hits: hits,

@@ -1,5 +1,34 @@
 use std::path::{Path, PathBuf};
 
+pub(crate) fn local_user_id() -> u32 {
+    // SAFETY: getuid takes no arguments and has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+pub(crate) fn owned_by_local_user(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == local_user_id()
+}
+
+/// Open `path` for reading only if it is a regular file owned by the local
+/// user, without following a symlink in its final component.
+///
+/// The checks run on the opened descriptor (`fstat`), so the file cannot be
+/// swapped between the check and the open. `O_NONBLOCK` keeps a FIFO planted
+/// at the path from blocking the open; it does not affect regular files.
+pub(crate) fn open_owned_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !owned_by_local_user(&metadata) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
 pub(crate) struct ChildPipe(std::fs::File);
 
 impl ChildPipe {
@@ -616,6 +645,33 @@ pub(crate) fn set_default_plugin_pane_pwd(env: &mut Vec<(String, String)>, cwd: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_owned_regular_file_rejects_symlinks_fifos_and_directories() {
+        let directory =
+            std::env::temp_dir().join(format!("herdr-test-owned-open-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let regular = directory.join("entry.json");
+        std::fs::write(&regular, "{}").unwrap();
+        assert!(open_owned_regular_file(&regular).is_ok());
+
+        let link = directory.join("link.json");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        // O_NOFOLLOW makes the open itself fail (ELOOP) on a final symlink.
+        assert!(open_owned_regular_file(&link).is_err());
+
+        let fifo = directory.join("fifo.json");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: fifo_name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        // O_NONBLOCK keeps this from hanging; fstat then rejects the FIFO.
+        assert_eq!(
+            open_owned_regular_file(&fifo).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(open_owned_regular_file(&directory).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn server_signal_monitor_survives_hangup_and_reports_terminate() {

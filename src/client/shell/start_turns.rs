@@ -1,6 +1,11 @@
 use super::*;
+use crate::i18n::{t, Msg};
+use std::fs;
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) const START_TURNS_DEFAULT: u32 = 5;
 pub(super) const START_TURNS_MIN: u32 = 1;
@@ -17,7 +22,11 @@ pub(super) const DIALOG_METADATA_TOKEN: &str = "herdr_dialog";
 /// Display-metadata token that ``herdr-turns turn-team`` sets on every
 /// member while a team runs.
 pub(super) const TEAM_METADATA_TOKEN: &str = "herdr_team";
-pub(super) const TEAM_STEPS_DEFAULT: u32 = 6;
+pub(super) const TEAM_STEPS_DEFAULT: u32 = 10;
+const TEAM_EXTRA_STEPS_DEFAULT: u32 = 3;
+const TEAM_RESUME_SCAN_LIMIT: usize = 20;
+// The runner accepts these tasks.json versions independently of plan.json.
+const TEAM_RECORD_SCHEMA_VERSIONS: [u32; 2] = [1, 2];
 pub(super) const TEAM_STEPS_MIN: u32 = 1;
 pub(super) const TEAM_STEPS_MAX: u32 = 20;
 /// Members besides the leader (the runner allows 4 panes in total).
@@ -152,6 +161,179 @@ pub(super) fn build_team_stop_launch(
         env: vec![
             ("HERDR_ENV".into(), "1".into()),
             ("HERDR_PANE_ID".into(), pane_id.to_owned()),
+        ],
+        workdir: workdir.to_path_buf(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SavedTeamRun {
+    schema_version: u32,
+    case: String,
+    outcome: String,
+    members: Vec<SavedTeamMember>,
+    plans: Vec<SavedTeamStep>,
+    tasks: Vec<SavedTeamStep>,
+}
+
+#[derive(serde::Deserialize)]
+struct SavedTeamMember {
+    role: String,
+    pane: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SavedTeamStep {
+    step: u32,
+}
+
+impl SavedTeamRun {
+    fn read(run_dir: &Path, pane_id: &str) -> Option<Self> {
+        let file = fs::File::open(run_dir.join("tasks.json")).ok()?;
+        let record: Self = serde_json::from_reader(BufReader::new(file)).ok()?;
+        (record.case == "main"
+            && record
+                .members
+                .iter()
+                .any(|member| member.role == "leader" && member.pane == pane_id))
+        .then_some(record)
+    }
+
+    fn resumable(self, run_dir: PathBuf) -> Option<ClientTeamResume> {
+        if !TEAM_RECORD_SCHEMA_VERSIONS.contains(&self.schema_version)
+            || !matches!(
+                self.outcome.as_str(),
+                "step-limit"
+                    | "asking"
+                    | "stopped"
+                    | "stopped-by-leader"
+                    | "failed"
+                    | "plan-invalid"
+            )
+        {
+            return None;
+        }
+        let step_dirs = fs::read_dir(run_dir.join("cases/main/steps"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok());
+        let completed_steps = self
+            .plans
+            .into_iter()
+            .chain(self.tasks)
+            .map(|entry| entry.step)
+            .chain(step_dirs)
+            .max()
+            .unwrap_or(0);
+        (completed_steps < TEAM_STEPS_MAX).then_some(ClientTeamResume {
+            run_dir,
+            completed_steps,
+            outcome: self.outcome,
+        })
+    }
+}
+
+fn is_timestamped_team_run(name: &str) -> bool {
+    let (date, time) = match name.split_once('-') {
+        Some(parts) => parts,
+        None => return false,
+    };
+    date.len() == 8
+        && time.len() == 6
+        && date
+            .bytes()
+            .chain(time.bytes())
+            .all(|byte| byte.is_ascii_digit())
+}
+
+pub(super) fn find_team_resume(
+    state: &ClientShellState,
+    pane_id: &str,
+) -> Option<ClientTeamResume> {
+    let snapshot = state.snapshot.as_deref()?;
+    let pane = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+    let workspace = snapshot
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == pane.workspace_id);
+    let mut roots = Vec::new();
+    for cwd in pane
+        .foreground_cwd
+        .iter()
+        .chain(&pane.cwd)
+        .chain(workspace.map(|workspace| &workspace.new_workspace_cwd))
+    {
+        let cwd = Path::new(cwd);
+        if cwd.is_absolute() && !roots.contains(&cwd) {
+            roots.push(cwd);
+        }
+    }
+
+    // The runner clears herdr_team when it exits. Its durable tasks.json
+    // associates the leader's pane ID with the timestamped run directory;
+    // labels may change. Check only when opening a local pane menu, and let
+    // the latest matching run decide whether that pane can resume.
+    let mut runs = Vec::with_capacity(TEAM_RESUME_SCAN_LIMIT);
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root.join("team-notes")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(is_timestamped_team_run) {
+                continue;
+            }
+            let index = runs.partition_point(|(previous, _)| previous >= &name);
+            if index < TEAM_RESUME_SCAN_LIMIT && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if runs.len() == TEAM_RESUME_SCAN_LIMIT {
+                    runs.pop();
+                }
+                runs.insert(index, (name, entry.path()));
+            }
+        }
+    }
+    let (path, record) = runs.into_iter().find_map(|(_, path)| {
+        let record = SavedTeamRun::read(&path, pane_id)?;
+        Some((path, record))
+    })?;
+    record.resumable(path)
+}
+
+fn validate_team_resume_steps(input: &str, completed_steps: u32) -> Option<u32> {
+    let available = TEAM_STEPS_MAX.saturating_sub(completed_steps);
+    let steps = input.trim().parse().ok()?;
+    (TEAM_STEPS_MIN..=available)
+        .contains(&steps)
+        .then_some(steps)
+}
+
+fn build_team_resume_launch(
+    pane_id: &str,
+    workdir: &Path,
+    run_dir: &Path,
+    steps: u32,
+    reply_path: Option<&Path>,
+) -> StartTurnsLaunch {
+    let mut args = vec![
+        "turn-team".into(),
+        "resume".into(),
+        "--run-dir".into(),
+        run_dir.display().to_string(),
+        "--extra-steps".into(),
+        steps.to_string(),
+    ];
+    if let Some(path) = reply_path {
+        args.push("--owner-reply-file".into());
+        args.push(path.display().to_string());
+    }
+    args.push("--daemon".into());
+    StartTurnsLaunch {
+        program: "herdr-turns".into(),
+        args,
+        env: vec![
+            ("HERDR_ENV".into(), "1".into()),
+            ("HERDR_PANE_ID".into(), pane_id.into()),
         ],
         workdir: workdir.to_path_buf(),
     }
@@ -585,7 +767,56 @@ fn format_turn_run_spec(turns: u32, goal: &str) -> String {
     format!("{turns},\"{safe}\"")
 }
 
-fn spawn_start_turns_launch(launch: &StartTurnsLaunch) -> Result<(), String> {
+#[derive(Debug)]
+pub(super) struct PendingTeamResume {
+    pub(super) pane_id: String,
+    pub(super) run_dir: PathBuf,
+    pub(super) reply: Option<PathBuf>,
+    pub(super) receiver: mpsc::Receiver<Result<(), String>>,
+}
+
+fn write_team_resume_reply(resume: &ClientTeamResume, reply: &str) -> io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = resume
+        .run_dir
+        .join(format!("owner-reply-{}-{nanos}.txt", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    let written = file.write_all(reply.as_bytes());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+fn prepare_team_resume_reply(
+    resume: &ClientTeamResume,
+    reply: &str,
+    retained: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    if !resume.is_asking() || reply.trim().is_empty() {
+        return Ok(None);
+    }
+    if let Some(path) =
+        retained.filter(|path| fs::read_to_string(path).is_ok_and(|text| text == reply))
+    {
+        return Ok(Some(path.to_path_buf()));
+    }
+    write_team_resume_reply(resume, reply).map(Some)
+}
+
+fn start_turns_command(launch: &StartTurnsLaunch) -> Command {
     let mut command = Command::new(&launch.program);
     command
         .args(&launch.args)
@@ -599,6 +830,11 @@ fn spawn_start_turns_launch(launch: &StartTurnsLaunch) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    command
+}
+
+fn spawn_start_turns_launch(launch: &StartTurnsLaunch) -> Result<(), String> {
+    let mut command = start_turns_command(launch);
     let mut child = command
         .spawn()
         .map_err(|err| format!("failed to start {}: {err}", launch.program))?;
@@ -607,6 +843,24 @@ fn spawn_start_turns_launch(launch: &StartTurnsLaunch) -> Result<(), String> {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
+    Ok(())
+}
+
+fn run_team_resume_launcher(launch: &StartTurnsLaunch) -> Result<(), String> {
+    let output = start_turns_command(launch)
+        .env("HERDR_TURNS_WAIT_FOR_TEAM_START", "1")
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            output.status.to_string()
+        } else {
+            detail.to_owned()
+        });
+    }
     Ok(())
 }
 
@@ -651,6 +905,7 @@ impl ClientShellState {
             ClientStartTurnsMode::LeaderHub | ClientStartTurnsMode::Spawn => 3,
             ClientStartTurnsMode::Dialog => DIALOG_ROUNDS_DEFAULT,
             ClientStartTurnsMode::Team => TEAM_STEPS_DEFAULT,
+            ClientStartTurnsMode::TeamResume => TEAM_EXTRA_STEPS_DEFAULT,
         };
         let (team_candidates, team_leader) = if mode == ClientStartTurnsMode::Team {
             let snapshot = self.snapshot.as_deref();
@@ -692,7 +947,39 @@ impl ClientShellState {
             team,
             team_candidates,
             team_leader,
+            team_resume: None,
+            team_resume_reply: None,
         }));
+    }
+
+    pub(super) fn open_team_resume_overlay(&mut self, pane_id: String, resume: ClientTeamResume) {
+        self.open_start_turns_overlay(pane_id, ClientStartTurnsMode::TeamResume);
+        if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
+            let steps = TEAM_EXTRA_STEPS_DEFAULT.min(TEAM_STEPS_MAX - resume.completed_steps);
+            start.turns = TextEditor::new(&steps.to_string(), true);
+            start.focused = ClientStartTurnsField::Turns;
+            let pending = self.pending_team_resume.as_ref().filter(|pending| {
+                pending.pane_id == start.pane_id && pending.run_dir == resume.run_dir
+            });
+            start.starting = pending.is_some();
+            if resume.is_asking() {
+                let retained = self
+                    .retained_team_reply
+                    .as_ref()
+                    .filter(|(run_dir, _)| *run_dir == resume.run_dir)
+                    .map(|(_, reply)| reply);
+                if let Some(file) = pending
+                    .and_then(|pending| pending.reply.as_ref())
+                    .or(retained)
+                {
+                    if let Ok(reply) = fs::read_to_string(file) {
+                        start.goal = TextEditor::new(&reply, false);
+                        start.team_resume_reply = Some(file.clone());
+                    }
+                }
+            }
+            start.team_resume = Some(resume);
+        }
     }
 
     /// Add a member row with the first free agent pane (no-op at the limit).
@@ -848,6 +1135,13 @@ impl ClientShellState {
                 ..
             }))
         );
+        let is_resume = matches!(
+            self.overlay,
+            Some(ClientShellOverlay::StartTurns(ClientStartTurnsOverlay {
+                mode: ClientStartTurnsMode::TeamResume,
+                ..
+            }))
+        );
         if !starting {
             if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
                 let (code, _) = crate::config::normalize_key_combo((key.code, key.modifiers));
@@ -882,13 +1176,19 @@ impl ClientShellState {
         }
         let (code, _modifiers) = crate::config::normalize_key_combo((key.code, key.modifiers));
         match code {
-            KeyCode::Esc if !starting => {
+            KeyCode::Esc if !starting || is_resume => {
                 self.overlay = None;
                 outcome.repaint = true;
             }
             KeyCode::Tab if !starting => {
                 if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
-                    start.focused = if start.mode == ClientStartTurnsMode::Team {
+                    start.focused = if let Some(resume) = &start.team_resume {
+                        if resume.is_asking() && start.focused == ClientStartTurnsField::Turns {
+                            ClientStartTurnsField::Goal
+                        } else {
+                            ClientStartTurnsField::Turns
+                        }
+                    } else if start.mode == ClientStartTurnsMode::Team {
                         next_team_field(start.focused, start.team.len())
                     } else {
                         next_start_turns_field(start.mode, start.focused)
@@ -905,7 +1205,11 @@ impl ClientShellState {
     pub(super) fn focus_start_turns_field(&mut self, field: ClientStartTurnsField) {
         if let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() {
             let allowed = match field {
-                ClientStartTurnsField::Goal | ClientStartTurnsField::Turns => true,
+                ClientStartTurnsField::Goal => start
+                    .team_resume
+                    .as_ref()
+                    .is_none_or(ClientTeamResume::is_asking),
+                ClientStartTurnsField::Turns => true,
                 ClientStartTurnsField::Reports => matches!(
                     start.mode,
                     ClientStartTurnsMode::Spawn | ClientStartTurnsMode::Dialog
@@ -934,6 +1238,66 @@ impl ClientShellState {
         let pane_id = start.pane_id.clone();
         let workdir = PathBuf::from(&start.workdir);
         let mode = start.mode;
+        if let Some(resume) = start.team_resume.as_ref() {
+            let language = self.config.language;
+            let result = (|| {
+                if self.pending_team_resume.is_some() {
+                    return Err(t(language, Msg::TeamResumeAlreadyStarting).to_owned());
+                }
+                let record = SavedTeamRun::read(&resume.run_dir, &pane_id)
+                    .and_then(|record| record.resumable(resume.run_dir.clone()));
+                if record.as_ref() != Some(resume) {
+                    return Err(t(language, Msg::TeamResumeUnavailable).to_owned());
+                }
+                let steps = validate_team_resume_steps(&turns, resume.completed_steps).ok_or_else(
+                    || {
+                        format!(
+                            "{} 1–{}",
+                            t(language, Msg::TeamExtraStepsRange),
+                            TEAM_STEPS_MAX - resume.completed_steps
+                        )
+                    },
+                )?;
+                let reply =
+                    prepare_team_resume_reply(resume, &goal, start.team_resume_reply.as_deref())
+                        .map_err(|err| {
+                            format!("{} ({err})", t(language, Msg::TeamReplyWriteFailed))
+                        })?;
+                let launch = build_team_resume_launch(
+                    &pane_id,
+                    &workdir,
+                    &resume.run_dir,
+                    steps,
+                    reply.as_deref(),
+                );
+                Ok((launch, reply))
+            })();
+            match result {
+                Ok((launch, reply)) => {
+                    let (sender, receiver) = mpsc::channel();
+                    start.starting = true;
+                    start.error = None;
+                    start.team_resume_reply = reply.clone();
+                    self.pending_team_resume = Some(PendingTeamResume {
+                        pane_id,
+                        run_dir: resume.run_dir.clone(),
+                        reply,
+                        receiver,
+                    });
+                    self.deferred_team_resume_notice
+                        .take_if(|(run_dir, _)| *run_dir == resume.run_dir);
+                    std::thread::spawn(move || {
+                        let _ = sender.send(run_team_resume_launcher(&launch));
+                    });
+                    outcome.repaint = true;
+                }
+                Err(error) => {
+                    start.error = Some(error);
+                    outcome.repaint = true;
+                }
+            }
+            return;
+        }
         if mode == ClientStartTurnsMode::Team {
             let leader = start.team_leader.clone();
             match validate_team_form(&goal, &turns, &start.team, &start.team_candidates) {
@@ -1017,7 +1381,9 @@ impl ClientShellState {
             ClientStartTurnsMode::Spawn => {
                 build_turn_spawn_launch(&pane_id, &workdir, &goal, turns, reports, "herdr-turns")
             }
-            ClientStartTurnsMode::Dialog | ClientStartTurnsMode::Team => return,
+            ClientStartTurnsMode::Dialog
+            | ClientStartTurnsMode::Team
+            | ClientStartTurnsMode::TeamResume => return,
         };
         self.launch_start_turns(&launch, outcome);
     }
@@ -1042,6 +1408,107 @@ impl ClientShellState {
                 outcome.repaint = true;
             }
         }
+    }
+
+    pub(super) fn poll_team_resume_launch(&mut self, now: std::time::Instant) -> bool {
+        let visible_resume = match self.overlay.as_ref() {
+            Some(ClientShellOverlay::StartTurns(start)) => start.team_resume.as_ref(),
+            _ => None,
+        };
+        let deferred = self
+            .deferred_team_resume_notice
+            .take_if(|(run_dir, _)| visible_resume.is_none_or(|run| run.run_dir != *run_dir));
+        let queued = deferred.is_some();
+        if let Some((_, event)) = deferred {
+            self.queue_team_resume_notice(event, now);
+        }
+        let Some(pending) = self.pending_team_resume.as_ref() else {
+            return queued;
+        };
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return queued,
+            Err(mpsc::TryRecvError::Disconnected) => Err(String::new()),
+        };
+        let pending = self
+            .pending_team_resume
+            .take()
+            .expect("polled pending launch");
+        let form = match self.overlay.as_mut() {
+            Some(ClientShellOverlay::StartTurns(start))
+                if start.pane_id == pending.pane_id
+                    && start
+                        .team_resume
+                        .as_ref()
+                        .is_some_and(|run| run.run_dir == pending.run_dir) =>
+            {
+                Some(start)
+            }
+            _ => None,
+        };
+        let (title, body, defer) = match result {
+            Ok(()) => {
+                if form.is_some() {
+                    self.overlay = None;
+                }
+                self.retained_team_reply
+                    .take_if(|(run_dir, _)| *run_dir == pending.run_dir);
+                (
+                    t(self.config.language, Msg::TeamResumeSucceeded),
+                    pending
+                        .run_dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                    false,
+                )
+            }
+            Err(error) => {
+                let title = t(self.config.language, Msg::TeamResumeFailed);
+                let body = (!error.is_empty()).then_some(error);
+                if let Some(reply) = pending.reply {
+                    self.retained_team_reply = Some((pending.run_dir.clone(), reply));
+                }
+                let message = body
+                    .as_ref()
+                    .map_or_else(|| title.to_owned(), |error| format!("{title} ({error})"));
+                let defer = form.is_some();
+                if let Some(start) = form {
+                    start.starting = false;
+                    start.error = Some(message.clone());
+                }
+                if self.active_endpoint_id.is_local() {
+                    self.set_endpoint_error(message);
+                }
+                (title, body, defer)
+            }
+        };
+        let event = SemanticNotification {
+            kind: SemanticNotificationKind::Custom,
+            title: title.to_owned(),
+            body,
+            sound: None,
+            agent: None,
+            workspace_id: None,
+            tab_id: None,
+            pane_id: None,
+            position: None,
+        };
+        if defer {
+            self.deferred_team_resume_notice = Some((pending.run_dir, event));
+        } else {
+            self.queue_team_resume_notice(event, now);
+        }
+        true
+    }
+
+    fn queue_team_resume_notice(&mut self, event: SemanticNotification, now: std::time::Instant) {
+        self.pending_notifications.push(ClientPendingNotification {
+            endpoint_id: ClientEndpointId::Local,
+            event,
+            deadline: now,
+            expires_at: now,
+            validate_state: false,
+        });
     }
 }
 
@@ -1291,6 +1758,150 @@ mod tests {
             cycle_team_pane(&candidates, &rows[..1], 0, true).as_deref(),
             Some("b")
         );
+    }
+
+    #[test]
+    fn team_resume_validates_remaining_steps_and_passes_reply_by_path() {
+        assert_eq!(validate_team_resume_steps(" 3 ", 17), Some(3));
+        assert_eq!(validate_team_resume_steps("20", 0), Some(20));
+        assert_eq!(validate_team_resume_steps("1", 19), Some(1));
+        for (input, prior) in [("0", 0), ("-1", 1), ("x", 1), ("", 1), ("4", 17), ("1", 20)] {
+            assert_eq!(validate_team_resume_steps(input, prior), None);
+        }
+        let workdir = Path::new("work dir");
+        let run_dir = Path::new("work dir/team-notes/run");
+        let reply = Path::new("temp dir/reply.txt");
+        let launch = build_team_resume_launch("w1:p4", workdir, run_dir, 3, Some(reply));
+        assert_eq!(
+            launch.args,
+            [
+                "turn-team",
+                "resume",
+                "--run-dir",
+                "work dir/team-notes/run",
+                "--extra-steps",
+                "3",
+                "--owner-reply-file",
+                "temp dir/reply.txt",
+                "--daemon"
+            ],
+        );
+        let launch = build_team_resume_launch("w1:p4", workdir, run_dir, 3, None);
+        assert!(!launch.args.iter().any(|arg| arg == "--owner-reply-file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn team_resume_launcher_reports_child_rejection() {
+        let launch = StartTurnsLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'runner lock is held\n' >&2; exit 2".into(),
+            ],
+            env: Vec::new(),
+            workdir: std::env::current_dir().unwrap(),
+        };
+        assert_eq!(
+            run_team_resume_launcher(&launch).unwrap_err(),
+            "runner lock is held"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn team_resume_reply_file_is_private_and_reused_after_launcher_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let run_dir =
+            std::env::temp_dir().join(format!("herdr-test-team-reply-{}", std::process::id()));
+        fs::create_dir(&run_dir).unwrap();
+        let resume = ClientTeamResume {
+            run_dir: run_dir.clone(),
+            completed_steps: 1,
+            outcome: "asking".into(),
+        };
+        let path = write_team_resume_reply(&resume, "確認済み").unwrap();
+        assert_eq!(path.parent(), Some(run_dir.as_path()));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "確認済み");
+        let launch = StartTurnsLaunch {
+            program: run_dir.join("missing-launcher").display().to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            workdir: run_dir.clone(),
+        };
+        assert!(run_team_resume_launcher(&launch).is_err());
+        assert!(path.exists());
+        assert_eq!(
+            prepare_team_resume_reply(&resume, "確認済み", Some(&path)).unwrap(),
+            Some(path.clone())
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(run_dir).unwrap();
+    }
+
+    #[test]
+    fn team_resume_delivers_notifications_after_closing_the_waiting_form() {
+        use crate::input::TerminalKey;
+        use crossterm::event::KeyModifiers;
+        use std::time::Instant;
+
+        for failure in [false, true] {
+            let mut state =
+                ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+            state.config.toast_delivery = crate::config::ToastDelivery::Herdr;
+            let run_dir = PathBuf::from("/repo/team-notes/20261211-000001");
+            state.open_team_resume_overlay(
+                "w1:p4".into(),
+                ClientTeamResume {
+                    run_dir: run_dir.clone(),
+                    completed_steps: 1,
+                    outcome: "asking".into(),
+                },
+            );
+            let (sender, receiver) = mpsc::channel();
+            state.pending_team_resume = Some(PendingTeamResume {
+                pane_id: "w1:p4".into(),
+                run_dir: run_dir.clone(),
+                reply: failure.then(|| run_dir.join("owner-reply-kept.txt")),
+                receiver,
+            });
+            if let Some(ClientShellOverlay::StartTurns(start)) = state.overlay.as_mut() {
+                start.starting = true;
+            }
+            state.route_start_turns_overlay_key(
+                &TerminalKey::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut ClientShellInput::default(),
+            );
+            assert!(state.overlay.is_none());
+            assert!(state.pending_team_resume.is_some());
+            sender
+                .send(if failure {
+                    Err("runner lock is held".into())
+                } else {
+                    Ok(())
+                })
+                .unwrap();
+            let now = Instant::now();
+            assert!(state.tick_endpoint_error(now));
+            state.tick_notifications(now);
+            let toast = state.visible_notification.as_ref().expect("resume toast");
+            assert_eq!(
+                toast.event.title,
+                if failure {
+                    "Could not resume team"
+                } else {
+                    "Team resumed"
+                }
+            );
+            assert_eq!(state.retained_team_reply.is_some(), failure);
+            assert!(state.pending_team_resume.is_none());
+            assert!(state.overlay.is_none());
+        }
     }
 
     #[test]

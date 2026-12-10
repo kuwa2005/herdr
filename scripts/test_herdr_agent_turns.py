@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -11,10 +12,18 @@ import time
 import tempfile
 import unittest
 from datetime import datetime
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from scripts import herdr_agent_turns as turns
+
+
+def isolate_nested_work_root(tmp: str):
+    # Keep nested launcher tests independent of the host's /var/tmp mount.
+    return mock.patch.object(
+        turns, "Path", side_effect=lambda *parts: Path(tmp) if parts == ("/var/tmp",) else Path(*parts)
+    )
 
 
 class HerdrAgentTurnsTests(unittest.TestCase):
@@ -2424,7 +2433,7 @@ class HerdrAgentTurnsTests(unittest.TestCase):
             calls.append((list(argv), env))
             return None
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, isolate_nested_work_root(tmp):
             notes = Path(tmp)
             (notes / "launcher-pane").write_text("parent:p0\n", encoding="utf-8")
             (notes / "launcher-herdr-env").write_text("1\n", encoding="utf-8")
@@ -2512,7 +2521,7 @@ class HerdrAgentTurnsTests(unittest.TestCase):
             calls.append((list(argv), env))
             return None
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, isolate_nested_work_root(tmp):
             notes = Path(tmp)
             (notes / "launcher-pane").write_text("parent:p0\n", encoding="utf-8")
             (notes / "launcher-herdr-env").write_text("1\n", encoding="utf-8")
@@ -2558,7 +2567,7 @@ class HerdrAgentTurnsTests(unittest.TestCase):
         # Empty role list → no trailing "--"
         calls.clear()
         split_ids = iter(["outer", "coder-pane", "reviewer-pane", "spare-pane"])
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, isolate_nested_work_root(tmp):
             notes = Path(tmp)
             (notes / "launcher-pane").write_text("parent:p0\n", encoding="utf-8")
             (notes / "launcher-herdr-env").write_text("1\n", encoding="utf-8")
@@ -3793,6 +3802,11 @@ class AutoYesTests(unittest.TestCase):
 
 
 class LeaderHubOrgAndScheduleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Keep mock hubs from checking or registering the invoking pane.
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("HERDR_PANE_ID", None)
+
     def test_role_catalog_lookup_and_modes(self) -> None:
         self.assertEqual(turns.lookup_hub_role("qa.review").mode, "read")
         self.assertEqual(turns.lookup_hub_role("開発部/実装").key, "dev.implement")
@@ -5014,7 +5028,7 @@ class TeamStage0Tests(unittest.TestCase):
         self.assertEqual(plan["tasks"][0]["to"], "impl")
         cases = [
             ({"nonce": "X"}, "nonce"),
-            ({"schema_version": 2}, "schema_version"),
+            ({"schema_version": 3}, "schema_version"),
             ({"status": "MAYBE"}, "status"),
             ({"tasks": []}, "at least one task"),
             ({"tasks": [{"id": "t1", "to": "leader", "instructions": "x"}]}, "not the leader"),
@@ -5045,9 +5059,59 @@ class TeamStage0Tests(unittest.TestCase):
         )
         self.assertEqual((done["status"], done["tasks"], errors), ("DONE", [], []))
 
+    def test_v2_plan_checks_kinds_dependencies_and_cycles_without_changing_v1(self) -> None:
+        impl = {"id": "impl", "to": "impl", "kind": "implement", "instructions": "edit"}
+        review = {
+            "id": "review", "to": "impl", "kind": "review",
+            "depends_on": ["impl"], "instructions": "review",
+        }
+
+        def validate(version, tasks):
+            return turns.validate_team_plan(
+                json.dumps({"schema_version": version, "nonce": "N", "status": "CONTINUE", "tasks": tasks}),
+                nonce="N", workers=self._workers(), used_ids={"old"},
+            )
+
+        old, errors = validate(1, [{**review, "kind": "unknown", "depends_on": ["old"]}])
+        self.assertEqual(errors, [])
+        self.assertEqual(old["tasks"], [{"id": "review", "to": "impl", "instructions": "review"}])
+        new, errors = validate(2, [review, impl])
+        self.assertEqual(errors, [])
+        self.assertEqual(new["schema_version"], 2)
+        self.assertEqual(new["tasks"][0], review)
+        self.assertEqual(new["tasks"][1]["depends_on"], [])
+        for tasks, expected in [
+            ([impl, {**review, "kind": None}], "kind"),
+            ([impl, {**review, "kind": "lint"}], "kind"),
+            ([impl, {**review, "depends_on": "impl"}], "list of task IDs"),
+            ([impl, {**review, "depends_on": ["old"]}], "unknown task ID 'old'"),
+            ([{**impl, "depends_on": ["impl"]}], "cycle"),
+            ([{**impl, "depends_on": ["review"]}, review], "cycle"),
+        ]:
+            with self.subTest(expected=expected):
+                plan, errors = validate(2, tasks)
+                self.assertIsNone(plan)
+                self.assertIn(expected, errors[0])
+
+    def test_parse_team_verdict_requires_standalone_verdict_and_reads_optional_reason(self) -> None:
+        for body, expected in [
+            ("本文\n  VERDICT: REVISE \n\tREASON: 引数を修正\n", ("REVISE", "引数を修正")),
+            (" verdict ： revise\nReAson ： 引数を修正 ", ("REVISE", "引数を修正")),
+            ("VERDICT : approve\nreason : イベントを確認", ("APPROVE", "イベントを確認")),
+            ("```text\nVERDICT: REVISE\nREASON: 例\n```\nverdict: approve", ("APPROVE", "")),
+            ("````text\n```\nVERDICT: REVISE\n````", (None, "")),
+            ("```\nVERDICT: REVISE", (None, "")),
+            ("VERDICT: APPROVE", ("APPROVE", "")),
+            ("説明 VERDICT: REVISE\nVERDICT: APPROVE!", (None, "")),
+            ("VERDICT: APPROVE\nVERDICT: REVISE", (None, "")),
+            ("REASON: 詳細", (None, "詳細")),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(turns.parse_team_verdict(body), expected)
+
     # -- end to end ---------------------------------------------------------
     def _run(self, leader_plans, worker_reply, *, roles=(("impl", "write"), ("qa", "read")),
-             before_step=None):
+             before_step=None, steps=3, resume_args=None, before_resume=None):
         """Drive TeamRun with fake agents.
 
         *leader_plans* is a list of callables(step, nonce) -> dict|str written
@@ -5097,28 +5161,252 @@ class TeamStage0Tests(unittest.TestCase):
             except OSError:
                 return None
 
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(turns, "prompt_and_wait", side_effect=fake_prompt), \
+        run_dir = Path(tempfile.mkdtemp(dir=self._tmp.name))
+
+        def resolve_pane(herdr, pane_ref, **kwargs):
+            return pane_ref
+
+        with mock.patch.object(turns, "prompt_and_wait", side_effect=fake_prompt), \
                 mock.patch.object(turns, "wait_for_stable_file", side_effect=read_file), \
                 mock.patch.object(turns, "create_reader_snapshot", return_value=None), \
                 mock.patch.object(turns, "interrupt_agent_if_busy"), \
+                mock.patch.object(turns, "resolve_pane_by_name", side_effect=resolve_pane), \
+                mock.patch.object(turns, "_dialog_require_agent"), \
+                mock.patch.object(turns, "notify_herdr"), \
                 mock.patch.object(turns, "herdr_run") as herdr_run:
             run = turns.TeamRun(
-                herdr="h", goal="g", members=members, run_dir=Path(tmp), steps=3,
-                timeout_ms=1000, workdir=Path(tmp),
+                herdr="h", goal="g", members=members, run_dir=run_dir, steps=steps,
+                timeout_ms=1000, workdir=run_dir,
             )
             outcome = run.run()
             run.clear_display()
-            saved = json.loads((Path(tmp) / "tasks.json").read_text(encoding="utf-8"))
-            status_md = (Path(tmp) / "status.md").read_text(encoding="utf-8")
+            if resume_args is not None:
+                if before_resume:
+                    before_resume(run_dir, outcome)
+                opts = turns.extract_turn_team_argv(
+                    ["turn-team", "resume", "--run-dir", str(run_dir), *resume_args]
+                )
+                self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 0)
+            saved = json.loads((run_dir / "tasks.json").read_text(encoding="utf-8"))
+            status_md = (run_dir / "status.md").read_text(encoding="utf-8")
+            outcome = saved["outcome"]
         return outcome, run, saved, status_md, prompts, active, herdr_run
 
     @staticmethod
-    def _plan(status, tasks=()):
+    def _plan(status, tasks=(), *, version=1):
         return lambda step, nonce: {
-            "schema_version": 1, "nonce": nonce, "status": status,
+            "schema_version": version, "nonce": nonce, "status": status,
             "summary": f"step {step}", "tasks": list(tasks),
         }
+
+    @staticmethod
+    def _revision_tasks(prefix=""):
+        return [
+            {
+                "id": f"{prefix}verify", "to": "qa", "kind": "verify",
+                "depends_on": [f"{prefix}impl"], "instructions": "検証する",
+            },
+            {"id": f"{prefix}impl", "to": "impl", "kind": "implement", "instructions": "実装する"},
+        ]
+
+    def test_v2_revise_retries_implementation_then_verification_and_stops_on_approve(self) -> None:
+        dispatched = []
+
+        def reply(role, nonce, prompt):
+            attempt = int(re.search(r"attempt=(\d+)", prompt)[1])
+            dispatched.append((role, attempt))
+            if attempt == 2:
+                self.assertLess(prompt.index("差し戻しの理由: 引数を修正"), prompt.index("する\n"))
+            if role == "qa":
+                self.assertIn("VERDICT: APPROVE", prompt)
+                body = "VERDICT: REVISE\nREASON: 引数を修正" if attempt == 1 else "VERDICT: APPROVE"
+            else:
+                body = f"実装 {attempt}"
+            return f"{nonce}\n{body}\nREPLY_END\n"
+
+        outcome, run, saved, status, prompts, *_ = self._run(
+            [self._plan("CONTINUE", self._revision_tasks(), version=2), self._plan("DONE")],
+            reply,
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(dispatched, [("impl", 1), ("qa", 1), ("impl", 2), ("qa", 2)])
+        tasks = {task["id"]: task for task in saved["tasks"]}
+        self.assertEqual((tasks["verify"]["attempt"], tasks["verify"]["verdict"]), (2, "APPROVE"))
+        self.assertEqual(tasks["verify"]["depends_on"], ["impl"])
+        self.assertEqual(tasks["impl"]["instructions"], "実装する")
+        for task_id, original in [("impl", "実装 1"), ("verify", "VERDICT: REVISE")]:
+            first = run.case_dir / "tasks" / task_id / "attempt-1/reply.md"
+            self.assertIn(original, first.read_text(encoding="utf-8"))
+            self.assertTrue(first.parent.with_name("attempt-2").joinpath("reply.md").is_file())
+        self.assertIn("| attempt | verdict |", status)
+        self.assertIn("| 2 | APPROVE |", status)
+        self.assertIn("VERDICT: APPROVE / REASON: なし", prompts[-1][1])
+
+    def test_v2_revise_stops_after_two_retries_and_passes_final_reason_to_leader(self) -> None:
+        def reply(role, nonce, prompt):
+            attempt = re.search(r"attempt=(\d+)", prompt)[1]
+            return f"{nonce}\nVERDICT: REVISE\nREASON: 修正 {attempt}\n" if role == "qa" else f"{nonce}\nok\n"
+
+        tasks = self._revision_tasks() + [{
+            "id": "follow", "to": "qa", "depends_on": ["verify"], "instructions": "承認後に進む",
+        }]
+        outcome, run, saved, _, prompts, *_ = self._run(
+            [self._plan("CONTINUE", tasks, version=2), self._plan("STOP")], reply,
+        )
+        self.assertEqual(outcome, "stopped-by-leader")
+        self.assertEqual([(t["id"], t["attempt"]) for t in saved["tasks"]], [
+            ("verify", 3), ("impl", 3), ("follow", 1),
+        ])
+        self.assertEqual(saved["tasks"][2]["state"], "held")
+        self.assertFalse((run.case_dir / "tasks/verify/attempt-4").exists())
+        self.assertIn("attempt: 3", prompts[-1][1])
+        self.assertIn("VERDICT: REVISE / REASON: 修正 3", prompts[-1][1])
+
+    def test_v2_checks_have_separate_retry_budgets_and_hold_only_their_component(self) -> None:
+        first = self._revision_tasks("first-")
+        first[0]["kind"] = "review"
+        tasks = first + self._revision_tasks("second-") + [
+            {"id": "shared", "to": "qa", "depends_on": ["first-impl"], "instructions": "後続作業の準備"},
+            {"id": "sibling", "to": "qa", "depends_on": ["shared"], "instructions": "後続作業"},
+            {"id": "first-follow", "to": "qa", "depends_on": ["first-verify"], "instructions": "承認後に進む"},
+            {"id": "second-follow", "to": "qa", "depends_on": ["second-verify"], "instructions": "承認後に進む"},
+        ]
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                def reply(role, nonce, prompt):
+                    task_id, attempt = re.search(r"task=([^ ]+) attempt=(\d+)", prompt).groups()
+                    if task_id == "first-verify":
+                        return f"{nonce}\n本文\n" if missing else f"{nonce}\nVERDICT: REVISE\n"
+                    if task_id == "second-verify":
+                        verdict = "APPROVE" if attempt == "3" else "REVISE"
+                        return f"{nonce}\nVERDICT: {verdict}\n"
+                    return f"{nonce}\nok\n"
+
+                _, _, saved, _, _, *_ = self._run(
+                    [self._plan("CONTINUE", tasks, version=2), self._plan("STOP")], reply,
+                )
+                by_id = {task["id"]: task for task in saved["tasks"]}
+                self.assertEqual(by_id["first-verify"]["attempt"], 1 if missing else 3)
+                self.assertEqual(by_id["second-verify"]["attempt"], 3)
+                self.assertEqual(by_id["second-verify"]["verdict"], "APPROVE")
+                self.assertEqual(by_id["shared"]["state"], "done")
+                self.assertEqual(by_id["sibling"]["state"], "held")
+                self.assertEqual(by_id["first-follow"]["state"], "held")
+                self.assertEqual(by_id["second-follow"]["state"], "done")
+
+    def test_v2_revise_falls_back_to_write_dependencies_without_kind(self) -> None:
+        for writer in (True, False):
+            with self.subTest(writer=writer):
+                tasks = self._revision_tasks()
+                tasks[1].pop("kind")
+                tasks[1]["to"] = "impl" if writer else "qa"
+
+                def reply(role, nonce, prompt):
+                    if "task=verify " in prompt:
+                        verdict = "REVISE" if "attempt=1 " in prompt else "APPROVE"
+                        return f"{nonce}\nVERDICT: {verdict}\n"
+                    return f"{nonce}\nok\n"
+
+                _, _, saved, _, prompts, *_ = self._run(
+                    [self._plan("CONTINUE", tasks, version=2), self._plan("STOP")], reply,
+                )
+                check, impl = saved["tasks"]
+                if writer:
+                    self.assertEqual((check["attempt"], impl["attempt"], check["verdict"]), (2, 2, "APPROVE"))
+                else:
+                    self.assertEqual((check["attempt"], impl["attempt"], check["verdict"]), (1, 1, "REVISE"))
+                    self.assertEqual(check["error"], "差し戻し先の実装タスクがありません")
+                    self.assertIn(check["error"], prompts[-1][1])
+
+    def test_v2_conflicting_verdict_and_reason_are_reported_to_leader(self) -> None:
+        _, _, saved, _, prompts, *_ = self._run(
+            [self._plan("CONTINUE", self._revision_tasks(), version=2), self._plan("STOP")],
+            lambda role, nonce, text: (
+                f"{nonce}\nverdict: approve\nVERDICT ： REVISE\nreason: 一つ\nREASON : 二つ\n"
+                if role == "qa" else f"{nonce}\nok\n"
+            ),
+        )
+        check = saved["tasks"][0]
+        self.assertNotIn("verdict", check)
+        self.assertNotIn("reason", check)
+        self.assertEqual(check["attempt"], 1)
+        for field in ("VERDICT", "REASON"):
+            error = f"複数の {field} が矛盾しています"
+            self.assertIn(error, check["error"])
+            self.assertIn(error, prompts[-1][1])
+
+    def test_resume_loads_v2_fields_and_runs_the_next_v2_plan(self) -> None:
+        outcome, _, saved, _, prompts, *_ = self._run(
+            [
+                self._plan("CONTINUE", self._revision_tasks(), version=2),
+                self._plan("CONTINUE", self._revision_tasks("next-"), version=2),
+                self._plan("DONE"),
+            ],
+            lambda role, nonce, text: f"{nonce}\nVERDICT: APPROVE\nREASON: 確認済み\n",
+            steps=1, resume_args=[],
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual([p["step"] for p in saved["plans"]], [1, 2, 3])
+        self.assertEqual([t["verdict"] for t in saved["tasks"] if t["kind"] == "verify"], ["APPROVE", "APPROVE"])
+        resumed = [text for pane, text in prompts if pane == "p1"][1]
+        self.assertIn("前回までの要約", resumed)
+        self.assertIn("VERDICT: APPROVE / REASON: 確認済み", resumed)
+        self.assertIn('"schema_version": 2', resumed)
+
+    def test_team_record_tracks_latest_plan_and_task_timestamps_across_resume(self) -> None:
+        prior_task_times = {}
+
+        def capture_saved(run_dir, outcome):
+            record = json.loads((run_dir / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["steps"], 1)
+            self.assertEqual(record["current_plan"], {"step": 1, "status": "CONTINUE", "summary": "step 1"})
+            self.assertIsNotNone(datetime.fromisoformat(record["updated_at"]).tzinfo)
+            for task in record["tasks"]:
+                prior_task_times[task["id"]] = task["updated_at"]
+                self.assertIsNotNone(datetime.fromisoformat(task["updated_at"]).tzinfo)
+                self.assertLessEqual(task["updated_at"], record["updated_at"])
+
+        outcome, _, record, _, _, *_ = self._run(
+            [self._plan("CONTINUE", self._revision_tasks(), version=2), self._plan("DONE")],
+            lambda role, nonce, text: f"{nonce}\nVERDICT: APPROVE\n",
+            steps=1, resume_args=["--extra-steps", "2"], before_resume=capture_saved,
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["steps"], 3)
+        self.assertEqual(record["current_plan"], {"step": 2, "status": "DONE", "summary": "step 2"})
+        self.assertEqual({task["id"]: task["updated_at"] for task in record["tasks"]}, prior_task_times)
+
+    def test_v2_missing_verdict_leaves_dependent_task_for_leader(self) -> None:
+        tasks = self._revision_tasks() + [{
+            "id": "follow", "to": "qa", "depends_on": ["verify"], "instructions": "承認後に進む",
+        }]
+        outcome, _, saved, _, prompts, *_ = self._run(
+            [self._plan("CONTINUE", tasks, version=2), self._plan("STOP")],
+            lambda role, nonce, text: f"{nonce}\nREASON: 判断できません\n",
+        )
+        self.assertEqual(outcome, "stopped-by-leader")
+        self.assertEqual([t["state"] for t in saved["tasks"]], ["done", "done", "held"])
+        self.assertIn("VERDICT: なし / REASON: 判断できません", prompts[-1][1])
+
+    def test_v2_revision_invalidates_a_previous_check_of_the_same_implementation(self) -> None:
+        tasks = self._revision_tasks() + [
+            {"id": "review", "to": "qa", "kind": "review", "depends_on": ["impl"], "instructions": "レビュー"},
+            {"id": "follow", "to": "qa", "depends_on": ["verify"], "instructions": "承認後に進む"},
+        ]
+
+        def reply(role, nonce, prompt):
+            if "task=review attempt=1" in prompt:
+                return f"{nonce}\nVERDICT: REVISE\nREASON: 修正が必要\n"
+            return f"{nonce}\nVERDICT: APPROVE\n"
+
+        outcome, _, saved, _, prompts, *_ = self._run(
+            [self._plan("CONTINUE", tasks, version=2), self._plan("STOP")], reply,
+        )
+        self.assertEqual(outcome, "stopped-by-leader")
+        self.assertEqual(saved["tasks"][2]["verdict"], "APPROVE")
+        self.assertNotIn("verdict", saved["tasks"][0])
+        self.assertEqual(saved["tasks"][3]["state"], "held")
+        self.assertIn("承認後に依存タスクが再実行されたため、再確認が必要です", prompts[-1][1])
 
     def test_two_steps_dispatch_in_parallel_and_finish(self) -> None:
         plans = [
@@ -5146,6 +5434,430 @@ class TeamStage0Tests(unittest.TestCase):
         self.assertIn("ファイルを編集しないでください", worker_prompt)
         cleared = [c.args[1][2] for c in herdr_run.call_args_list if "--clear-token" in c.args[1]]
         self.assertEqual(sorted(cleared), ["p1", "p2", "p3"])
+
+    def test_resume_step_limit_preserves_history_and_continues_numbering(self) -> None:
+        task = {"id": "t1", "to": "impl", "instructions": "implement"}
+        previous_files = {}
+        previous_log = b""
+
+        def before_resume(run_dir, outcome):
+            nonlocal previous_log
+            self.assertEqual(outcome, "step-limit")
+            # Exercise a legacy run record and an unindexed task directory.
+            path = run_dir / "tasks.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            del saved["outcome"], saved["timeout_ms"], saved["workdir"]
+            del saved["steps"], saved["updated_at"], saved["current_plan"]
+            for task in saved["tasks"]:
+                del task["updated_at"]
+            for member in saved["members"]:
+                del member["instructions"], member["deliverable"], member["report_to"]
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            orphan = run_dir / "cases/main/tasks/orphan/attempt-1/reply.md"
+            orphan.parent.mkdir(parents=True)
+            orphan.write_text("existing reply", encoding="utf-8")
+            previous_files.update(
+                (path, path.read_bytes())
+                for path in (run_dir / "cases").rglob("*") if path.is_file()
+            )
+            previous_log = (run_dir / "team.log").read_bytes()
+
+        outcome, run, saved, _, prompts, *_ = self._run(
+            [
+                self._plan("CONTINUE", [task]),
+                self._plan("CONTINUE", [{**task, "id": "t2"}]),
+                self._plan("CONTINUE", [task, {**task, "id": "orphan"}]),
+                self._plan("DONE"),
+            ],
+            lambda role, nonce, text: f"{nonce}\n実装結果\nREPLY_END\n",
+            steps=2, resume_args=[], before_resume=before_resume,
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual([plan["step"] for plan in saved["plans"]], [1, 2, 3, 3])
+        self.assertEqual([task["id"] for task in saved["tasks"]], ["t1", "t2"])
+        self.assertEqual(saved["tasks"][0]["result"], "実装結果")
+        self.assertTrue((run.case_dir / "steps/03/attempt-2/plan.json").is_file())
+        for path, contents in previous_files.items():
+            self.assertEqual(path.read_bytes(), contents, path)
+        self.assertTrue((run.run_dir / "team.log").read_bytes().startswith(previous_log))
+        leader_prompts = [text for pane, text in prompts if pane == "p1"]
+        self.assertIn("これが最後の step。未完了なら ASK で延長を求めること", leader_prompts[1])
+        resumed_prompt = leader_prompts[2]
+        self.assertIn("[チーム運営 step 3/5]", resumed_prompt)
+        self.assertIn("チームを再開しました", resumed_prompt)
+        self.assertIn("前回までの要約", resumed_prompt)
+        for plan in saved["plans"][:2]:
+            self.assertIn(plan["summary"], resumed_prompt)
+            self.assertIn(plan["path"], resumed_prompt)
+        for task in saved["tasks"]:
+            self.assertIn(task["reply_path"], resumed_prompt)
+        self.assertIn("実装結果", resumed_prompt)
+        self.assertIn("t1' is already used", leader_prompts[3])
+        self.assertIn("orphan' is already used", leader_prompts[3])
+
+    def test_resume_ask_delivers_owner_reply_with_previous_summary(self) -> None:
+        reply = "この方針で進めてください。\n確認済みです。"
+        reply_file = Path(self._tmp.name) / "owner reply.txt"
+        reply_file.write_text(reply, encoding="utf-8-sig")
+
+        def before_resume(run_dir, outcome):
+            self.assertEqual(outcome, "asking")
+            status = (run_dir / "status.md").read_text(encoding="utf-8")
+            self.assertIn("step 1", status)
+            self.assertIn("再開コマンドの例", status)
+            self.assertIn(f"herdr-turns turn-team resume --run-dir {run_dir}", status)
+            self.assertIn("--owner-reply 'ここに返信を書く'", status)
+            self.assertIn("--owner-reply-file ./reply.txt", status)
+
+        for reply_args in (["--owner-reply", reply], ["--owner-reply-file", str(reply_file)]):
+            with self.subTest(option=reply_args[0]):
+                outcome, _, _, _, prompts, *_ = self._run(
+                    [self._plan("ASK"), self._plan("DONE")], lambda *args: None,
+                    resume_args=reply_args, before_resume=before_resume,
+                )
+                self.assertEqual(outcome, "done")
+                resumed_prompt = prompts[1][1]
+                self.assertIn("ASK step 1", resumed_prompt)
+                self.assertIn(f"ユーザーの返信: {reply}", resumed_prompt)
+
+    def test_team_log_records_plan_and_task_lifecycle(self) -> None:
+        def timeout(*args):
+            raise TimeoutError("timeout")
+
+        _, run, _, _, _, *_ = self._run(
+            [
+                lambda step, nonce: "invalid",
+                self._plan("CONTINUE", [{"id": "t1", "to": "impl", "instructions": "x"}]),
+                self._plan("DONE"),
+            ],
+            timeout,
+        )
+        lines = (run.run_dir / "team.log").read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            self.assertRegex(line, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d ")
+        events = [line.split(" ", 1)[1] for line in lines]
+        self.assertEqual(events, [
+            "step=1 event=start limit=3",
+            "step=1 plan=invalid attempt=1 errors=['plan is not valid JSON: Expecting value: line 1 column 1 (char 0)']",
+            "step=1 plan=accepted attempt=2 status=CONTINUE",
+            "step=1 task=t1 event=start role=impl",
+            "step=1 task=t1 event=timeout",
+            "step=1 task=t1 event=complete state=failed",
+            "step=2 event=start limit=3",
+            "step=2 plan=accepted attempt=1 status=DONE",
+            "outcome=done",
+        ])
+
+    def test_resume_daemon_passes_boundary_steps_and_external_reply_file(self) -> None:
+        _, run, _, _, _, *_ = self._run([self._plan("STOP")], lambda *args: None)
+        reply_file = run.run_dir / "owner reply.txt"
+        reply_file.write_text("続けてください", encoding="utf-8")
+        opts = turns.extract_turn_team_argv([
+            "turn-team", "resume", "--run-dir", str(run.run_dir), "--extra-steps", "19",
+            "--owner-reply-file", str(reply_file), "--daemon",
+        ])
+        with mock.patch.object(turns, "resolve_team_panes"), \
+                mock.patch.object(turns, "check_team_panes_free"), \
+                mock.patch.object(turns.subprocess, "Popen") as popen, mock.patch("builtins.print"):
+            popen.return_value.pid = 123
+            self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 0)
+        child = turns.extract_turn_team_argv(popen.call_args.args[0][2:])
+        self.assertFalse(child["daemon"])
+        self.assertEqual(child["run_dir"], run.run_dir)
+        self.assertEqual(child["owner_reply_file"], reply_file)
+        self.assertEqual(child["extra_steps"], 19)
+        resumed = turns.TeamRun.from_saved(
+            herdr="h", run_dir=run.run_dir, extra_steps=child["extra_steps"], owner_reply=None
+        )
+        self.assertEqual(resumed.steps, 20)
+        self.assertEqual(resumed.previous_step, 1)
+        self.assertEqual(resumed.timeout_ms, 1000)
+        self.assertEqual(resumed.workdir, run.run_dir)
+        self.assertEqual(resumed.goal, "g")
+
+    def test_team_log_failure_warns_once_and_does_not_interrupt_tasks(self) -> None:
+        original_open = Path.open
+
+        def open_file(path, *args, **kwargs):
+            if path.name == "team.log":
+                raise OSError("disk full")
+            return original_open(path, *args, **kwargs)
+
+        tasks = [
+            {"id": task_id, "to": "impl", "instructions": "x"}
+            for task_id in ("t1", "t2")
+        ]
+        for broken_stderr in (False, True):
+            with self.subTest(broken_stderr=broken_stderr), \
+                    mock.patch.object(Path, "open", open_file), redirect_stderr(io.StringIO()) as stderr:
+                if broken_stderr:
+                    stderr.write = mock.Mock(side_effect=BrokenPipeError("stderr closed"))
+                outcome, _, saved, _, _, _, herdr_run = self._run(
+                    [self._plan("CONTINUE", tasks), self._plan("DONE")],
+                    lambda role, nonce, text: f"{nonce}\nok\n",
+                )
+                if broken_stderr:
+                    stderr.write.assert_called_once()
+                else:
+                    self.assertEqual(stderr.getvalue().count("team.log に書き込めません"), 1)
+            self.assertEqual(outcome, "done")
+            self.assertEqual([task["state"] for task in saved["tasks"]], ["done", "done"])
+            idle = [
+                call for call in herdr_run.call_args_list
+                if "herdr_team=待機中" in call.args[1]
+            ]
+            self.assertEqual(len(idle), 2)
+
+    def test_resume_rejects_excess_steps_and_notifies(self) -> None:
+        _, run, _, _, _, *_ = self._run([self._plan("STOP")], lambda *args: None)
+        (run.case_dir / "steps/19").mkdir()
+        for existing_step, extra, remaining in [(19, 2, 1), (20, None, 0)]:
+            with self.subTest(existing_step=existing_step):
+                if existing_step == 20:
+                    (run.case_dir / "steps/20").mkdir()
+                opts = {"action": "resume", "run_dir": run.run_dir, "extra_steps": extra}
+                expected = f"延長できるのはあと {remaining} step までです"
+                with mock.patch.object(turns, "notify_herdr") as notify, \
+                        mock.patch.object(turns, "resolve_team_panes") as resolve, \
+                        redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertEqual(notify.call_args.args[2], expected)
+                resolve.assert_not_called()
+                self.assertFalse((run.run_dir / ".runner-lock").exists())
+                if existing_step == 19:
+                    default = turns.TeamRun.from_saved(
+                        herdr="h", run_dir=run.run_dir, extra_steps=None, owner_reply=None
+                    )
+                    self.assertEqual(default.steps, 20)
+
+    def test_resume_refuses_live_runner_lock_with_recovery_instructions(self) -> None:
+        run_dir = Path(self._tmp.name)
+        opts = {"action": "resume", "run_dir": run_dir}
+        with turns.claim_team_run(run_dir), mock.patch.object(turns, "notify_herdr") as notify, \
+                redirect_stderr(io.StringIO()) as stderr:
+            owner, = (run_dir / ".runner-lock").iterdir()
+            data = json.loads(owner.read_text(encoding="utf-8"))
+            self.assertEqual(data["pid"], os.getpid())
+            self.assertIsInstance(datetime.fromisoformat(data["started"]), datetime)
+            self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2)
+            self.assertTrue(owner.exists())
+        self.assertIn(f"PID {os.getpid()}", stderr.getvalue())
+        self.assertIn("herdr-turns turn-team stop", notify.call_args.args[2])
+        self.assertFalse((run_dir / ".runner-lock").exists())
+
+    def test_resume_reclaims_stale_lock_and_recovers_interrupted_run(self) -> None:
+        def interrupted(run_dir, outcome):
+            path = run_dir / "tasks.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            saved["outcome"] = "running"
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            lock_dir = run_dir / ".runner-lock"
+            lock_dir.mkdir()
+            (lock_dir / "owner-dead.json").write_text(
+                '{"pid": 424242, "started": "2000-01-01T00:00:00"}', encoding="utf-8"
+            )
+
+        with mock.patch.object(turns, "_pid_is_running", return_value=False):
+            outcome, run, _, _, prompts, *_ = self._run(
+                [self._plan("STOP"), self._plan("DONE")], lambda *args: None,
+                resume_args=[], before_resume=interrupted,
+            )
+        self.assertEqual(outcome, "done")
+        self.assertIn("前回の終了理由: failed", prompts[1][1])
+        self.assertIn("前回の進行役が実行中に終了しました", prompts[1][1])
+        self.assertFalse((run.run_dir / ".runner-lock").exists())
+
+    def test_resume_from_invalid_plan_includes_validation_error(self) -> None:
+        bad = lambda step, nonce: "not json"
+        outcome, _, _, _, prompts, *_ = self._run(
+            [bad, bad, self._plan("DONE")], lambda *args: None, resume_args=[],
+        )
+        self.assertEqual(outcome, "done")
+        self.assertIn("前回の終了理由: plan-invalid", prompts[2][1])
+        self.assertIn("plan is not valid JSON", prompts[2][1])
+
+    def test_resume_from_failed_run_includes_timeout_reason(self) -> None:
+        run_dir = Path(self._tmp.name) / "timeout"
+        opts = turns.extract_turn_team_argv([
+            "turn-team", "start", "--run-dir", str(run_dir),
+            "--leader", "p1", "--member", "p2=impl", "--goal", "g",
+        ])
+        with mock.patch.object(turns, "resolve_pane_by_name", side_effect=lambda h, pane, **kw: pane), \
+                mock.patch.object(turns, "_dialog_require_agent"), \
+                mock.patch.object(turns, "notify_herdr"), mock.patch.object(turns, "herdr_run"), \
+                mock.patch.object(turns, "prompt_and_wait", side_effect=TimeoutError("leader timed out")), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 1)
+        resumed = turns.TeamRun.from_saved(
+            herdr="h", run_dir=run_dir, extra_steps=None, owner_reply=None
+        )
+        self.assertEqual(resumed.previous_step, 1)
+        self.assertIn("前回の終了理由: failed", resumed.resume_context())
+        self.assertIn("leader timed out", resumed.resume_context())
+
+    def test_resume_reports_missing_directory_and_invalid_reply_encoding(self) -> None:
+        root = Path(self._tmp.name)
+        reply_file = root / "owner-reply-invalid.txt"
+        reply_file.write_bytes(b"\xff\xfe")
+        for run_dir, expected in [
+            (root / "missing", "run_dir が見つかりません"),
+            (root, "返信ファイルは UTF-8 で保存してください"),
+        ]:
+            with self.subTest(run_dir=run_dir), mock.patch.object(turns, "notify_herdr") as notify, \
+                    redirect_stderr(io.StringIO()) as stderr:
+                opts = {"action": "resume", "run_dir": run_dir, "owner_reply_file": reply_file}
+                self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertIn(expected, notify.call_args.args[2])
+            self.assertFalse((run_dir / ".runner-lock").exists())
+        self.assertTrue(reply_file.exists())
+
+    def test_daemon_hands_off_inline_reply_by_temp_file_even_when_log_cannot_open(self) -> None:
+        _, run, _, _, _, *_ = self._run([self._plan("ASK")], lambda *args: None)
+        log_path = run.run_dir / "team.log"
+        log_path.unlink()
+        log_path.mkdir()
+        reply = "長文の返信\n'quote' " * 1000
+        opts = {"action": "resume", "run_dir": run.run_dir, "owner_reply": reply, "daemon": True}
+        with mock.patch.object(turns, "resolve_team_panes"), \
+                mock.patch.object(turns, "check_team_panes_free"), \
+                mock.patch.object(turns.subprocess, "Popen", return_value=mock.Mock(pid=123)) as popen, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 0)
+        child = turns.extract_turn_team_argv(popen.call_args.args[0][2:])
+        reply_file = child["owner_reply_file"]
+        self.assertIsNone(child["owner_reply"])
+        self.assertNotIn(reply, " ".join(popen.call_args.args[0]))
+        self.assertEqual(reply_file.parent, run.run_dir)
+        self.assertEqual(reply_file.read_text(encoding="utf-8-sig"), reply)
+        self.assertIs(popen.call_args.kwargs["stdout"], turns.sys.stderr)
+
+        def finish(resumed):
+            self.assertEqual(resumed.owner_reply, reply)
+            self.assertFalse(reply_file.exists())
+            resumed.outcome = "done"
+            return "done"
+
+        with mock.patch.dict(os.environ, popen.call_args.kwargs["env"], clear=True), \
+                mock.patch.object(turns, "resolve_team_panes"), \
+                mock.patch.object(turns.TeamRun, "run", finish), \
+                mock.patch.object(turns, "notify_herdr"), mock.patch.object(turns, "herdr_run"):
+            self.assertEqual(turns.run_turn_team(herdr="h", opts=child), 0)
+        self.assertFalse(reply_file.exists())
+
+    def test_resume_consumes_only_managed_reply_files_in_the_run_directory(self) -> None:
+        _, run, _, _, _, *_ = self._run([self._plan("ASK")], lambda *args: None)
+        managed = run.run_dir / "owner-reply-ui.txt"
+        external = run.run_dir.parent / "owner-reply-external.txt"
+        ordinary = run.run_dir / "notes.txt"
+        for path in (managed, external, ordinary):
+            path.write_text("続けてください", encoding="utf-8")
+        paths = [managed, external, ordinary]
+        if os.name != "nt":
+            alias = run.run_dir / "owner-reply-alias.txt"
+            alias.symlink_to(external)
+            paths.append(alias)
+        def finish(resumed):
+            self.assertEqual(resumed.owner_reply, "続けてください")
+            resumed.outcome = "asking"
+            return "asking"
+
+        def resolve(herdr, members, **kwargs):
+            for member in members:
+                member.pane = member.name = member.pane_ref
+
+        with mock.patch.object(turns, "notify_herdr"), mock.patch.object(turns, "herdr_run"), \
+                mock.patch.object(turns, "resolve_team_panes", side_effect=resolve), \
+                mock.patch.object(turns, "check_team_panes_free"), \
+                mock.patch.object(turns.TeamRun, "run", finish):
+            for path in paths:
+                with self.subTest(path=path):
+                    opts = {"action": "resume", "run_dir": run.run_dir, "owner_reply_file": path}
+                    self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 1)
+                    self.assertEqual(path.exists(), path != managed)
+
+    def test_resume_keeps_managed_reply_on_rejection_and_consumes_it_on_retry(self) -> None:
+        for rejection in ("outcome", "steps", "panes", "register", "lock"):
+            with self.subTest(rejection=rejection):
+                _, run, _, _, _, *_ = self._run([self._plan("ASK")], lambda *args: None)
+                reply = run.run_dir / "owner-reply-ui.txt"
+                reply.write_text("再試行する", encoding="utf-8")
+                opts = {"action": "resume", "run_dir": run.run_dir, "owner_reply_file": reply}
+                with mock.patch.object(turns, "notify_herdr"), mock.patch.object(turns, "herdr_run"), \
+                        mock.patch.object(turns, "resolve_team_panes") as resolve, \
+                        mock.patch.object(turns, "check_team_panes_free"), \
+                        redirect_stderr(io.StringIO()):
+                    if rejection == "outcome":
+                        record = run.run_dir / "tasks.json"
+                        saved = record.read_text(encoding="utf-8")
+                        record.write_text(json.dumps({**json.loads(saved), "outcome": "done"}), encoding="utf-8")
+                        self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2)
+                        record.write_text(saved, encoding="utf-8")
+                    elif rejection == "steps":
+                        self.assertEqual(turns.run_turn_team(herdr="h", opts={**opts, "extra_steps": 99}), 2)
+                    elif rejection == "panes":
+                        resolve.side_effect = RuntimeError("pane unavailable")
+                        self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2)
+                        resolve.side_effect = None
+                    elif rejection == "register":
+                        with mock.patch.object(turns, "_register_runner", side_effect=RuntimeError("busy")):
+                            self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 1)
+                    else:
+                        with turns.claim_team_run(run.run_dir):
+                            self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2)
+                    self.assertEqual(reply.read_text(encoding="utf-8"), "再試行する")
+
+                    def finish(resumed):
+                        self.assertEqual(resumed.owner_reply, "再試行する")
+                        self.assertFalse(reply.exists())
+                        resumed.outcome = "done"
+                        return "done"
+
+                    with mock.patch.object(turns.TeamRun, "run", finish):
+                        self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 0)
+
+    def test_resume_daemon_reports_registration_and_lock_race_to_launcher(self) -> None:
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                _, run, _, _, _, *_ = self._run([self._plan("STOP")], lambda *args: None)
+                record_path = run.run_dir / "tasks.json"
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                record["schema_version"] = 2
+                record_path.write_text(json.dumps(record), encoding="utf-8")
+
+                def spawn(argv, *, env, **kwargs):
+                    child = turns.extract_turn_team_argv(argv[2:])
+                    self.assertNotIn(turns.TEAM_WAIT_FOR_START_ENV, env)
+                    with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(io.StringIO()):
+                        if rejected:
+                            with turns.claim_team_run(run.run_dir):
+                                self.assertEqual(turns.run_turn_team(herdr="h", opts=child), 2)
+                        else:
+                            self.assertEqual(turns.run_turn_team(herdr="h", opts=child), 0)
+                    return mock.Mock(pid=123, poll=mock.Mock(return_value=None))
+
+                def finish(resumed):
+                    resumed.outcome = "done"
+                    return "done"
+
+                opts = {"action": "resume", "run_dir": run.run_dir, "daemon": True, "owner_reply": "続行"}
+                with mock.patch.dict(os.environ, {turns.TEAM_WAIT_FOR_START_ENV: "1"}), \
+                        mock.patch.object(turns, "resolve_team_panes"), \
+                        mock.patch.object(turns, "check_team_panes_free"), \
+                        mock.patch.object(turns, "notify_herdr"), mock.patch.object(turns, "herdr_run"), \
+                        mock.patch.object(turns.TeamRun, "run", finish), \
+                        mock.patch.object(turns.subprocess, "Popen", side_effect=spawn), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(turns.run_turn_team(herdr="h", opts=opts), 2 if rejected else 0)
+                if rejected:
+                    self.assertIn("herdr-turns turn-team stop", stderr.getvalue())
+                    reply, = run.run_dir.glob("owner-reply-*.txt")
+                    self.assertEqual(reply.read_text(encoding="utf-8-sig"), "続行")
+                    self.assertIn(str(reply), stderr.getvalue())
+                else:
+                    self.assertEqual(list(run.run_dir.glob("owner-reply-*.txt")), [])
+                self.assertEqual(list(run.run_dir.glob(".runner-start-*")), [])
 
     def test_invalid_plan_gets_one_retry_then_stops(self) -> None:
         bad = lambda step, nonce: "not json"

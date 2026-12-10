@@ -540,6 +540,17 @@ fn pane_context_menu_offers_team_stop_and_no_dialog_for_team_members() {
     assert!(!actions.contains(&ClientContextMenuAction::PaneDialog));
     assert!(!actions.contains(&ClientContextMenuAction::PaneDialogStop));
     assert!(!actions.contains(&ClientContextMenuAction::TeamStart));
+    assert!(actions.contains(&ClientContextMenuAction::TeamBoard));
+    state.active_endpoint_id =
+        ClientEndpointId::Ssh(crate::client::endpoint::ProfileId::generate());
+    state.open_pane_context_menu("pane_1".into(), 1, 1);
+    let Some(ClientShellOverlay::ContextMenu(menu)) = state.overlay.as_ref() else {
+        panic!("expected remote pane context menu");
+    };
+    assert!(!menu
+        .items(crate::config::UiLanguage::En)
+        .iter()
+        .any(|item| item.action == ClientContextMenuAction::TeamBoard));
 }
 
 /// Leader ``pane_1`` ("boss-1") plus agent panes a/b/c and one plain shell.
@@ -583,6 +594,174 @@ fn pane_context_menu_offers_team_start_for_agent_panes() {
     state.set_pane_surface(surface());
     let actions = right_click_pane_actions(&mut state);
     assert!(actions.contains(&ClientContextMenuAction::TeamStart));
+    assert!(!actions.contains(&ClientContextMenuAction::TeamBoard));
+}
+
+#[test]
+fn pane_context_menu_resumes_the_latest_saved_team_for_its_leader() {
+    use std::fs;
+    let workdir =
+        std::env::temp_dir().join(format!("herdr-team-resume-menu-{}", std::process::id()));
+    let run = workdir.join("team-notes/20261211-000001");
+    let latest = workdir.join("team-notes/20261211-000002");
+    let write_version =
+        |dir: &std::path::Path, leader: &str, outcome: &str, step, version| {
+            fs::create_dir_all(dir).expect("team directory");
+            fs::write(dir.join("tasks.json"), serde_json::json!({
+            "schema_version": version,
+            "case": "main",
+            "goal": "Build the team",
+            "outcome": outcome,
+            "members": [{"role": "leader", "pane": leader}, {"role": "impl", "pane": "pane_2"}],
+            "plans": [{"step": step}],
+            "tasks": [],
+        }).to_string()).expect("team record");
+        };
+    let write_run = |dir: &std::path::Path, leader: &str, outcome: &str, step| {
+        write_version(dir, leader, outcome, step, 1);
+    };
+    write_run(&run, "pane_1", "step-limit", 10);
+    write_run(&latest, "pane_2", "asking", 19);
+    write_run(&workdir.join("team-notes/zzz-backup"), "pane_1", "done", 11);
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut snap = team_snapshot();
+    snap.panes[0].foreground_cwd = Some(workdir.display().to_string());
+    snap.panes[1].foreground_cwd = Some(workdir.display().to_string());
+    state.set_snapshot(Box::new(snap.clone()));
+    state.set_pane_surface(surface());
+    let action = ClientContextMenuAction::TeamResume;
+    let actions = right_click_pane_actions(&mut state);
+    assert!(actions.contains(&ClientContextMenuAction::TeamBoard));
+    let index = actions
+        .iter()
+        .position(|item| *item == action)
+        .expect("resume menu action");
+    state.activate_context_menu_item(index, &mut ClientShellInput::default());
+    assert_eq!(team_overlay(&state).turns.as_str(), "3");
+    assert_eq!(
+        team_overlay(&state).team_resume.as_ref().unwrap().run_dir,
+        run
+    );
+    state.compose(106, 20).expect("resume overlay");
+    assert!(state.hits.start_turns_goal.is_empty());
+    assert!(!state.hits.start_turns_turns.is_empty());
+
+    write_version(&latest, "pane_1", "asking", 19, 99);
+    assert!(!right_click_pane_actions(&mut state).contains(&action));
+    write_version(&latest, "pane_1", "asking", 19, 2);
+    let actions = right_click_pane_actions(&mut state);
+    let index = actions
+        .iter()
+        .position(|item| *item == action)
+        .expect("ASK menu action");
+    state.activate_context_menu_item(index, &mut ClientShellInput::default());
+    assert_eq!(team_overlay(&state).turns.as_str(), "1");
+    let frame = state.compose(106, 20).expect("ASK overlay");
+    let cells = frame.to_ratatui_buffer().unwrap();
+    let heading: String = cells.content().iter().map(|cell| cell.symbol()).collect();
+    assert!(heading.contains("20261211-000002 · asking · Steps completed 19"));
+    assert!(!state.hits.start_turns_goal.is_empty());
+    state.insert_start_turns_overlay_text("2");
+    state.submit_start_turns(&mut ClientShellInput::default());
+    assert!(team_overlay(&state)
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("1–1"));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    state.pending_team_resume = Some(crate::client::shell::start_turns::PendingTeamResume {
+        pane_id: "pane_1".into(),
+        run_dir: latest.clone(),
+        reply: None,
+        receiver,
+    });
+    if let Some(ClientShellOverlay::StartTurns(start)) = state.overlay.as_mut() {
+        start.starting = true;
+    }
+    sender.send(Err("runner lock is held while checking the existing runner claim and waiting for the previous runner to exit endmarker".into())).unwrap();
+    assert!(state.tick_endpoint_error(std::time::Instant::now()));
+    assert!(!team_overlay(&state).starting);
+    assert!(state
+        .endpoint_error
+        .as_deref()
+        .unwrap()
+        .contains("runner lock is held"));
+    let frame = state.compose(106, 20).expect("wrapped error");
+    let cells = frame.to_ratatui_buffer().unwrap();
+    let text: String = cells.content().iter().map(|cell| cell.symbol()).collect();
+    assert!(text.contains("endmarker"));
+    let late = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    state.config.toast_delivery = crate::config::ToastDelivery::Herdr;
+    state.tick_notifications(late);
+    assert!(state.visible_notification.is_none());
+    state.route_start_turns_overlay_key(
+        &crate::input::TerminalKey::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut ClientShellInput::default(),
+    );
+    assert!(state.overlay.is_none());
+    assert!(state.tick_endpoint_error(late));
+    state.tick_notifications(late);
+    assert_eq!(
+        state.visible_notification.as_ref().unwrap().event.title,
+        "Could not resume team"
+    );
+
+    let agent = snap
+        .agents
+        .iter_mut()
+        .find(|agent| agent.pane_id == "pane_1")
+        .unwrap();
+    agent.tokens.push(("herdr_team".into(), "running".into()));
+    state.set_snapshot(Box::new(snap.clone()));
+    assert!(!right_click_pane_actions(&mut state).contains(&action));
+    snap.agents
+        .iter_mut()
+        .find(|agent| agent.pane_id == "pane_1")
+        .unwrap()
+        .tokens
+        .clear();
+    state.set_snapshot(Box::new(snap));
+    for (outcome, steps) in [("done", 19), ("running", 19), ("stopped", 20)] {
+        write_run(&latest, "pane_1", outcome, steps);
+        assert!(!right_click_pane_actions(&mut state).contains(&action));
+    }
+    write_run(&latest, "pane_1", "stopped", 19);
+    let actions = right_click_pane_actions(&mut state);
+    assert!(actions.contains(&action));
+    let board_index = actions
+        .iter()
+        .position(|item| *item == ClientContextMenuAction::TeamBoard)
+        .unwrap();
+    state.activate_context_menu_item(board_index, &mut ClientShellInput::default());
+    let Some(ClientShellOverlay::TeamBoard(board)) = state.overlay.as_ref() else {
+        panic!("expected team board");
+    };
+    assert_eq!(board.run_dir, latest);
+    let frame = state.compose(106, 24).expect("board frame");
+    let cells = frame.to_ratatui_buffer().unwrap();
+    let text: String = cells.content().iter().map(|cell| cell.symbol()).collect();
+    assert!(text.contains("Team status"));
+    assert!(text.contains("20261211-000002 · stopped · Step 19/—"));
+    // The requested pane is now only a worker in the newest record.
+    state.open_pane_context_menu("pane_2".into(), 0, 0);
+    let Some(ClientShellOverlay::ContextMenu(menu)) = state.overlay.as_ref() else {
+        panic!("expected worker context menu");
+    };
+    assert!(!menu
+        .items(crate::config::UiLanguage::Ja)
+        .iter()
+        .any(|item| item.action == action));
+    for suffix in 10..30 {
+        write_run(
+            &workdir.join(format!("team-notes/20261211-0000{suffix}")),
+            "another_leader",
+            "stopped",
+            2,
+        );
+    }
+    assert!(!right_click_pane_actions(&mut state).contains(&action));
+    fs::remove_dir_all(workdir).expect("remove team fixture");
 }
 
 #[test]
@@ -599,7 +778,7 @@ fn team_overlay_picks_agent_panes_roles_and_modes() {
         (overlay.team[0].pane.as_str(), overlay.team[0].write),
         ("a", true)
     );
-    assert_eq!(overlay.turns.as_str(), "6");
+    assert_eq!(overlay.turns.as_str(), "10");
 
     state.compose(106, 20).expect("team overlay");
     assert!(state

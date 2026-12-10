@@ -312,6 +312,8 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             team: Vec::new(),
             team_candidates: Vec::new(),
             team_leader: String::new(),
+            team_resume: None,
+            team_resume_reply: None,
         }),
         ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Tab {

@@ -124,6 +124,7 @@ pub(super) struct ShellHitMap {
     pub(super) start_turns_turns: Rect,
     pub(super) start_turns_reports: Rect,
     pub(super) team_hits: Vec<(Rect, ClientTeamHit)>,
+    pub(super) team_board_body: Rect,
     pub(super) navigator_popup: Rect,
     pub(super) navigator_search: Rect,
     pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
@@ -295,6 +296,7 @@ pub(super) enum ClientShellOverlayKind {
     WorktreeOpen,
     WorktreeRemove,
     StartTurns,
+    TeamBoard,
     ContextMenu,
     GlobalMenu,
     Settings,
@@ -499,6 +501,20 @@ pub(super) enum ClientStartTurnsMode {
     /// This pane leads a team of up to three other agent panes, each with a
     /// role and read/write mode (``herdr-turns turn-team start``).
     Team,
+    TeamResume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClientTeamResume {
+    pub(super) run_dir: std::path::PathBuf,
+    pub(super) completed_steps: u32,
+    pub(super) outcome: String,
+}
+
+impl ClientTeamResume {
+    pub(super) fn is_asking(&self) -> bool {
+        self.outcome == "asking"
+    }
 }
 
 #[derive(Debug)]
@@ -517,6 +533,8 @@ pub(super) struct ClientStartTurnsOverlay {
     pub(super) team: Vec<ClientTeamMemberRow>,
     pub(super) team_candidates: Vec<String>,
     pub(super) team_leader: String,
+    pub(super) team_resume: Option<ClientTeamResume>,
+    pub(super) team_resume_reply: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -620,6 +638,8 @@ pub(super) enum ClientContextMenuAction {
     HubTurnStop,
     PaneDialog,
     TeamStart,
+    TeamResume,
+    TeamBoard,
     PaneDialogStop,
     TeamStop,
     ClosePane,
@@ -654,6 +674,8 @@ pub(super) enum ClientContextMenuTarget {
         in_dialog: bool,
         /// The pane is a member of a running ``herdr-turns turn-team``.
         in_team: bool,
+        team_resume: Option<ClientTeamResume>,
+        team_board_available: bool,
     },
 }
 
@@ -699,6 +721,7 @@ pub(super) enum ClientShellOverlay {
     WorktreeOpen(ClientWorktreeOpenOverlay),
     WorktreeRemove(ClientWorktreeRemoveOverlay),
     StartTurns(ClientStartTurnsOverlay),
+    TeamBoard(super::team_board::ClientTeamBoardOverlay),
     ContextMenu(ClientContextMenuOverlay),
     GlobalMenu(ClientGlobalMenuOverlay),
     Settings(ClientSettingsOverlay),
@@ -718,6 +741,7 @@ impl ClientShellOverlay {
             Self::WorktreeOpen(_) => ClientShellOverlayKind::WorktreeOpen,
             Self::WorktreeRemove(_) => ClientShellOverlayKind::WorktreeRemove,
             Self::StartTurns(_) => ClientShellOverlayKind::StartTurns,
+            Self::TeamBoard(_) => ClientShellOverlayKind::TeamBoard,
             Self::ContextMenu(_) => ClientShellOverlayKind::ContextMenu,
             Self::GlobalMenu(_) => ClientShellOverlayKind::GlobalMenu,
             Self::Settings(_) => ClientShellOverlayKind::Settings,
@@ -1052,6 +1076,9 @@ pub(crate) struct ClientShellState {
     pub(super) next_request_id: u64,
     pub(super) pending_requests: HashMap<String, PendingEndpointRequest>,
     pub(super) pending_integration_installs: usize,
+    pub(super) pending_team_resume: Option<super::start_turns::PendingTeamResume>,
+    pub(super) retained_team_reply: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    pub(super) deferred_team_resume_notice: Option<(std::path::PathBuf, SemanticNotification)>,
     pub(super) pending_notifications: Vec<ClientPendingNotification>,
     pub(super) visible_notification: Option<ClientVisibleNotification>,
     pub(super) queued_notifications: VecDeque<ClientVisibleNotification>,
@@ -1220,6 +1247,9 @@ impl ClientShellState {
             next_request_id: 1,
             pending_requests: HashMap::new(),
             pending_integration_installs: 0,
+            pending_team_resume: None,
+            retained_team_reply: None,
+            deferred_team_resume_notice: None,
             pending_notifications: Vec::new(),
             visible_notification: None,
             queued_notifications: VecDeque::new(),
@@ -1972,9 +2002,10 @@ impl ClientShellState {
     }
 
     pub(crate) fn tick_endpoint_error(&mut self, now: std::time::Instant) -> bool {
+        let launch_repaint = self.poll_team_resume_launch(now);
         if self.endpoint_error.is_none() {
             self.endpoint_error_deadline = None;
-            return false;
+            return launch_repaint;
         }
         if self
             .endpoint_error_deadline
@@ -1984,7 +2015,7 @@ impl ClientShellState {
             self.endpoint_error_deadline = None;
             return true;
         }
-        false
+        launch_repaint
     }
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {

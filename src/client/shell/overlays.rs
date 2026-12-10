@@ -4,6 +4,8 @@ use super::*;
 mod settings_overlay;
 #[path = "start_turns_overlay.rs"]
 mod start_turns_overlay;
+#[path = "team_board_overlay.rs"]
+mod team_board_overlay;
 #[path = "worktree_overlays.rs"]
 mod worktree_overlays;
 
@@ -25,6 +27,7 @@ pub(crate) struct OverlayRender {
     pub(crate) start_turns_turns: Rect,
     pub(crate) start_turns_reports: Rect,
     pub(crate) team_hits: Vec<(Rect, ClientTeamHit)>,
+    pub(crate) team_board_body: Rect,
     pub(crate) help_popup: Rect,
     pub(crate) help_scrollbar: Rect,
     pub(crate) help_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -94,6 +97,9 @@ pub(crate) fn render_client_overlay(
         }
         ClientShellOverlay::StartTurns(v) => {
             start_turns_overlay::render_start_turns_overlay(b, v, language, p)
+        }
+        ClientShellOverlay::TeamBoard(v) => {
+            team_board_overlay::render_team_board(b, v, language, p)
         }
         ClientShellOverlay::ContextMenu(_) | ClientShellOverlay::GlobalMenu(_) => None,
     }

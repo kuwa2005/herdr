@@ -66,6 +66,7 @@ see ``FORK.md`` 「AI駆動・自己進化（wave 3）」.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -81,9 +82,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -8615,12 +8619,22 @@ TEAM_LEADER_ROLE = "leader"
 TEAM_CASE = "main"
 TEAM_METADATA_SOURCE = "user:herdr-team"
 TEAM_METADATA_TOKEN = "herdr_team"
-TEAM_DEFAULT_STEPS = 6
+TEAM_DEFAULT_STEPS = 10
+TEAM_DEFAULT_EXTRA_STEPS = 3
 TEAM_MAX_STEPS = 20
+TEAM_RESUMABLE_OUTCOMES = {"step-limit", "asking", "stopped-by-leader", "stopped", "failed", "plan-invalid"}
+TEAM_REPLY_FILE_PREFIX = "owner-reply-"
+TEAM_WAIT_FOR_START_ENV = "HERDR_TURNS_WAIT_FOR_TEAM_START"
+TEAM_START_STATUS_ENV = "HERDR_TURNS_TEAM_START_STATUS"
+TEAM_RECORD_SCHEMA_VERSIONS = (1, 2)
 TEAM_DEFAULT_TIMEOUT_MIN = 30.0
 TEAM_REPLY_STABLE_SECONDS = 2.0
 TEAM_REPLY_END = "REPLY_END"
-TEAM_PLAN_SCHEMA_VERSION = 1
+TEAM_PLAN_SCHEMA_VERSION = 2
+TEAM_PLAN_SCHEMA_VERSIONS = (1, 2)
+TEAM_CHECK_KINDS = ("review", "verify")
+TEAM_TASK_KINDS = ("implement", *TEAM_CHECK_KINDS)
+TEAM_MAX_AUTO_REVISE = 2
 TEAM_PLAN_STATUSES = ("CONTINUE", "DONE", "ASK", "STOP")
 TEAM_ROLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TEAM_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
@@ -8663,6 +8677,11 @@ class TeamTask:
     reply_path: str = ""
     result: str = ""
     error: str = ""
+    kind: str | None = None
+    depends_on: list[str] = field(default_factory=list)
+    verdict: str | None = None
+    reason: str = ""
+    updated_at: str = ""
 
 
 def parse_team_member_spec(spec: str) -> dict[str, str]:
@@ -8818,6 +8837,43 @@ def parse_team_reply(text: str | None, nonce: str) -> tuple[str, str]:
     return "ok", "\n".join(body).strip()
 
 
+def parse_team_verdict(body: str) -> tuple[str | None, str]:
+    verdict, reason, _ = _parse_team_verdict_fields(body)
+    return verdict, reason
+
+
+def _parse_team_verdict_fields(body: str) -> tuple[str | None, str, str]:
+    verdicts = set()
+    reasons = set()
+    fence_length = 0
+    for line in body.splitlines():
+        line = line.strip()
+        fence = re.fullmatch(r"(`{3,})(.*)", line)
+        if fence_length:
+            if fence and len(fence[1]) >= fence_length and not fence[2].strip():
+                fence_length = 0
+            continue
+        if fence:
+            fence_length = len(fence[1])
+            continue
+        verdict = re.fullmatch(r"VERDICT\s*[:：]\s*(APPROVE|REVISE)", line, re.IGNORECASE)
+        reason = re.fullmatch(r"REASON\s*[:：]\s*(.+)", line, re.IGNORECASE)
+        if verdict:
+            verdicts.add(verdict[1].upper())
+        elif reason:
+            reasons.add(reason[1])
+    errors = []
+    if len(verdicts) > 1:
+        errors.append("複数の VERDICT が矛盾しています")
+    if len(reasons) > 1:
+        errors.append("複数の REASON が矛盾しています")
+    return (
+        verdicts.pop() if len(verdicts) == 1 else None,
+        reasons.pop() if len(reasons) == 1 else "",
+        " / ".join(errors),
+    )
+
+
 def validate_team_plan(
     text: str | None,
     *,
@@ -8835,8 +8891,9 @@ def validate_team_plan(
         return None, [f"plan is not valid JSON: {err}"]
     if not isinstance(plan, dict):
         return None, ["plan must be a JSON object"]
-    if plan.get("schema_version") != TEAM_PLAN_SCHEMA_VERSION:
-        errors.append(f"schema_version must be {TEAM_PLAN_SCHEMA_VERSION}")
+    version = plan.get("schema_version")
+    if version not in TEAM_PLAN_SCHEMA_VERSIONS:
+        errors.append("schema_version must be 1 or 2")
     if plan.get("nonce") != nonce:
         errors.append("nonce does not match this request")
     status = plan.get("status")
@@ -8852,7 +8909,7 @@ def validate_team_plan(
     if status == "CONTINUE" and not tasks:
         errors.append("status CONTINUE needs at least one task")
     seen: set[str] = set()
-    normalized: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
     for index, task in enumerate(tasks):
         where = f"tasks[{index}]"
         if not isinstance(task, dict):
@@ -8867,7 +8924,7 @@ def validate_team_plan(
             errors.append(f"{where}.id {task_id!r} is already used")
         else:
             seen.add(task_id)
-        if to not in workers:
+        if not isinstance(to, str) or to not in workers:
             errors.append(
                 f"{where}.to must be one of {', '.join(workers)} (not the leader)"
             )
@@ -8876,14 +8933,40 @@ def validate_team_plan(
         elif len(instructions) > TEAM_TASK_MAX_CHARS:
             errors.append(f"{where}.instructions is longer than {TEAM_TASK_MAX_CHARS} chars")
         if isinstance(task_id, str) and isinstance(to, str) and isinstance(instructions, str):
-            normalized.append({"id": task_id, "to": to, "instructions": instructions.strip()})
+            item = {"id": task_id, "to": to, "instructions": instructions.strip()}
+            if version == 2:
+                kind = task.get("kind")
+                if "kind" in task and kind not in TEAM_TASK_KINDS:
+                    errors.append(f"{where}.kind must be one of {', '.join(TEAM_TASK_KINDS)}")
+                elif kind is not None:
+                    item["kind"] = kind
+                depends_on = task.get("depends_on", [])
+                if not isinstance(depends_on, list) or not all(isinstance(dep, str) for dep in depends_on):
+                    errors.append(f"{where}.depends_on must be a list of task IDs")
+                else:
+                    item["depends_on"] = list(dict.fromkeys(depends_on))
+            normalized.append(item)
+    if version == 2 and not errors:
+        graph = {task["id"]: task["depends_on"] for task in normalized}
+        for task_id, deps in graph.items():
+            for dep in deps:
+                if dep not in graph:
+                    errors.append(f"task {task_id!r} depends_on unknown task ID {dep!r}")
+        if not errors:
+            try:
+                TopologicalSorter(graph).prepare()
+            except CycleError as err:
+                errors.append(f"depends_on cycle: {' → '.join(err.args[1])}")
     if errors:
         return None, errors
-    return {
+    accepted = {
         "status": status,
         "summary": summary.strip(),
         "tasks": normalized if status == "CONTINUE" else [],
-    }, []
+    }
+    if version == 2:
+        accepted["schema_version"] = version
+    return accepted, []
 
 
 def team_roster_text(members: list[TeamMember]) -> str:
@@ -8909,15 +8992,25 @@ def team_leader_prompt(
     nonce: str,
     results_text: str,
     errors: list[str] | None = None,
+    resuming: bool = False,
 ) -> str:
     workers = [m.role for m in members if m.role != TEAM_LEADER_ROLE]
+    writer = next((m.role for m in members if m.mode == HUB_MODE_WRITE), workers[0])
     example = {
         "schema_version": TEAM_PLAN_SCHEMA_VERSION,
         "nonce": nonce,
         "status": "CONTINUE",
         "summary": "今の状況と判断の要約",
-        "tasks": [{"id": f"s{step}-1", "to": workers[0], "instructions": "具体的な依頼内容"}],
+        "tasks": [{"id": f"s{step}-1", "to": writer, "kind": "implement", "instructions": "具体的な依頼内容"}],
     }
+    if reviewer := next((role for role in workers if role != writer), None):
+        example["tasks"].append({
+            "id": f"s{step}-2",
+            "to": reviewer,
+            "kind": "verify",
+            "depends_on": [f"s{step}-1"],
+            "instructions": "実装結果を検証し、判定を報告する",
+        })
     parts = [
         f"[チーム運営 step {step}/{steps}] あなたはこのチームのリーダーです。",
         "あなた自身は作業せず、作業の分解・割り当てと、結果の判定だけを行います。",
@@ -8927,8 +9020,12 @@ def team_leader_prompt(
         team_roster_text(members),
         "",
     ]
-    if results_text:
+    if resuming:
+        parts += ["チームを再開しました。", "前回までの要約:", results_text, ""]
+    elif results_text:
         parts += ["前の step の結果:", results_text, ""]
+    if step == steps:
+        parts += ["これが最後の step。未完了なら ASK で延長を求めること。", ""]
     if errors:
         parts += [
             "前回の計画ファイルは次の理由で受け付けられませんでした。直して書き直してください:",
@@ -8941,6 +9038,9 @@ def team_leader_prompt(
         "",
         "- status: CONTINUE（tasks を実行する）/ DONE（目的を達成）/ ASK（ユーザーの判断が必要、summary に質問を書く）/ STOP（中止）",
         f"- tasks[].to は {', '.join(workers)} のどれか。id はこの実行の中で重複しない英数字。",
+        "- schema_version 1 も受理します。v2 の kind（implement / review / verify）と depends_on（同じ plan 内の task ID の配列）は任意です。",
+        "- review / verify は depends_on に修正対象の implement の ID を指定してください。",
+        "- verify が REVISE のままなら DONE にしないでください。",
         "- 同じメンバーへの複数の task は順番に、書き込みメンバーの task は 1 つずつ実行されます。",
         f"- nonce は必ず {nonce} のままにしてください。",
         "書き終えたら、それ以上の作業はせずに待機してください。",
@@ -8955,6 +9055,7 @@ def team_task_prompt(
     goal: str,
     reply_path: Path,
     workdir_note: str,
+    revision_reason: str = "",
 ) -> str:
     parts = [
         f"[case={TEAM_CASE} task={task.id} attempt={task.attempt} from=leader "
@@ -8972,14 +9073,30 @@ def team_task_prompt(
     parts += [
         "",
         "依頼:",
+        *([f"差し戻しの理由: {revision_reason}"] if revision_reason else []),
         task.instructions,
         "",
         f"結果は、ファイル {reply_path} だけに書いてください（ほかのパスや画面だけの回答は受け付けられません）。",
         f"1 行目には必ず {task.nonce} とだけ書き、2 行目から結果（{member.report_to} への報告）を書き、"
         f"最後の行に {TEAM_REPLY_END} と書いてください。",
-        "書き終えたら、それ以上の作業はせずに待機してください。",
     ]
+    if task.kind in TEAM_CHECK_KINDS:
+        parts.append(
+            "本文に、行頭から `VERDICT: APPROVE` または `VERDICT: REVISE` を必ず1行書いてください。"
+            "理由は任意の `REASON: ...` 行に書いてください。"
+        )
+    parts.append("書き終えたら、それ以上の作業はせずに待機してください。")
     return "\n".join(parts)
+
+
+def write_team_record(run_dir: Path, data: dict[str, Any]) -> None:
+    tmp = run_dir / "tasks.json.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(run_dir / "tasks.json")
+
+
+def team_record_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 class TeamRun:
@@ -9010,42 +9127,157 @@ class TeamRun:
         self.env = env
         self.tasks: list[TeamTask] = []
         self.plans: list[dict[str, Any]] = []
+        self.previous_step = 0
+        self.resuming = False
+        self.owner_reply: str | None = None
+        self.previous_outcome = ""
+        self.previous_error = ""
         self.outcome = "running"
+        self.outcome_error = ""
+        self.log_warned = False
         self.lock = threading.Lock()
         self.writer_lock = threading.Lock()
 
+    @classmethod
+    def from_saved(
+        cls, *, herdr: str, run_dir: Path, extra_steps: int | None, owner_reply: str | None,
+        interrupted: bool = False,
+    ) -> TeamRun:
+        if extra_steps is not None and extra_steps < 1:
+            raise RuntimeError("--extra-steps must be positive")
+        data = json.loads((run_dir / "tasks.json").read_text(encoding="utf-8"))
+        if (not isinstance(data, dict) or data.get("schema_version") not in TEAM_RECORD_SCHEMA_VERSIONS
+                or data.get("case") != TEAM_CASE):
+            raise RuntimeError("unsupported team record in tasks.json")
+        outcome = data.get("outcome")
+        if outcome is None:
+            status = (run_dir / "status.md").read_text(encoding="utf-8")
+            match = re.search(r"^- 状態: (\S+)$", status, re.MULTILINE)
+            outcome = match[1] if match else None
+        if interrupted and outcome == "running":
+            outcome = "failed"
+            data["outcome_error"] = "前回の進行役が実行中に終了しました"
+        if outcome not in TEAM_RESUMABLE_OUTCOMES:
+            raise RuntimeError(f"cannot resume team with outcome {outcome!r}")
+
+        plans = data["plans"]
+        tasks = [TeamTask(**task) for task in data["tasks"]]
+        steps_dir = run_dir / "cases" / TEAM_CASE / "steps"
+        recorded_steps = [plan["step"] for plan in plans] + [task.step for task in tasks]
+        if steps_dir.is_dir():
+            recorded_steps.extend(
+                int(path.name) for path in steps_dir.iterdir() if re.fullmatch(r"[0-9]+", path.name)
+            )
+        previous_step = max(recorded_steps, default=0)
+        remaining = max(0, TEAM_MAX_STEPS - previous_step)
+        if extra_steps is None:
+            extra_steps = min(TEAM_DEFAULT_EXTRA_STEPS, remaining)
+        if not 1 <= extra_steps <= remaining:
+            raise RuntimeError(f"延長できるのはあと {remaining} step までです")
+
+        run = cls(
+            herdr=herdr,
+            goal=data["goal"],
+            members=build_team(data["members"]),
+            run_dir=run_dir,
+            steps=previous_step + extra_steps,
+            timeout_ms=data.get("timeout_ms", int(TEAM_DEFAULT_TIMEOUT_MIN * 60_000)),
+            workdir=Path(data.get("workdir", Path.cwd())),
+        )
+        run.plans = plans
+        run.tasks = tasks
+        run.previous_step = previous_step
+        run.resuming = True
+        run.owner_reply = owner_reply
+        run.previous_outcome = outcome
+        run.previous_error = data.get("outcome_error", "")
+        return run
+
     # -- records -----------------------------------------------------------
-    def save(self) -> None:
+    def log(self, message: str) -> None:
         with self.lock:
+            try:
+                with (self.run_dir / "team.log").open("a", encoding="utf-8") as log:
+                    timestamp = datetime.now().isoformat(timespec="seconds")
+                    log.write(f"{timestamp} {message}\n")
+            except OSError as err:
+                if not self.log_warned:
+                    self.log_warned = True
+                    try:
+                        print(f"turn-team: 警告: team.log に書き込めません: {err}", file=sys.stderr, flush=True)
+                    except (OSError, ValueError):
+                        # Diagnostics must not stop a task if stderr has closed too.
+                        pass
+
+    def save(self, updated_tasks: Iterable[TeamTask] = ()) -> None:
+        with self.lock:
+            updated_at = team_record_timestamp()
+            for task in updated_tasks:
+                task.updated_at = updated_at
+            latest_plan = self.plans[-1] if self.plans else None
             data = {
                 "schema_version": 1,
                 "goal": self.goal,
                 "case": TEAM_CASE,
                 "outcome": self.outcome,
+                "outcome_error": self.outcome_error,
+                "steps": self.steps,
+                "updated_at": updated_at,
+                "current_plan": {
+                    "step": latest_plan["step"],
+                    "status": latest_plan.get("status", "INVALID"),
+                    "summary": latest_plan.get("summary", ""),
+                } if latest_plan is not None else None,
+                "timeout_ms": self.timeout_ms,
+                "workdir": str(self.workdir),
                 "members": [
-                    {"role": m.role, "pane": m.pane, "name": m.name, "title": m.title, "mode": m.mode}
+                    {key: value for key, value in vars(m).items() if key != "pane_ref"}
                     for m in self.members
                 ],
                 "plans": self.plans,
-                "tasks": [vars(t) for t in self.tasks],
+                "tasks": [
+                    {
+                        key: value for key, value in vars(t).items()
+                        if value or key not in {"kind", "depends_on", "verdict", "reason", "updated_at"}
+                    }
+                    for t in self.tasks
+                ],
             }
             self.case_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.run_dir / "tasks.json.tmp"
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(self.run_dir / "tasks.json")
+            write_team_record(self.run_dir, data)
             lines = [
                 f"# チームの状況（{datetime.now().isoformat(timespec='seconds')}）",
                 "",
                 f"- 目的: {self.goal}",
                 f"- 状態: {self.outcome}",
-                "",
-                "| step | task | 担当 | 状態 | 返信 |",
-                "|---|---|---|---|---|",
+            ]
+            if self.outcome == "asking":
+                command = f"herdr-turns turn-team resume --run-dir {shlex.quote(str(self.run_dir))}"
+                lines += ["", "## リーダーからの質問", "", self.plans[-1]["summary"]]
+                if self.plans[-1]["step"] < TEAM_MAX_STEPS:
+                    lines += [
+                        "",
+                        "再開コマンドの例",
+                        "",
+                        "```sh",
+                        f"{command} --owner-reply 'ここに返信を書く'",
+                        f"{command} --owner-reply-file ./reply.txt",
+                        "```",
+                        "",
+                        "返信は `--owner-reply` で直接渡すか、UTF-8 のファイルを"
+                        " `--owner-reply-file` で指定してください。",
+                    ]
+                else:
+                    lines += ["", f"合計 {TEAM_MAX_STEPS} step の上限に達しました。"]
+            lines += [
+                "", "| step | task | 担当 | 状態 | 返信 | attempt | verdict |",
+                "|---|---|---|---|---|---|---|",
             ]
             for t in self.tasks:
                 lines.append(
                     f"| {t.step} | {t.id} | {self.role_label(t.role)} | {t.state}"
                     f"{'（' + t.error + '）' if t.error else ''} | {t.reply_path or '-'} |"
+                    f" {t.attempt} | {t.verdict or '-'} |"
                 )
             (self.run_dir / "status.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -9087,11 +9319,16 @@ class TeamRun:
     def ask_leader(self, step: int, results_text: str) -> dict[str, Any] | None:
         """Get one valid plan (one retry on an invalid one); None if unusable."""
         used = {t.id for t in self.tasks}
+        tasks_dir = self.case_dir / "tasks"
+        if tasks_dir.is_dir():
+            used.update(path.name for path in tasks_dir.iterdir())
+        step_dir = self.case_dir / "steps" / f"{step:02d}"
+        step_dir.mkdir(parents=True)
         errors: list[str] | None = None
         for attempt in (1, 2):
             nonce = new_team_nonce()
-            plan_path = self.case_dir / "steps" / f"{step:02d}" / f"attempt-{attempt}" / "plan.json"
-            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path = step_dir / f"attempt-{attempt}" / "plan.json"
+            plan_path.parent.mkdir()
             plan_path.write_text("", encoding="utf-8")
             self.show(self.leader, f"step {step}/{self.steps} 計画中")
             prompt_and_wait(
@@ -9106,6 +9343,7 @@ class TeamRun:
                     nonce=nonce,
                     results_text=results_text,
                     errors=errors,
+                    resuming=self.resuming and step == self.previous_step + 1,
                 ),
                 timeout_ms=self.timeout_ms,
                 env=self.env,
@@ -9121,19 +9359,30 @@ class TeamRun:
             )
             if plan is not None:
                 self.plans[-1].update({"status": plan["status"], "summary": plan["summary"]})
+                if "schema_version" in plan:
+                    self.plans[-1]["schema_version"] = plan["schema_version"]
+                self.log(f"step={step} plan=accepted attempt={attempt} status={plan['status']}")
                 return plan
-            print(f"turn-team: step {step} plan rejected: {errors}", flush=True)
+            self.log(f"step={step} plan=invalid attempt={attempt} errors={errors!r}")
         return None
 
     # -- member lanes ------------------------------------------------------
-    def run_task(self, task: TeamTask, workdir_note: str) -> None:
+    def run_task(self, task: TeamTask, workdir_note: str, revision_reason: str = "") -> None:
         member = self.workers[task.role]
         if _TEAM_STOP.is_set():
             task.state = "held"
-            self.save()
+            self.save((task,))
             return
         attempt_dir = self.case_dir / "tasks" / task.id / f"attempt-{task.attempt}"
-        attempt_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if task.attempt == 1:
+                attempt_dir.parent.mkdir(parents=True)
+            attempt_dir.mkdir()
+        except OSError as err:
+            task.state = "failed"
+            task.error = _truncate_chars(str(err), 200)
+            self.save((task,))
+            return
         reply = attempt_dir / "reply.md"
         reply.write_text("", encoding="utf-8")
         task.nonce = new_team_nonce()
@@ -9147,10 +9396,15 @@ class TeamRun:
             encoding="utf-8",
         )
         task.state = "running"
-        self.save()
+        prefix = f"step={task.step} task={task.id}"
+        if task.attempt > 1:
+            prefix += f" attempt={task.attempt}"
+        self.log(f"{prefix} event=start role={task.role}")
+        self.save((task,))
         self.show(member, f"{task.id} 実行中")
         prompt = team_task_prompt(
-            member=member, task=task, goal=self.goal, reply_path=reply, workdir_note=workdir_note
+            member=member, task=task, goal=self.goal, reply_path=reply, workdir_note=workdir_note,
+            revision_reason=revision_reason,
         )
         try:
             prompt_and_wait(self.herdr, member.pane, prompt, timeout_ms=self.timeout_ms, env=self.env)
@@ -9168,27 +9422,43 @@ class TeamRun:
             if status == "ok":
                 task.state = "done"
                 task.result = body
+                if task.kind in TEAM_CHECK_KINDS:
+                    task.verdict, task.reason, task.error = _parse_team_verdict_fields(body)
             else:
                 task.state = "failed"
                 task.error = "返信がありません" if status == "missing" else "nonce が一致しません"
         except (RuntimeError, TimeoutError) as err:
             task.state = "failed"
             task.error = _truncate_chars(str(err), 200)
+            if isinstance(err, TimeoutError):
+                self.log(f"{prefix} event=timeout")
             interrupt_agent_if_busy(self.herdr, member.pane, env=self.env)
         finally:
-            self.show(member, "待機中")
-            self.save()
+            self.log(f"{prefix} event=complete state={task.state}")
+            try:
+                self.show(member, "待機中")
+            finally:
+                self.save((task,))
 
     def run_step(self, step: int, plan: dict[str, Any]) -> None:
         new_tasks = [
-            TeamTask(id=t["id"], role=t["to"], instructions=t["instructions"], step=step)
+            TeamTask(
+                id=t["id"], role=t["to"], instructions=t["instructions"], step=step,
+                kind=t.get("kind"), depends_on=t.get("depends_on", []),
+            )
             for t in plan["tasks"]
         ]
         self.tasks.extend(new_tasks)
-        self.save()
-        has_writer = any(self.workers[t.role].mode == HUB_MODE_WRITE for t in new_tasks)
+        self.save(new_tasks)
+        if plan.get("schema_version") == 2:
+            self.run_v2_tasks(new_tasks)
+        else:
+            self.run_task_batch(step, new_tasks)
+
+    def run_task_batch(self, step: int, tasks: list[TeamTask], revision_reason: str = "") -> None:
+        has_writer = any(self.workers[t.role].mode == HUB_MODE_WRITE for t in tasks)
         snapshot = None
-        if has_writer and any(self.workers[t.role].mode == HUB_MODE_READ for t in new_tasks):
+        if has_writer and any(self.workers[t.role].mode == HUB_MODE_READ for t in tasks):
             try:
                 snapshot = create_reader_snapshot(self.workdir, f"team-{step}")
             except RuntimeError as err:
@@ -9201,16 +9471,18 @@ class TeamRun:
 
         def lane(role: str) -> None:
             member = self.workers[role]
-            for task in [t for t in new_tasks if t.role == role]:
+            for task in tasks:
+                if task.role != role:
+                    continue
                 if member.mode == HUB_MODE_WRITE:
                     with self.writer_lock:
-                        self.run_task(task, "")
+                        self.run_task(task, "", revision_reason)
                 else:
-                    self.run_task(task, reader_note)
+                    self.run_task(task, reader_note, revision_reason)
 
         threads = [
             threading.Thread(target=lane, args=(role,), daemon=True)
-            for role in dict.fromkeys(t.role for t in new_tasks)
+            for role in dict.fromkeys(t.role for t in tasks)
         ]
         try:
             for thread in threads:
@@ -9220,25 +9492,154 @@ class TeamRun:
         finally:
             remove_reader_snapshot(snapshot)
 
-    def results_text(self, step: int) -> str:
+    @staticmethod
+    def dependency_batches(tasks: list[TeamTask]):
+        by_id = {task.id: task for task in tasks}
+        sorter = TopologicalSorter({
+            task.id: [dep for dep in task.depends_on if dep in by_id] for task in tasks
+        })
+        sorter.prepare()
+        while sorter.is_active():
+            ids = sorter.get_ready()
+            yield [by_id[task_id] for task_id in ids]
+            sorter.done(*ids)
+
+    @staticmethod
+    def reset_task_attempt(task: TeamTask) -> None:
+        task.attempt += 1
+        task.state = "queued"
+        task.nonce = task.reply_path = task.result = task.error = task.reason = ""
+        task.verdict = None
+        task.updated_at = team_record_timestamp()
+
+    def run_v2_tasks(self, tasks: list[TeamTask]) -> None:
+        by_id = {task.id: task for task in tasks}
+        connected = {task.id: set(task.depends_on) for task in tasks}
+        for task in tasks:
+            for dep in task.depends_on:
+                connected[dep].add(task.id)
+        blocked: set[str] = set()
+        updated: dict[str, TeamTask] = {}
+        checked_attempts: dict[str, tuple[int, ...]] = {}
+
+        def block_connected_tasks(check: TeamTask) -> None:
+            pending = [check.id]
+            while pending:
+                task_id = pending.pop()
+                if task_id not in blocked:
+                    blocked.add(task_id)
+                    pending.extend(connected[task_id] - blocked)
+
+        def dependency_attempts(check: TeamTask) -> tuple[int, ...]:
+            return tuple(by_id[dep].attempt for dep in check.depends_on)
+
+        def run_check_revisions(check: TeamTask) -> bool:
+            revisions = 0
+            while check.verdict == "REVISE" and not check.error:
+                dependencies = [by_id[dep] for dep in check.depends_on]
+                targets = [task for task in dependencies if task.kind == "implement"]
+                if not targets:
+                    targets = [task for task in dependencies if self.workers[task.role].mode == HUB_MODE_WRITE]
+                if not targets:
+                    check.error = "差し戻し先の実装タスクがありません"
+                    updated[check.id] = check
+                    return False
+                if revisions >= TEAM_MAX_AUTO_REVISE or _TEAM_STOP.is_set():
+                    return False
+                revisions += 1
+                reason = _truncate_chars(check.reason or "検証結果を確認し、修正してください", TEAM_RESULT_MAX_CHARS)
+                for batch in self.dependency_batches(targets):
+                    for task in batch:
+                        self.reset_task_attempt(task)
+                    self.run_task_batch(check.step, batch, reason)
+                    if any(task.state != "done" for task in batch):
+                        return False
+                self.reset_task_attempt(check)
+                self.run_task_batch(check.step, [check], reason)
+                checked_attempts[check.id] = dependency_attempts(check)
+            return check.verdict == "APPROVE" and not check.error
+
+        for batch in self.dependency_batches(tasks):
+            ready = []
+            for task in batch:
+                if task.id in blocked:
+                    task.state = "held"
+                    task.error = "リーダーの判断待ち"
+                    updated[task.id] = task
+                elif any(by_id[dep].state != "done" for dep in task.depends_on):
+                    task.state = "held"
+                    task.error = "依存タスクが完了していません"
+                    updated[task.id] = task
+                else:
+                    ready.append(task)
+            if not ready:
+                continue
+            self.run_task_batch(ready[0].step, ready)
+            checks = [task for task in ready if task.kind in TEAM_CHECK_KINDS]
+            checked_attempts.update((task.id, dependency_attempts(task)) for task in checks)
+            for check in checks:
+                if check.id in blocked:
+                    continue
+                if checked_attempts[check.id] != dependency_attempts(check) or not run_check_revisions(check):
+                    block_connected_tasks(check)
+            # A later check can change the implementation an earlier check approved.
+            for check_id, attempts in checked_attempts.items():
+                check = by_id[check_id]
+                if check.verdict == "APPROVE" and attempts != dependency_attempts(check):
+                    check.verdict = None
+                    check.reason = "承認後に依存タスクが再実行されたため、再確認が必要です"
+                    updated[check.id] = check
+                    block_connected_tasks(check)
+        self.save(updated.values())
+
+    def results_text(self, step: int, *, max_chars: int = TEAM_RESULT_MAX_CHARS) -> str:
         rows = []
         for t in [t for t in self.tasks if t.step == step]:
             head = f"- {t.id}（{t.role}）: {t.state}"
             if t.error:
                 head += f"（{t.error}）"
+            if t.kind is not None or t.depends_on or t.attempt > 1:
+                head += f" / attempt: {t.attempt}"
             rows.append(head)
+            if t.kind in TEAM_CHECK_KINDS:
+                reason = _truncate_chars(t.reason, max_chars) if t.reason else "なし"
+                rows.append(f"  VERDICT: {t.verdict or 'なし'} / REASON: {reason}")
             if t.result:
-                rows.append(_truncate_chars(t.result, TEAM_RESULT_MAX_CHARS))
+                rows.append(_truncate_chars(t.result, max_chars))
+            if t.reply_path:
                 rows.append(f"  （全文: {t.reply_path}）")
+        return "\n".join(rows)
+
+    def resume_context(self) -> str:
+        rows = [f"前回の終了理由: {self.previous_outcome}"]
+        if self.previous_error:
+            rows.append(f"エラー: {_truncate_chars(self.previous_error, 500)}")
+        for step in range(1, self.previous_step + 1):
+            plans = [plan for plan in self.plans if plan["step"] == step]
+            results = self.results_text(step, max_chars=500)
+            if not plans and not results:
+                continue
+            rows.append(f"step {step}")
+            for plan in plans:
+                summary = plan.get("summary", "計画は受理されませんでした")
+                rows.append(f"- {plan.get('status', 'invalid')} {summary}")
+                if plan.get("errors"):
+                    rows.append(f"  エラー: {_truncate_chars(' / '.join(plan['errors']), 500)}")
+                rows.append(f"  （計画全文: {plan['path']}）")
+            if results:
+                rows.append(results)
+        if self.owner_reply is not None:
+            rows.append(f"ユーザーの返信: {self.owner_reply}")
         return "\n".join(rows)
 
     def run(self) -> str:
         """Run the leader loop; returns the outcome."""
-        results = ""
-        for step in range(1, self.steps + 1):
+        results = self.resume_context() if self.resuming else ""
+        for step in range(self.previous_step + 1, self.steps + 1):
             if _TEAM_STOP.is_set():
                 self.outcome = "stopped"
                 break
+            self.log(f"step={step} event=start limit={self.steps}")
             plan = self.ask_leader(step, results)
             if plan is None:
                 self.outcome = "plan-invalid"
@@ -9256,10 +9657,13 @@ class TeamRun:
             self.outcome = "step-limit"
         if _TEAM_STOP.is_set() and self.outcome in {"running", "step-limit"}:
             self.outcome = "stopped"
+        held = []
         for task in self.tasks:
             if task.state == "queued":
                 task.state = "held"
-        self.save()
+                held.append(task)
+        self.save(held)
+        self.log(f"outcome={self.outcome}")
         return self.outcome
 
 
@@ -9277,11 +9681,20 @@ def install_team_stop_handler() -> Any:
 
 
 def extract_turn_team_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-team start|stop ...`` → options (None when not turn-team)."""
+    """``turn-team start|resume|stop ...`` → options (None when not turn-team)."""
     if not argv or argv[0] not in {"turn-team", "/turn-team"}:
         return None
     items = list(argv[1:])
-    action = items.pop(0) if items and items[0] in {"start", "stop"} else "start"
+    action = items.pop(0) if items and items[0] in {"start", "resume", "stop"} else "start"
+    if action == "resume":
+        parser = argparse.ArgumentParser(prog="herdr-turns turn-team resume", allow_abbrev=False)
+        parser.add_argument("--run-dir", required=True, type=Path)
+        parser.add_argument("--extra-steps", type=int)
+        reply = parser.add_mutually_exclusive_group()
+        reply.add_argument("--owner-reply")
+        reply.add_argument("--owner-reply-file", type=Path)
+        parser.add_argument("--daemon", action="store_true")
+        return {"action": action, **vars(parser.parse_args(items))}
     opts: dict[str, Any] = {
         "action": action,
         "team": None,
@@ -9352,17 +9765,260 @@ def _team_definition(opts: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
     return raw, settings
 
 
-def run_turn_team(*, herdr: str, opts: dict[str, Any]) -> int:
-    if opts.get("action") == "stop":
-        return run_turn_team_stop(herdr=herdr)
-    env: dict[str, str | None] | None = None
+def stale_team_lock(lock_dir: Path) -> Path | None:
+    """Return the unique owner file if the recorded PID has exited."""
+    try:
+        owners = list(lock_dir.glob("owner-*.json"))
+        if not lock_dir.exists():
+            return None
+        if len(owners) != 1:
+            raise ValueError("missing lock owner")
+        owner = owners[0]
+        data = json.loads(owner.read_text(encoding="utf-8"))
+        pid = data["pid"]
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("invalid lock PID")
+    except FileNotFoundError:
+        # A competing runner may have just released or reclaimed this lock.
+        return None
+    except (OSError, ValueError, TypeError, KeyError) as err:
+        raise RuntimeError(
+            f"ロックの所有者を確認できません: {lock_dir}。"
+            "実行中の進行役がいないことを確認してから、このロックを取り除いてください"
+        ) from err
+    if _pid_is_running(pid):
+        raise RuntimeError(
+            f"チームの進行役（PID {pid}）が実行中です。終了を待つか、"
+            "メンバーのペインで `herdr-turns turn-team stop` を実行してから再試行してください"
+        )
+    return owner
 
-    def fail(message: str, code: int = 2) -> int:
-        print(f"turn-team: {message}", file=sys.stderr, flush=True)
-        notify_herdr(herdr, "チームを開始できません", message, env=env)
-        return code
+
+def remove_team_lock_owner(owner: Path) -> bool:
+    try:
+        owner.unlink()
+    except FileNotFoundError:
+        return False
+    try:
+        owner.parent.rmdir()
+    except OSError as err:
+        if err.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+            raise
+    return True
+
+
+@contextmanager
+def claim_team_run(run_dir: Path):
+    lock_dir = run_dir / ".runner-lock"
+    recovered = False
+    # Publish an already populated directory. The unique filename ensures a
+    # competing stale-lock cleanup cannot unlink a replacement owner's record.
+    with tempfile.TemporaryDirectory(prefix=".runner-claim-", dir=run_dir) as tmp:
+        claim = Path(tmp)
+        name = f"owner-{new_team_nonce()}.json"
+        (claim / name).write_text(
+            json.dumps({"pid": os.getpid(), "started": datetime.now().isoformat(timespec="seconds")}),
+            encoding="utf-8",
+        )
+        while True:
+            stale = stale_team_lock(lock_dir)
+            if stale is not None:
+                recovered = remove_team_lock_owner(stale) or recovered
+                continue
+            try:
+                claim.rename(lock_dir)
+                break
+            except OSError as err:
+                if err.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
+                    raise
+    try:
+        yield recovered
+    finally:
+        remove_team_lock_owner(lock_dir / name)
+
+
+def remove_team_temp_reply(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as err:
+        print(f"turn-team: 一時返信ファイルを削除できません: {err}", file=sys.stderr, flush=True)
+
+
+def report_team_start(error: str = "") -> bool:
+    """Acknowledge daemon startup once, after the lock and pane registration."""
+    path = os.environ.pop(TEAM_START_STATUS_ENV, None)
+    if path:
+        try:
+            with Path(path).open("r+", encoding="utf-8") as status:
+                json.dump({"error": error}, status)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def wait_for_team_start(proc: subprocess.Popen, status_path: Path) -> None:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        text = status_path.read_text(encoding="utf-8")
+        if text:
+            try:
+                status = json.loads(text)
+            except json.JSONDecodeError:
+                pass  # The daemon may still be writing the acknowledgement.
+            else:
+                if status["error"]:
+                    raise RuntimeError(status["error"])
+                return
+        if exit_code is not None:
+            raise RuntimeError(f"進行役が開始前に終了しました（終了コード {exit_code}）")
+        time.sleep(0.05)
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    raise RuntimeError("進行役の起動を確認できませんでした。team.log を確認してください")
+
+
+def spawn_team_daemon(
+    child: list[str], log_path: Path, owner_reply: str | None, *, wait_for_start: bool = False
+) -> int:
+    child_env = os.environ.copy()
+    child_env.pop(TEAM_WAIT_FOR_START_ENV, None)
+    child_env.pop(TEAM_START_STATUS_ENV, None)
+    reply_path = None
+    reply_written = False
+    status_path = None
+    try:
+        if wait_for_start:
+            with tempfile.NamedTemporaryFile(prefix=".runner-start-", dir=log_path.parent, delete=False) as status:
+                status_path = Path(status.name)
+            child_env[TEAM_START_STATUS_ENV] = str(status_path)
+        if owner_reply is not None:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8-sig", prefix=TEAM_REPLY_FILE_PREFIX,
+                suffix=".txt", dir=log_path.parent, delete=False
+            ) as reply:
+                reply_path = Path(reply.name)
+                reply.write(owner_reply)
+            reply_written = True
+            child.append(f"--owner-reply-file={reply_path}")
+        try:
+            log_file = log_path.open("a", encoding="utf-8")
+        except OSError:
+            # The child will report the log failure once through TeamRun.log.
+            log_file = None
+        try:
+            proc = subprocess.Popen(
+                child,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file if log_file is not None else (
+                    subprocess.DEVNULL if wait_for_start else sys.stderr
+                ),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                env=child_env,
+                cwd=str(Path.cwd()),
+            )
+        finally:
+            if log_file is not None:
+                log_file.close()
+        if status_path is not None:
+            wait_for_team_start(proc, status_path)
+    except (OSError, RuntimeError) as err:
+        if reply_written:
+            raise RuntimeError(f"{err} / 保存した返信: {reply_path}") from err
+        if reply_path is not None:
+            remove_team_temp_reply(reply_path)
+        raise
+    finally:
+        if status_path is not None:
+            try:
+                status_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return proc.pid
+
+
+def run_turn_team(*, herdr: str, opts: dict[str, Any]) -> int:
+    action = opts.get("action", "start")
+    if action == "stop":
+        return run_turn_team_stop(herdr=herdr)
+
+    run_dir = opts.get("run_dir")
+    if run_dir is None and action == "start":
+        notes_dir = opts.get("notes_dir") or Path.cwd() / "team-notes"
+        run_dir = Path(notes_dir) / time.strftime("%Y%m%d-%H%M%S")
 
     try:
+        if run_dir is None:
+            raise RuntimeError("--run-dir is required")
+        run_dir = Path(run_dir).resolve()
+        if action == "resume" and not run_dir.is_dir():
+            raise RuntimeError(f"run_dir が見つかりません: {run_dir}")
+        if opts.get("dry_run") or opts.get("daemon"):
+            interrupted = stale_team_lock(run_dir / ".runner-lock") is not None
+            return _run_turn_team(herdr, opts, run_dir, action, interrupted=interrupted)
+        if action == "start":
+            run_dir.mkdir(parents=True, exist_ok=True)
+        with claim_team_run(run_dir) as interrupted:
+            if action == "resume" and interrupted:
+                # Keep recovery available even if this invocation has invalid
+                # arguments or a pane is temporarily unavailable.
+                record = json.loads((run_dir / "tasks.json").read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("outcome") == "running":
+                    record["outcome"] = "failed"
+                    record["outcome_error"] = "前回の進行役が実行中に終了しました"
+                    record["updated_at"] = team_record_timestamp()
+                    write_team_record(run_dir, record)
+            return _run_turn_team(herdr, opts, run_dir, action)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as err:
+        reported = report_team_start(str(err))
+        print(f"turn-team: {err}", file=sys.stderr, flush=True)
+        verb = "再開" if action == "resume" else "開始"
+        tui_launcher = action == "resume" and opts.get("daemon") and os.environ.get(TEAM_WAIT_FOR_START_ENV) == "1"
+        if not reported and not tui_launcher:
+            notify_herdr(herdr, f"チームを{verb}できません", str(err))
+        return 2
+
+
+def _run_turn_team(
+    herdr: str, opts: dict[str, Any], run_dir: Path, action: str, *,
+    interrupted: bool = False,
+) -> int:
+    owner_reply_file = opts.get("owner_reply_file")
+    consumed_reply = None
+    if action == "resume":
+        owner_reply = opts.get("owner_reply")
+        if owner_reply_file is not None:
+            supplied_path = Path(owner_reply_file)
+            owner_reply_file = supplied_path.resolve()
+            try:
+                owner_reply = owner_reply_file.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError as err:
+                raise RuntimeError(f"返信ファイルは UTF-8 で保存してください: {owner_reply_file}") from err
+            # Only the actual runner may consume a managed file. Keep it until
+            # startup is committed so that a rejected resume can reuse it.
+            if (not opts.get("daemon") and not opts.get("dry_run")
+                    and owner_reply_file.parent == run_dir
+                    and supplied_path.parent.resolve() == run_dir
+                    and not supplied_path.is_symlink()
+                    and owner_reply_file.name.startswith(TEAM_REPLY_FILE_PREFIX)
+                    and owner_reply_file.suffix == ".txt"):
+                consumed_reply = owner_reply_file
+        requested_steps = opts.get("extra_steps")
+        extra_steps = int(requested_steps) if requested_steps is not None else None
+        run = TeamRun.from_saved(
+            herdr=herdr, run_dir=run_dir, extra_steps=extra_steps, owner_reply=owner_reply,
+            interrupted=interrupted,
+        )
+    else:
+        if not opts.get("dry_run") and any(
+            (run_dir / name).exists() for name in ("tasks.json", "status.md", "cases")
+        ):
+            raise RuntimeError(f"team records already exist in {run_dir}; use a new run directory")
         raw, settings = _team_definition(opts)
         members = build_team(raw)
         goal = str(opts.get("goal") or settings.get("goal") or "").strip()
@@ -9376,24 +10032,27 @@ def run_turn_team(*, herdr: str, opts: dict[str, Any]) -> int:
         )
         if timeout_min <= 0:
             raise RuntimeError("timeout_min must be positive")
-        resolve_team_panes(herdr, members, env=env)
-        check_team_panes_free(members)
-    except (RuntimeError, ValueError) as err:
-        return fail(str(err))
-
-    run_dir = opts.get("run_dir")
-    if run_dir is None:
-        notes_dir = opts.get("notes_dir") or Path.cwd() / "team-notes"
-        run_dir = Path(notes_dir) / time.strftime("%Y%m%d-%H%M%S")
-    run_dir = Path(run_dir).resolve()
+        run = TeamRun(
+            herdr=herdr,
+            goal=goal,
+            members=members,
+            run_dir=run_dir,
+            steps=steps,
+            timeout_ms=int(timeout_min * 60_000),
+            workdir=Path.cwd(),
+        )
+    members = run.members
+    env = run.env
+    resolve_team_panes(herdr, members, env=env)
+    check_team_panes_free(members)
 
     if opts.get("dry_run"):
         print(
             json.dumps(
                 {
                     "ok": True,
-                    "goal": goal,
-                    "steps": steps,
+                    "goal": run.goal,
+                    "steps": run.steps,
                     "run_dir": str(run_dir),
                     "members": [
                         {"role": m.role, "pane": m.pane, "name": m.name, "mode": m.mode, "title": m.title}
@@ -9408,32 +10067,30 @@ def run_turn_team(*, herdr: str, opts: dict[str, Any]) -> int:
     if opts.get("daemon"):
         run_dir.mkdir(parents=True, exist_ok=True)
         log_path = run_dir / "team.log"
-        child = [sys.executable, str(Path(__file__).resolve()), "turn-team", "start"]
-        # Pass the same definition through: the team file (resolved path)
-        # plus any CLI overrides, so the child validates exactly this team.
-        if opts.get("team") is not None:
-            child.append(f"--team={Path(opts['team']).resolve()}")
-        if opts.get("leader"):
-            child.append(f"--leader={opts['leader']}")
-        child += [f"--member={spec}" for spec in opts.get("members") or []]
-        child += [
-            f"--goal={goal}",
-            f"--steps={steps}",
-            f"--timeout-min={timeout_min}",
-            f"--run-dir={run_dir}",
-        ]
-        with open(log_path, "a", encoding="utf-8") as log_f:
-            proc = subprocess.Popen(
-                child,
-                stdin=subprocess.DEVNULL,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-                env=os.environ.copy(),
-                cwd=str(Path.cwd()),
-            )
-        print(json.dumps({"ok": True, "pid": proc.pid, "log": str(log_path), "run_dir": str(run_dir)}))
+        child = [sys.executable, str(Path(__file__).resolve()), "turn-team", action, f"--run-dir={run_dir}"]
+        if action == "resume":
+            if extra_steps is not None:
+                child.append(f"--extra-steps={extra_steps}")
+            if owner_reply_file is not None:
+                child.append(f"--owner-reply-file={owner_reply_file}")
+        else:
+            # Preserve the team file and CLI overrides for child-side validation.
+            if opts.get("team") is not None:
+                child.append(f"--team={Path(opts['team']).resolve()}")
+            if opts.get("leader"):
+                child.append(f"--leader={opts['leader']}")
+            child += [f"--member={spec}" for spec in opts.get("members") or []]
+            child += [
+                f"--goal={run.goal}",
+                f"--steps={run.steps}",
+                f"--timeout-min={timeout_min}",
+            ]
+        reply = run.owner_reply if action == "resume" and owner_reply_file is None else None
+        pid = spawn_team_daemon(
+            child, log_path, reply,
+            wait_for_start=action == "resume" and os.environ.get(TEAM_WAIT_FOR_START_ENV) == "1",
+        )
+        print(json.dumps({"ok": True, "pid": pid, "log": str(log_path), "run_dir": str(run_dir)}))
         return 0
 
     panes = [m.pane for m in members]
@@ -9445,37 +10102,39 @@ def run_turn_team(*, herdr: str, opts: dict[str, Any]) -> int:
                 "pid": os.getpid(),
                 "run_dir": str(run_dir),
                 "panes": panes,
-                "timeout_min": timeout_min,
+                "timeout_min": run.timeout_ms / 60_000,
             },
         )
     except RuntimeError as err:
-        return fail(str(err), 1)
-    run = TeamRun(
-        herdr=herdr,
-        goal=goal,
-        members=members,
-        run_dir=run_dir,
-        steps=steps,
-        timeout_ms=int(timeout_min * 60_000),
-        workdir=Path.cwd(),
-        env=env,
-    )
+        reported = report_team_start(str(err))
+        print(f"turn-team: {err}", file=sys.stderr, flush=True)
+        if not reported:
+            notify_herdr(herdr, "チームの実行を登録できません", str(err), env=env)
+        return 1
     previous = install_team_stop_handler()
     names = " / ".join(f"{m.role}={m.name}" for m in members)
-    notify_herdr(
-        herdr,
-        f"チームを開始: {len(members)} ペイン",
-        f"{names} / 状況: {run_dir / 'status.md'} / 止めるときは右クリック「チームを停止」",
-        env=env,
-    )
     outcome = "failed"
     try:
         run.save()
+        if consumed_reply is not None:
+            remove_team_temp_reply(consumed_reply)
+        if not report_team_start():
+            verb = "再開" if action == "resume" else "開始"
+            notify_herdr(
+                herdr,
+                f"チームを{verb}: {len(members)} ペイン",
+                f"{names} / 状況: {run_dir / 'status.md'} / 止めるときは右クリック「チームを停止」",
+                env=env,
+            )
         outcome = run.run()
-    except (RuntimeError, TimeoutError) as err:
+    except (RuntimeError, OSError) as err:
+        reported = report_team_start(str(err))
         run.outcome = outcome = "failed"
+        run.outcome_error = _truncate_chars(str(err), 500)
+        run.log("outcome=failed")
         print(f"turn-team: {err}", file=sys.stderr, flush=True)
-        notify_herdr(herdr, "チームが失敗しました", f"{err} / ログ: {run_dir / 'team.log'}", env=env)
+        if not reported:
+            notify_herdr(herdr, "チームが失敗しました", f"{err} / ログ: {run_dir / 'team.log'}", env=env)
     finally:
         try:
             run.save()

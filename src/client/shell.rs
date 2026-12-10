@@ -34,6 +34,7 @@ mod settings;
 mod start_turns;
 mod state;
 mod surface_patch;
+mod team_board;
 mod text_editor;
 mod word_selection;
 mod worktrees;
