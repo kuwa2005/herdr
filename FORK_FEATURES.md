@@ -16,6 +16,8 @@ install -m 644 scripts/herdr_turns_constraints.default.md ~/.local/bin/herdr_tur
 
 Herdr 管理ペイン内では `HERDR_ENV=1` / `HERDR_PANE_ID` が付きます。ハブ系コマンドは原則その環境で実行します。
 
+固定の役割で現場のチームを回すときは [チームモード（turn-team）](#チームモードturn-team) を参照してください。
+
 ---
 
 ## 1. リーダーハブ（役割非固定の相互指示）
@@ -277,6 +279,138 @@ herdr-turns --from-here --daemon --turns 5 \
 
 ---
 
+## チームモード（turn-team）
+
+リーダー 1 人とメンバー最大 3 人（合計 4 ペイン）で、目的に向かって step を回す進行役です。各ペインでは先に AI エージェントを起動しておきます。`herdr-turns turn-team` が、リーダーの計画（`plan.json`）の受け取り、メンバーへの依頼、返信の回収を仲介します。メンバー同士が直接やり取りする配線はありません。
+
+### 前提
+
+- `herdr-turns` と、同じフォルダの `herdr_agent_turns.py` が PATH 上にあること（冒頭のインストール手順）。TUI のメニューも PATH の `herdr-turns` を呼びます。
+- 使うペインで、コーディングエージェントが起動していること。
+- 「チームを再開...」と「チームの状況...」は、**ローカル接続の TUI だけ**に出ます（リモートの endpoint では出ません）。リモートでは CLI の `turn-team resume` と `status.md` を使ってください。
+
+### 流れ
+
+1. **開始**: リーダーにしたいペインを右クリック →「チームを開始...」。
+   - 目的、step 上限（1〜20、**既定 10**）、メンバー 1〜3 行（AI が動いているペインを ◀▶ で選ぶ。役割と読取/書込も選ぶ）を入れます。
+   - 作業フォルダに `team-notes/<日時>/` が作られます。
+2. **状況確認**: チームのペインを右クリック →「チームの状況...」（下記「状況ボード」）。ファイルでは `status.md`（人向け）、`tasks.json`（機械向け）、`team.log`（進行役のログ）を見られます。
+3. **ASK**: リーダーが計画で `status: "ASK"` を返すと、チームは止まって通知します（outcome は `asking`）。`status.md` に質問と再開の例が出ます。
+4. **再開**: リーダーだったペインを右クリック →「チームを再開...」（下記「再開」）。
+5. **停止**: チームのどのペインでも右クリック →「チームを停止」。実行中の task は終わるまで待ちます（待つのは、その run の `timeout_min`（既定 30 分）までです）。
+
+レビュー・検証で `REVISE` が返ったときの自動の差し戻しは、[VERDICT と自動差し戻し](#verdict-と自動差し戻し) を参照してください。
+
+### 役割
+
+| 画面の役割（ja） | role キー | 既定の権限 |
+| --- | --- | --- |
+| 実装 | `impl` | 書込 |
+| レビュー | `review` | 読取 |
+| 検証 | `test` | 読取 |
+| 調査 | `research` | 読取 |
+
+- 自由入力の role（英小文字で始まる `a-z0-9_-`、32 文字まで）も使えます。役割一覧にない role は書き込み扱いになるので、相談役・検証役には `:read` を付けてください。
+- 同じ step の中では、書き込み役は 1 人ずつ、読み取り役は並列に動きます。
+
+### リーダーの計画（plan.json）
+
+リーダーは自分では作業せず、進行役が指定したパスに `plan.json` だけを書きます。`schema_version` は 1 と 2 を受け付けます（進行役の例示は 2）。
+
+```json
+{
+  "schema_version": 2,
+  "nonce": "（進行役が指示した値）",
+  "status": "CONTINUE",
+  "summary": "実装してから検証する",
+  "tasks": [
+    {"id": "s1-impl", "to": "impl", "kind": "implement", "instructions": "指摘どおり修正する"},
+    {"id": "s1-verify", "to": "test", "kind": "verify", "depends_on": ["s1-impl"],
+     "instructions": "修正を検証し、VERDICT を書く"}
+  ]
+}
+```
+
+- `status`: `CONTINUE`（tasks を実行）/ `DONE`（目的を達成）/ `ASK`（利用者の判断が必要）/ `STOP`（中止）。
+- v2 の `kind`（任意）: `implement` / `review` / `verify`。`depends_on`（任意）は**同じ plan の中**の task ID の配列で、循環は不可。
+- メンバーは結果を画面ではなく、指定された `reply.md` に書きます（1 行目は nonce、最後の行は `REPLY_END`）。
+
+### VERDICT と自動差し戻し
+
+`kind` が `review` または `verify` の task は、返信に次の行を書きます。
+
+```text
+VERDICT: REVISE
+REASON: テスト X がまだ失敗する。Y を直すこと。
+```
+
+- 値は `APPROVE` か `REVISE`。`REASON:` は任意です。
+- 大文字小文字は区別しません。全角コロン（`：`）と、コロンの前後の空白も許容します。行頭・行末の空白は無視されますが、**1 行にその項目だけ**を書いてください。
+- コードフェンス（`` ``` `` で囲んだ部分）の中の行は無視します（例として書いた VERDICT は判定に使われません）。
+- 異なる VERDICT（または REASON）が複数あると矛盾として扱い、自動判定はしません。VERDICT がない場合も同じで、つながっている task は「リーダーの判断待ち」で止まり、次の計画でリーダーが判断します。
+
+`REVISE` のときは、`depends_on` のうち `kind: "implement"` の task を REASON 付きでやり直させ、同じチェックをもう一度実行します。`depends_on` に implement がない場合（kind を省略した場合など）は、依存先のうち**書き込み役の task** が差し戻し対象です。どちらもないときは差し戻さずにエラーにします。自動差し戻しは **review / verify の task ごとに 2 回まで**です。それでも承認されなければ、つながっている task を止めて、次の step のリーダー計画（または ASK）に回します。
+
+### 再開
+
+再開できる outcome は `step-limit` / `asking` / `stopped` / `stopped-by-leader` / `failed` / `plan-invalid` です。step は**再開を含めて合計 20 まで**で、追加 step 数は残りの枠の中で指定します（既定 3）。
+
+- **TUI**: リーダーだったペイン（AI が動いていて、チームや対話に参加していないもの）を右クリック →「チームを再開...」。
+  - 対象は、そのペインの作業フォルダの `team-notes/` にある新しい順 20 件の run のうち、そのペインがリーダーだった最新の run です。outcome が上の 6 種類のどれかで、step がまだ 20 未満のときだけメニューに出ます。
+  - フォームには run 名・outcome・完了した step 数が出ます。`asking` のときは「ユーザーの返信（任意）」欄も出ます。
+- **CLI**（どの run でも指定できます）:
+
+  ```bash
+  herdr-turns turn-team resume --run-dir ./team-notes/<日時> --extra-steps 3 \
+    --owner-reply 'この方針で進めてよい' --daemon
+  # 返信をファイルで渡す場合（UTF-8）
+  herdr-turns turn-team resume --run-dir ./team-notes/<日時> --owner-reply-file ./reply.txt --daemon
+  ```
+
+  - 進行役が実行中に落ちて outcome が `running` のまま残った run も、CLI の resume なら `failed` として再開できます（TUI のメニューには出ません）。
+
+**返信ファイル**: TUI の返信は `run_dir/owner-reply-<pid>-<時刻>.txt`（Unix では 0600）に保存して進行役に渡します。進行役は、検証（outcome、step 上限、ペイン、ロック）が通って実行を登録できてから、このファイルを削除します。再開に失敗したときはファイルが残り、同じ文面で再試行すると再利用されます。`--owner-reply-file` で指定したファイルのうち、削除されるのは run_dir 直下の `owner-reply-*.txt`（シンボリックリンクではないもの）だけです。自分で用意したほかのファイルは消えません。
+
+**起動待ち**: 再開ボタンを押すと、フォームは「開始中…」（英語 UI では「starting…」）になり、進行役の起動確認を待ちます（最大 15 秒程度）。失敗するとフォームにエラーが出て、修正して再試行できます。待っている間に Esc で閉じてもかまいません。結果（「チームを再開しました」/「チームを再開できません」）は通知で届きます。
+
+### 状況ボード（「チームの状況...」）
+
+実行中のチームのペイン、または再開できる run のリーダーペインで右クリックすると開けます（ローカル接続のみ）。目的・outcome・step・リーダーの要約と、task ごとの step / task / 担当 / 種類 / 状態 / attempt / VERDICT を表で表示します。`tasks.json` が変わると、約 1 秒ごとの確認で自動的に更新されます。
+
+| 操作 | 動作 |
+| --- | --- |
+| ホイール | 表をスクロール（返信表示中は本文をスクロール） |
+| ↑↓ / PgUp・PgDn | 行を選択 / 1 ページ移動（返信表示中は本文をスクロール） |
+| クリック | 行を選択 |
+| Enter / ダブルクリック | 選んだ task の `reply.md` を表示（run_dir 内のもののみ。16 KiB・200 行まで） |
+| Esc | 返信表示を閉じる。もう一度押すとボードを閉じる |
+| r | 再読み込み |
+
+### 記録
+
+`team-notes/<日時>/` に次のファイルが残ります。
+
+- `tasks.json`: 計画・task・outcome の記録。再開とボードもこれを読みます。
+- `status.md`: 人が読む状況のまとめ。ASK の質問と再開例もここに出ます。
+- `team.log`: 進行役のイベントログ（daemon の出力もここ）。うまく動かないときはまずここを見てください。
+- `cases/main/steps/<NN>/…/plan.json`、`cases/main/tasks/<id>/attempt-<n>/reply.md`: リーダーの計画とメンバーの返信。
+
+### インストール済みのスクリプトが古いとき
+
+TUI と CLI は PATH の `herdr-turns` を呼び、それが同じフォルダの `herdr_agent_turns.py` を実行します。`~/.local/bin/herdr_agent_turns.py` が古いと、`turn-team resume` などの新しい機能が使えず、再開フォームにエラーが出ます。次のどちらかで更新してください。
+
+```bash
+# 公式インストーラをもう一度実行する
+curl -fsSL https://raw.githubusercontent.com/kuwa2005/herdr/master/distribution/install.sh | sh
+# またはリポジトリから入れ直す
+install -m 755 scripts/herdr-turns ~/.local/bin/herdr-turns
+install -m 755 scripts/herdr_agent_turns.py ~/.local/bin/herdr_agent_turns.py
+```
+
+実行中の進行役は古いコードのまま動き続けます。新しいコードは次の開始・再開から使われます。
+
+---
+
 ## 4. よく使うコマンド早見表
 
 | やりたいこと | コマンド |
@@ -293,7 +427,7 @@ herdr-turns --from-here --daemon --turns 5 \
 | ペインの既定名 | 名前のないペインには自動で `pane-1`, `pane-2`… が付く（サーバー全体で重複なし）。「ペイン名を変更」で変えられ、消すと既定名に戻る |
 | ペイン間で対話 | AI が動いているペインを右クリック →「ペイン間で対話...」。テーマ・往復数（1〜20）・相手のペイン名を入れて開始（`herdr-turns turn-dialog --to <名前> --rounds N --topic=…`）。メッセージはファイル経由で受け渡し、記録は `<作業フォルダ>/dialog-notes/<日時>/transcript.md`。先頭行に `[END]` を書くと早めに終了 |
 | ペイン間対話の停止・進捗 | 対話中は両方のペインのサイドバーの状態が `対話中 2/3 ⇄ 相手名` になる（表示用メタデータ source `user:herdr-dialog`、token `herdr_dialog`）。どちらのペインでも右クリック「対話を停止」（対話中は「ペイン間で対話...」は出ない）。止めた後も相手の返信待ちで最大 `--timeout-min` 分（既定 20 分）動くことがある。対話中のペインではハブを開始できず、ハブ実行中の boss では対話を開始できない |
-| チーム（段階 0、最大 4 ペイン） | 右クリック「チームを開始...」で、右クリックしたペインをリーダーにして始められる。画面では目的・step 上限（1-20、既定 6）と、メンバー 1〜3 行（AI が動いているペインを ◀▶ で選ぶ／役割は impl・review・test・research か英小文字の自由入力／read・write）を指定する。役割と画面の文言は `[ui].language` に従って表示（ja では 実装・レビュー・検証・調査・自由入力、書込・読取）。CLI に渡す役割名は英小文字のまま。`status.md` とリーダーへの一覧でも「実装（impl）」のように表示する。キーは tab で項目移動、←→ で変更、space で read/write、+ で追加、- で削除。CLI からは `herdr-turns turn-team start --leader <ペイン名> --member <ペイン名>=<role>[:read|write] … --goal "…" --daemon`、または `--team team.toml`（`[[member]]` に pane / role / title / mode / instructions / deliverable、上に goal / steps / timeout_min）。role `leader` は 1 つだけで、計画（`plan.json`）を書くだけ。メンバーへの依頼はランナーが送り、返信は指定ファイルの 1 行目の nonce で照合（画面の文字は使わない）。書き込み役は 1 人ずつ、読み取り役は並列。記録は `team-notes/<日時>/`（`tasks.json`・`status.md`）。止めるときはメンバーのペインで右クリック「チームを停止」（実行中の作業は終わるまで待つ）。役割一覧に無い role は書き込み扱いなので、相談役・検証役は `:read` を付ける |
+| チーム（最大 4 ペイン） | 右クリック「チームを開始...」（右クリックしたペインがリーダー）。目的・step 上限（1〜20、既定 10）・メンバー 1〜3（役割 impl/review/test/research か自由入力、読取/書込）を指定。実行中は「チームの状況...」で進捗表、終了後はリーダーのペインから「チームを再開...」（どちらもローカル接続のみ。`asking` なら返信欄あり）。止めるときは「チームを停止」。CLI: `herdr-turns turn-team start --leader <名前> --member <名前>=<role>[:read\|write] … --goal "…" --daemon` / `turn-team resume --run-dir <run> --extra-steps N` / `turn-team stop`。記録は `team-notes/<日時>/`（`tasks.json`・`status.md`・`team.log`）。詳細は [チームモード](#チームモードturn-team) |
 | ペイン名で別ペインを指定 | `herdr pane rename <ID> boss` のあと `herdr agent prompt boss "…" --wait`、`herdr agent read boss`、`herdr pane read boss` など（ID・エージェント名が優先。同じペイン名が複数あるとエラー。`w1:p2` や `p_…` の形の名前は ID 扱い） |
 
 ---

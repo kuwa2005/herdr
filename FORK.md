@@ -200,6 +200,8 @@ herdr-turns auto-yes status    # 状態確認
 
 Herdr 本体に「A→B 自動パイプ」はない。この fork の公式ワークフローは **最大 10 ターンの自己進化ループ**。
 
+固定の役割（リーダー＋最大 3 メンバー）で回すチームモードの使い方は [`FORK_FEATURES.md`](./FORK_FEATURES.md#チームモードturn-team) を参照。
+
 ### 1 ターンの流れ
 
 1. **INSTRUCT**（director）— `TURN{n}_PLAN.md`（`STATUS` / `TASK` / `DONE_WHEN`）。`STATUS: DONE|STOP|ESCALATE` 可
