@@ -26,6 +26,17 @@ const STABLE_UPDATE_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/kuwa2005/herdr/master/distribution/latest.json";
 const PREVIEW_UPDATE_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/kuwa2005/herdr/master/distribution/preview.json";
+/// Repository the fork's ``herdr-turns`` helper scripts are fetched from;
+/// ``install.sh`` places them next to the herdr binary.
+#[cfg(not(windows))]
+const TURNS_HELPERS_REPO_RAW_URL: &str = "https://raw.githubusercontent.com/kuwa2005/herdr";
+/// ``(file name, unix mode)`` of each helper ``herdr update`` refreshes.
+#[cfg(not(windows))]
+const TURNS_HELPERS: [(&str, u32); 3] = [
+    ("herdr-turns", 0o755),
+    ("herdr_agent_turns.py", 0o755),
+    ("herdr_turns_constraints.default.md", 0o644),
+];
 const HOMEBREW_FORMULA_API_URL: &str = "https://formulae.brew.sh/api/formula/herdr.json";
 const HERDR_UPDATE_COMMAND: &str = "herdr update";
 const HOMEBREW_UPDATE_COMMAND: &str = "brew update && brew upgrade herdr";
@@ -697,6 +708,58 @@ fn install_downloaded_update(mut update: DownloadedUpdate) -> Result<(), String>
         return Err(format!("failed to replace binary: {e}"));
     }
 
+    Ok(())
+}
+
+/// Raw URL of a helper script pinned to the release being installed: the
+/// preview source commit when known, otherwise the stable ``v<version>`` tag.
+#[cfg(not(windows))]
+fn turns_helper_url(release: &ReleaseInfo, name: &str) -> String {
+    let git_ref = release
+        .commit
+        .as_deref()
+        .filter(|commit| !commit.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("v{}", release.version));
+    format!("{TURNS_HELPERS_REPO_RAW_URL}/{git_ref}/scripts/{name}")
+}
+
+/// Refresh the ``herdr-turns`` helpers next to the updated binary. Each file
+/// is downloaded to a temp file and renamed into place, so a failed download
+/// leaves the previous helper untouched.
+#[cfg(not(windows))]
+fn install_turns_helpers(release: &ReleaseInfo, exe: &Path) -> Result<(), String> {
+    let dir = exe.parent().ok_or("can't find binary directory")?;
+    for (name, mode) in TURNS_HELPERS {
+        let url = turns_helper_url(release, name);
+        let tmp_path = dir.join(format!(".{name}.herdr-update-{}.tmp", std::process::id()));
+        let status = crate::noninteractive_process::curl_command()
+            .args(["-sfL", "--max-time", "60", "-o"])
+            .arg(&tmp_path)
+            .arg(&url)
+            .status()
+            .map_err(|e| format!("{name}: download failed: {e}"))?;
+        let downloaded = status.success()
+            && fs::metadata(&tmp_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+        if !downloaded {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{name}: download failed from {url}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("{name}: chmod failed: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        if let Err(e) = fs::rename(&tmp_path, dir.join(name)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{name}: install failed: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -2211,6 +2274,14 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
         }
         install_downloaded_update(downloaded_update)?;
         eprintln!("installed {}", release.label());
+        // The helpers are optional for herdr itself: report, never fail.
+        match install_turns_helpers(&release, &updated_exe) {
+            Ok(()) => eprintln!("updated herdr-turns helpers"),
+            Err(error) => {
+                tracing::warn!(%error, "herdr-turns helper update failed");
+                eprintln!("warning: herdr-turns helpers were not updated: {error}");
+            }
+        }
         let server_update_decisions = if options.live_handoff {
             server_update_decisions
         } else {
@@ -2682,6 +2753,31 @@ mod tests {
             download_url: "https://example.com/herdr".to_string(),
             sha256: None,
             notes_body: "### Changed\n- One".to_string(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn turns_helper_urls_pin_the_release_source() {
+        let mut release = fake_release("0.9.20", None);
+        assert_eq!(
+            turns_helper_url(&release, "herdr-turns"),
+            "https://raw.githubusercontent.com/kuwa2005/herdr/v0.9.20/scripts/herdr-turns"
+        );
+        release.commit = Some("abc1234".into());
+        assert_eq!(
+            turns_helper_url(&release, "herdr_agent_turns.py"),
+            "https://raw.githubusercontent.com/kuwa2005/herdr/abc1234/scripts/herdr_agent_turns.py"
+        );
+        let names: Vec<_> = TURNS_HELPERS.iter().map(|(name, _)| *name).collect();
+        for name in names {
+            assert!(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("scripts")
+                    .join(name)
+                    .is_file(),
+                "{name} must exist under scripts/"
+            );
         }
     }
 
