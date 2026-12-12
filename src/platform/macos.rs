@@ -457,6 +457,7 @@ pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
             name,
             argv0: process_argv0_name(pid),
             cmdline: argv.as_ref().map(|parts| parts.join(" ")),
+            executable: None,
             argv,
         });
     }
@@ -486,6 +487,7 @@ pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJo
             name,
             argv0: process_argv0_name(process_group_id),
             cmdline: argv.as_ref().map(|parts| parts.join(" ")),
+            executable: None,
             argv,
         }],
     })

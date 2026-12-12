@@ -143,6 +143,9 @@ pub struct ForegroundProcess {
     pub argv0: Option<String>,
     pub argv: Option<Vec<String>>,
     pub cmdline: Option<String>,
+    /// Resolved executable path, collected only when the process name alone
+    /// is ambiguous (for example the unified Grok Build `agent` launcher).
+    pub executable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

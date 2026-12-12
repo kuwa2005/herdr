@@ -1993,6 +1993,7 @@ fn foreground_process_from_entry(entry: &WindowsProcessEntry) -> super::Foregrou
         argv0: command.argv0.clone(),
         argv: command.argv.clone(),
         cmdline: command.cmdline.clone(),
+        executable: None,
     }
 }
 

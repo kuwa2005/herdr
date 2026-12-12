@@ -384,12 +384,14 @@ fn foreground_job_from_members(
                 process_allows_remote_memory_read(member.state, &member.comm, running_inside_wsl)
                     .then(|| read_argv(member.pid))
                     .flatten();
+            let executable = ambiguous_launcher_executable(member.pid, &member.comm);
             ForegroundProcess {
                 pid: member.pid,
                 name: member.comm,
                 argv0: None,
                 cmdline: argv.as_ref().map(|parts| parts.join(" ")),
                 argv,
+                executable,
             }
         })
         .collect::<Vec<_>>();
@@ -642,6 +644,7 @@ pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJo
         process_group_id,
         processes: vec![ForegroundProcess {
             pid: process_group_id,
+            executable: ambiguous_launcher_executable(process_group_id, &name),
             name,
             argv0: None,
             cmdline: argv.as_ref().map(|parts| parts.join(" ")),
@@ -760,6 +763,19 @@ fn process_state_allows_remote_memory_read(state: char) -> bool {
 fn process_allows_remote_memory_read(state: char, comm: &str, running_inside_wsl: bool) -> bool {
     process_state_allows_remote_memory_read(state)
         && (!running_inside_wsl || crate::detect::identify_agent(comm).is_none())
+}
+
+/// Unified Grok Build installs `grok`, `agent` and `gork` as symlinks to one
+/// `agent-host-<version>` binary, so a process started as `agent` carries no
+/// Grok name in comm or argv. Resolve the executable only for those generic
+/// launcher names; readlink does not enter remote process memory, so it is
+/// safe on WSL too.
+fn ambiguous_launcher_executable(pid: u32, comm: &str) -> Option<String> {
+    if !matches!(comm, "agent" | "gork") {
+        return None;
+    }
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(exe.to_string_lossy().into_owned())
 }
 
 fn process_argv(pid: u32) -> Option<Vec<String>> {

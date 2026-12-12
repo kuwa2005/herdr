@@ -400,6 +400,14 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
         return effective.to_string();
     }
 
+    if let Some(agent) = process
+        .executable
+        .as_deref()
+        .and_then(|exe| agent_name_from_executable_basename(path_basename(exe)))
+    {
+        return agent;
+    }
+
     if let Some(runtime) = process.argv.as_deref().and_then(|argv| argv.first()) {
         let runtime_name = normalized_agent_lookup_name(path_basename(runtime));
         if matches!(runtime_name.as_str(), "node" | "bun") {
@@ -876,6 +884,20 @@ fn resolved_agent_name_from_path_token(token: &str) -> Option<String> {
     agent_name_from_basename(basename)
 }
 
+/// Map a resolved executable basename that no agent label names directly.
+fn agent_name_from_executable_basename(basename: &str) -> Option<String> {
+    let lower = basename.to_ascii_lowercase();
+    // Unified Grok Build: `agent-host-<version>-<os>-<arch>`.
+    if lower
+        .strip_prefix("agent-host-")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        || lower == "agent-host"
+    {
+        return Some(agent_label(Agent::Grok).to_string());
+    }
+    agent_name_from_basename(basename)
+}
+
 fn agent_name_from_basename(basename: &str) -> Option<String> {
     let agent = parse_agent_label(basename)?;
     Some(agent_label(agent).to_string())
@@ -955,6 +977,7 @@ mod tests {
             argv0: None,
             argv: Some(argv.iter().map(|arg| (*arg).to_string()).collect()),
             cmdline: Some(argv.join(" ")),
+            executable: None,
         }
     }
 
@@ -1461,6 +1484,7 @@ mod tests {
                     argv0: Some(process["argv0"].as_str().unwrap().to_string()),
                     argv: Some(serde_json::from_value(process["argv"].clone()).unwrap()),
                     cmdline: Some(process["cmdline"].as_str().unwrap().to_string()),
+                    executable: None,
                 })
                 .collect(),
         }
@@ -1978,6 +2002,29 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn identify_agent_in_job_maps_unified_grok_agent_host_executable() {
+        let mut process = foreground_process(42, "agent", &["agent"]);
+        process.executable =
+            Some("/home/u/.grok/downloads/agent-host-2.0.15-linux-x86_64".to_string());
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![process.clone()],
+        };
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Grok, "grok".to_string()))
+        );
+
+        // A generic `agent` binary that is not the Grok host stays unknown.
+        process.executable = Some("/usr/local/bin/agent".to_string());
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![process],
+        };
+        assert_eq!(identify_agent_in_job(&job), None);
     }
 
     // ---- Screen detection routing ----
