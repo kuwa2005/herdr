@@ -802,10 +802,19 @@ fn team_overlay_picks_agent_panes_roles_and_modes() {
     state.click_team_hit(ClientTeamHit::PaneNext(0));
     assert_eq!(team_overlay(&state).team[0].pane, "c");
 
-    // Role presets switch read/write; the mode can be flipped by hand.
+    // Rows start on "auto" (write); presets switch read/write and the mode
+    // can be flipped by hand.
+    assert_eq!(
+        (
+            team_overlay(&state).team[1].role,
+            team_overlay(&state).team[1].write
+        ),
+        (0, true)
+    );
+    state.click_team_hit(ClientTeamHit::RoleNext(1));
     state.click_team_hit(ClientTeamHit::RoleNext(1));
     let row = &team_overlay(&state).team[1];
-    assert_eq!((row.role, row.write), (1, false));
+    assert_eq!((row.role, row.write), (2, false));
     state.click_team_hit(ClientTeamHit::Mode(1));
     assert!(team_overlay(&state).team[1].write);
 
@@ -819,7 +828,7 @@ fn team_overlay_picks_agent_panes_roles_and_modes() {
     state.insert_start_turns_overlay_text("ship it");
     // Custom role: pick it with ←/→ and type an invalid key.
     state.focus_start_turns_field(ClientStartTurnsField::MemberRole(0));
-    // impl is first, so one step back wraps to "custom".
+    // auto is first, so one step back wraps to "custom".
     state.click_team_hit(ClientTeamHit::RolePrev(0));
     let row = &team_overlay(&state).team[0];
     assert_eq!(row.role, super::start_turns::TEAM_ROLE_CUSTOM);
@@ -846,6 +855,7 @@ fn team_overlay_shows_roles_in_the_ui_language() {
     state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
     state.click_team_hit(ClientTeamHit::Add);
     state.click_team_hit(ClientTeamHit::RoleNext(1));
+    state.click_team_hit(ClientTeamHit::RoleNext(1));
     let frame = state.compose(106, 24).expect("team overlay");
     let buffer = frame.to_ratatui_buffer().expect("buffer");
     // Full-width glyphs leave a blank continuation cell; drop blanks.
@@ -855,7 +865,7 @@ fn team_overlay_shows_roles_in_the_ui_language() {
         .map(|cell| cell.symbol())
         .filter(|symbol| !symbol.trim().is_empty())
         .collect();
-    for label in ["役割", "実装", "レビュー", "書込", "読取", "リーダー"] {
+    for label in ["役割", "おまかせ", "レビュー", "書込", "読取", "リーダー"] {
         assert!(text.contains(label), "missing {label}");
     }
     // The launch still uses the ASCII role keys.
@@ -863,7 +873,7 @@ fn team_overlay_shows_roles_in_the_ui_language() {
     let (_, _, specs) =
         super::start_turns::validate_team_form("g", "6", &overlay.team, &overlay.team_candidates)
             .expect("valid");
-    assert_eq!(specs, vec!["a=impl:write", "b=review:read"]);
+    assert_eq!(specs, vec!["a=auto:write", "b=review:read"]);
 }
 
 #[test]

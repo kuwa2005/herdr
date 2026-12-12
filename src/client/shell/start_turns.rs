@@ -31,8 +31,11 @@ pub(super) const TEAM_STEPS_MIN: u32 = 1;
 pub(super) const TEAM_STEPS_MAX: u32 = 20;
 /// Members besides the leader (the runner allows 4 panes in total).
 pub(super) const TEAM_MEMBERS_MAX: usize = 3;
-/// Role presets for team members: ``(role key, writes files)``.
-pub(super) const TEAM_ROLE_PRESETS: [(&str, bool); 4] = [
+/// Role presets for team members: ``(role key, writes files)``. ``auto``
+/// (the default) lets the leader assign any kind of work; it may repeat, and
+/// ``herdr-turns`` gives each auto member a unique key.
+pub(super) const TEAM_ROLE_PRESETS: [(&str, bool); 5] = [
+    ("auto", true),
     ("impl", true),
     ("review", false),
     ("test", false),
@@ -40,6 +43,8 @@ pub(super) const TEAM_ROLE_PRESETS: [(&str, bool); 4] = [
 ];
 /// Role index meaning "type your own role key".
 pub(super) const TEAM_ROLE_CUSTOM: usize = TEAM_ROLE_PRESETS.len();
+/// Role key that may be given to several members.
+const TEAM_ROLE_AUTO: &str = "auto";
 const TEAM_ROLE_KEY_MAX: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,10 +388,11 @@ pub(super) fn team_candidates(
 pub(super) fn team_role_label(language: crate::config::UiLanguage, role: usize) -> &'static str {
     use crate::i18n::Msg;
     let msg = match role {
-        0 => Msg::TeamRoleImpl,
-        1 => Msg::TeamRoleReview,
-        2 => Msg::TeamRoleTest,
-        3 => Msg::TeamRoleResearch,
+        0 => Msg::TeamRoleAuto,
+        1 => Msg::TeamRoleImpl,
+        2 => Msg::TeamRoleReview,
+        3 => Msg::TeamRoleTest,
+        4 => Msg::TeamRoleResearch,
         _ => Msg::TeamRoleCustom,
     };
     crate::i18n::t(language, msg)
@@ -500,7 +506,7 @@ pub(super) fn validate_team_form(
         if role == "leader" {
             return Err(format!("member {n}: role 'leader' is this pane"));
         }
-        if roles.contains(&role) {
+        if role != TEAM_ROLE_AUTO && roles.contains(&role) {
             return Err(format!("member {n}: role {role} is used twice"));
         }
         let mode = if row.write { "write" } else { "read" };
@@ -816,8 +822,37 @@ fn prepare_team_resume_reply(
     write_team_resume_reply(resume, reply).map(Some)
 }
 
+/// Resolve a bare helper name (``herdr-turns``) to the copy installed next to
+/// the running herdr binary, falling back to a ``PATH`` lookup. The installer
+/// puts both in the same directory, but GUI launchers and service managers
+/// often start herdr without that directory on ``PATH``.
+fn resolve_turns_program(program: &str) -> std::path::PathBuf {
+    let bare = std::path::Path::new(program);
+    if bare.components().count() == 1 {
+        if let Some(sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(program)))
+            .filter(|path| path.is_file())
+        {
+            return sibling;
+        }
+    }
+    bare.to_path_buf()
+}
+
+fn start_turns_spawn_error(program: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "failed to start {program}: {err} — install the herdr-turns helpers next to herdr \
+             (rerun install.sh) and make sure python3 is on PATH"
+        )
+    } else {
+        format!("failed to start {program}: {err}")
+    }
+}
+
 fn start_turns_command(launch: &StartTurnsLaunch) -> Command {
-    let mut command = Command::new(&launch.program);
+    let mut command = Command::new(resolve_turns_program(&launch.program));
     command
         .args(&launch.args)
         .envs(launch.env.iter().cloned())
@@ -837,7 +872,7 @@ fn spawn_start_turns_launch(launch: &StartTurnsLaunch) -> Result<(), String> {
     let mut command = start_turns_command(launch);
     let mut child = command
         .spawn()
-        .map_err(|err| format!("failed to start {}: {err}", launch.program))?;
+        .map_err(|err| start_turns_spawn_error(&launch.program, &err))?;
     // Reap the launcher when it exits so it does not linger as a zombie for
     // the client's lifetime (turn-spawn / turn-stop exit quickly).
     std::thread::spawn(move || {
@@ -851,7 +886,7 @@ fn run_team_resume_launcher(launch: &StartTurnsLaunch) -> Result<(), String> {
         .env("HERDR_TURNS_WAIT_FOR_TEAM_START", "1")
         .stderr(Stdio::piped())
         .output()
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| start_turns_spawn_error(&launch.program, &err))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         let detail = detail.trim();
@@ -1679,26 +1714,34 @@ mod tests {
     fn team_role_labels_follow_the_preset_order() {
         use crate::config::UiLanguage;
         let keys: Vec<_> = TEAM_ROLE_PRESETS.iter().map(|(key, _)| *key).collect();
-        assert_eq!(keys, vec!["impl", "review", "test", "research"]);
+        assert_eq!(keys, vec!["auto", "impl", "review", "test", "research"]);
         let ja: Vec<_> = (0..=TEAM_ROLE_CUSTOM)
             .map(|role| team_role_label(UiLanguage::Ja, role))
             .collect();
-        assert_eq!(ja, vec!["実装", "レビュー", "検証", "調査", "自由入力"]);
-        assert_eq!(team_role_label(UiLanguage::En, 0), "impl");
+        assert_eq!(
+            ja,
+            vec!["おまかせ", "実装", "レビュー", "検証", "調査", "自由入力"]
+        );
+        assert_eq!(team_role_label(UiLanguage::En, 0), "auto");
+        assert_eq!(team_role_label(UiLanguage::En, 1), "impl");
     }
 
     #[test]
     fn team_form_validation_launch_and_tab_order() {
         let candidates = vec!["a".to_string(), "b".to_string()];
         let mut rows = vec![new_team_row("a".into()), new_team_row("b".into())];
-        set_team_role(&mut rows[1], 1);
+        // New rows default to auto, which may repeat across members.
+        let (_, _, auto_specs) = validate_team_form("g", "4", &rows, &candidates).unwrap();
+        assert_eq!(auto_specs, vec!["a=auto:write", "b=auto:write"]);
+        set_team_role(&mut rows[0], 1);
+        set_team_role(&mut rows[1], 2);
         let (goal, steps, specs) = validate_team_form(" g ", "4", &rows, &candidates).unwrap();
         assert_eq!((goal.as_str(), steps), ("g", 4));
         assert_eq!(specs, vec!["a=impl:write", "b=review:read"]);
         assert!(validate_team_form("g", "21", &rows, &candidates).is_err());
         assert!(validate_team_form("g", "4", &[], &candidates).is_err());
         let mut dup = rows.clone();
-        dup[1].role = 0;
+        dup[1].role = 1;
         assert!(validate_team_form("g", "4", &dup, &candidates)
             .unwrap_err()
             .contains("used twice"));

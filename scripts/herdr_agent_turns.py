@@ -8642,12 +8642,21 @@ TEAM_TASK_MAX_CHARS = 8000
 # Display titles for the role presets of the "start a team" form; the role
 # key itself (impl, review, ...) stays ASCII for plans and the CLI.
 TEAM_PRESET_TITLES = {
+    "auto": "おまかせ",
     "impl": "実装",
     "review": "レビュー",
     "test": "検証",
     "research": "調査",
 }
 TEAM_RESULT_MAX_CHARS = 3000
+# ``auto`` members take whatever work the leader assigns (implement, review,
+# verify, research). Several may be requested; build_team gives each a unique
+# key (auto, auto-2, ...) because tasks address members by role.
+TEAM_AUTO_ROLE = "auto"
+TEAM_AUTO_INSTRUCTIONS = (
+    "役割は固定しません。リーダーが目的に合わせて実装・レビュー・検証・調査など"
+    "必要な作業を割り当てます。"
+)
 
 _TEAM_STOP = threading.Event()
 
@@ -8718,22 +8727,33 @@ def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
             f"a team needs 2-{TEAM_MAX_PANES} panes (one leader), got {len(raw_members)}"
         )
     members: list[TeamMember] = []
-    roles: set[str] = set()
+    roles: set[str] = {
+        str(raw.get("role") or "").strip()
+        for raw in raw_members
+        if str(raw.get("role") or "").strip() != TEAM_AUTO_ROLE
+    }
+    seen_roles: set[str] = set()
     panes: set[str] = set()
     for raw in raw_members:
         role = str(raw.get("role") or "").strip()
         pane = str(raw.get("pane") or "").strip()
+        auto = role == TEAM_AUTO_ROLE
+        if auto:
+            n = 1
+            while (role := TEAM_AUTO_ROLE if n == 1 else f"{TEAM_AUTO_ROLE}-{n}") in roles:
+                n += 1
+            roles.add(role)
         if not TEAM_ROLE_KEY_RE.match(role):
             raise RuntimeError(
                 f"role {role!r} must match [a-z][a-z0-9_-]* (e.g. impl, qa, legal)"
             )
-        if role in roles:
+        if role in seen_roles:
             raise RuntimeError(f"role {role!r} is used twice")
         if not pane:
             raise RuntimeError(f"role {role!r} has no pane")
         if pane in panes:
             raise RuntimeError(f"pane {pane!r} is used twice")
-        roles.add(role)
+        seen_roles.add(role)
         panes.add(pane)
         spec = lookup_hub_role(role) or lookup_hub_role(str(raw.get("title") or ""))
         requested = raw.get("mode")
@@ -8750,16 +8770,22 @@ def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
             )
             title = str(
                 raw.get("title")
-                or TEAM_PRESET_TITLES.get(role)
+                or TEAM_PRESET_TITLES.get(TEAM_AUTO_ROLE if auto else role)
                 or (spec.title if spec else role)
             )
+            if auto and role != TEAM_AUTO_ROLE and not raw.get("title"):
+                title = f"{title}{role.rsplit('-', 1)[-1]}"
         members.append(
             TeamMember(
                 role=role,
                 pane_ref=pane,
                 title=title,
                 mode=mode,
-                instructions=str(raw.get("instructions") or (spec.duty if spec else "")),
+                instructions=str(
+                    raw.get("instructions")
+                    or (TEAM_AUTO_INSTRUCTIONS if auto else "")
+                    or (spec.duty if spec else "")
+                ),
                 deliverable=str(raw.get("deliverable") or ""),
                 report_to=str(raw.get("report_to") or TEAM_LEADER_ROLE),
             )

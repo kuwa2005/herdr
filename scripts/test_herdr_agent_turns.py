@@ -4970,6 +4970,24 @@ class TeamStage0Tests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     turns.build_team(raw)
 
+    def test_build_team_expands_repeated_auto_roles(self) -> None:
+        members = turns.build_team(
+            [
+                {"pane": "p1", "role": "leader"},
+                {"pane": "p2", "role": "auto", "mode": "write"},
+                {"pane": "p3", "role": "auto-2"},
+                {"pane": "p4", "role": "auto"},
+            ]
+        )
+        self.assertEqual(
+            [m.role for m in members], ["leader", "auto", "auto-2", "auto-3"]
+        )
+        self.assertEqual(members[1].title, "おまかせ")
+        self.assertEqual(members[3].title, "おまかせ3")
+        self.assertEqual(members[1].mode, "write")
+        self.assertEqual(members[3].mode, "write")
+        self.assertEqual(members[1].instructions, turns.TEAM_AUTO_INSTRUCTIONS)
+
     def test_team_file_and_argv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "team.toml"
