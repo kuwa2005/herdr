@@ -107,6 +107,7 @@ fn parse_plugin_install_args(args: &[String]) -> Result<PluginInstallArgs, Strin
         match args[index].as_str() {
             "--ref" => {
                 let value = args.get(index + 1).ok_or("missing value for --ref")?;
+                validate_requested_ref(value)?;
                 requested_ref = Some(value.clone());
                 index += 2;
             }
@@ -129,6 +130,17 @@ fn parse_plugin_install_args(args: &[String]) -> Result<PluginInstallArgs, Strin
         requested_ref,
         yes,
     })
+}
+
+/// Reject refs git could read as an option, such as `--upload-pack=...`.
+fn validate_requested_ref(reference: &str) -> Result<(), String> {
+    if reference.trim().is_empty() {
+        return Err("--ref must not be empty".to_string());
+    }
+    if reference.starts_with('-') {
+        return Err(format!("--ref must not start with '-': {reference}"));
+    }
+    Ok(())
 }
 
 fn plugin_install(args: &[String]) -> std::io::Result<i32> {
@@ -639,19 +651,24 @@ fn git_checkout(
         Some(checkout),
         ["remote", "add", "origin", &source.remote_url()],
     )?;
-    match requested_ref {
-        Some(reference) => {
-            run_git(
-                Some(checkout),
-                ["fetch", "--depth", "1", "origin", reference],
-            )?;
-        }
-        None => {
-            run_git(Some(checkout), ["fetch", "--depth", "1", "origin", "HEAD"])?;
-        }
+    if let Some(reference) = requested_ref {
+        validate_requested_ref(reference).map_err(std::io::Error::other)?;
     }
+    run_git(Some(checkout), git_fetch_args(requested_ref))?;
     run_git(Some(checkout), ["checkout", "--detach", "FETCH_HEAD"])?;
     Ok(())
+}
+
+/// `--` keeps git from parsing the ref as an option even if it slips past validation.
+fn git_fetch_args(requested_ref: Option<&str>) -> [&str; 6] {
+    [
+        "fetch",
+        "--depth",
+        "1",
+        "origin",
+        "--",
+        requested_ref.unwrap_or("HEAD"),
+    ]
 }
 
 fn run_git<const N: usize>(cwd: Option<&Path>, args: [&str; N]) -> std::io::Result<()> {
@@ -1454,8 +1471,6 @@ mod tests {
                 Some("main"),
                 true,
             ),
-            // Preserve ref-value consumption: a value named --yes is not consent.
-            (vec!["owner/repo", "--ref", "--yes"], Some("--yes"), false),
         ] {
             let args = args.into_iter().map(String::from).collect::<Vec<_>>();
             let parsed = parse_plugin_install_args(&args).unwrap();
@@ -1463,6 +1478,25 @@ mod tests {
             assert_eq!(parsed.requested_ref.as_deref(), expected_ref, "{args:?}");
             assert_eq!(parsed.yes, expected_yes, "{args:?}");
         }
+    }
+
+    #[test]
+    fn git_fetch_separates_the_ref_from_options() {
+        assert_eq!(
+            git_fetch_args(Some("--upload-pack=touch /tmp/x")),
+            [
+                "fetch",
+                "--depth",
+                "1",
+                "origin",
+                "--",
+                "--upload-pack=touch /tmp/x"
+            ]
+        );
+        assert_eq!(
+            git_fetch_args(None),
+            ["fetch", "--depth", "1", "origin", "--", "HEAD"]
+        );
     }
 
     #[test]
@@ -1477,6 +1511,16 @@ mod tests {
                 "unknown option: extra/repo",
             ),
             (vec!["owner"], PLUGIN_INSTALL_USAGE),
+            // A ref that looks like an option is never passed to git.
+            (
+                vec!["owner/repo", "--ref", "--yes"],
+                "--ref must not start with '-': --yes",
+            ),
+            (
+                vec!["owner/repo", "--ref", "--upload-pack=touch /tmp/x"],
+                "--ref must not start with '-': --upload-pack=touch /tmp/x",
+            ),
+            (vec!["owner/repo", "--ref", " "], "--ref must not be empty"),
         ] {
             let args = args.into_iter().map(String::from).collect::<Vec<_>>();
             assert_eq!(
