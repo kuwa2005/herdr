@@ -27,7 +27,23 @@ https://github.com/user-attachments/assets/043ec09f-4bdd-41d5-aee0-8fda6b83e267
 
 **コーディングエージェントが住むランタイム。**
 
-このリポジトリ（[`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)）は [herdrdev/herdr](https://github.com/herdrdev/herdr) の **日本語寄りフォーク**です。UI 言語（`en` / `ja` / `zh-cn`）やローカル向け修正を載せています。upstream の有用な更新は必要に応じて取り込みます。内部運用は [`FORK.md`](./FORK.md)、独自機能の使い方は [`docs/FORK_FEATURES.md`](./FORK_FEATURES.md) を参照してください。
+このリポジトリ（[`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)）は [herdrdev/herdr](https://github.com/herdrdev/herdr) の **日本語寄りフォーク**です。UI 言語（`en` / `ja` / `zh-cn`）やローカル向け修正を載せています。upstream の有用な更新は必要に応じて取り込みます。内部運用は [`FORK.md`](./FORK.md)、独自機能の使い方は [`FORK_FEATURES.md`](./FORK_FEATURES.md) を参照してください。
+
+### このフォークだけの特長
+
+upstream にはない、複数のエージェントをチームとして動かすための機能です。
+
+- **ペインを番号で呼べる** — 名前のないペインには、サーバー全体で重ならない `pane-1`、`pane-2`… が自動で付きます。`herdr agent prompt pane-38 "…"` のように、ID（`w3F:p2` など）を調べなくても、人もエージェントも番号で宛先を指定できます。
+- **チームモード** — リーダー 1 名とメンバー最大 3 名で、目的に向かって step を回します。リーダーは計画を `plan.json` に、メンバーは返信を `reply.md` に書くので、画面から流れた結論を取りこぼしません。レビュー・検証の `VERDICT: REVISE` による自動の差し戻し、利用者への確認（`ASK`）、再開、状況ボードがあります。[チームモード →](./FORK_FEATURES.md#チームモードturn-team)
+- **リーダーハブ** — リーダーが組織図（要件定義・実装・レビューなど）から毎回役割を割り当て、最大 7 名の部下を動かします。ファイルを書く役は 1 人ずつ、読むだけの役は並行して動きます。
+- **ペイン間の対話** — 2 つのペインのエージェントに、テーマと往復数を決めて話し合わせ、記録を残します。
+- **指示と完了の記録** — `herdr agent prompt` で送った指示と、エージェントが作業を終えたときの出力を `herdrlog.md` に残します。
+- **確認の自動 Yes** — 確認ダイアログで止まったエージェントに、自動で Yes を返します（既定はオフ。`rm -rf` などの危険な操作は自動で承認しません）。
+- **自己改善ループ** — director / coder / reviewer の 3 役で、指定したターン数だけ改善を繰り返します。
+
+使い方の詳細は [`FORK_FEATURES.md`](./FORK_FEATURES.md) にあります。
+
+### upstream 由来の特長
 
 - **閉じても作業は止まらない** — クライアントを閉じたり SSH が切れても、バックグラウンドサーバー上でターミナルが動き続けます。サーバーやマシン再起動後は保存済みレイアウトを復元し、対応エージェントは再開できます（元プロセスは残りません）。[セッション状態 →](https://herdr.dev/ja/docs/session-state/)
 - **複数マシンを一つの窓で** — ローカルと保存済み SSH を並べ、エージェント一覧をまとめ、接続ごとに独立して再接続できます。[リモートマシン →](https://herdr.dev/ja/docs/connecting-machines/)
