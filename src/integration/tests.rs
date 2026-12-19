@@ -1430,11 +1430,160 @@ fn codex_v2_integration_status_is_outdated() {
 
     assert_eq!(codex.path, hook_path);
     assert_eq!(codex.installed_version, Some(2));
-    assert_eq!(codex.expected_version, 10);
+    assert_eq!(codex.expected_version, 11);
     assert_eq!(codex.state, IntegrationStatusKind::Outdated);
 
     std::env::remove_var("HOME");
     let _ = fs::remove_dir_all(base);
+}
+
+/// Run the installed Codex hook the way the shared app-server daemon does:
+/// without the pane's HERDR_* environment. A fake Herdr server answers
+/// `pane.list` with the panes built for the session's work dir and records
+/// every session report.
+#[cfg(unix)]
+fn run_codex_hook_with_work_panes(
+    panes_for: impl Fn(&str) -> Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    let _lock = integration_env_lock();
+    let base = unique_base();
+    let home = base.join("home");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    let previous_home = std::env::var_os("HOME");
+    std::env::set_var("HOME", &home);
+    let installed = install_codex().unwrap();
+    if let Some(previous) = previous_home {
+        std::env::set_var("HOME", previous);
+    } else {
+        std::env::remove_var("HOME");
+    }
+
+    let work = base.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let panes = serde_json::Value::Array(panes_for(work.to_str().unwrap()));
+
+    // Unix socket paths are short; keep the fake config dir under /tmp.
+    let xdg = PathBuf::from(format!(
+        "/tmp/hc{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    let _ = fs::remove_dir_all(&xdg);
+    fs::create_dir_all(xdg.join("herdr")).unwrap();
+    let listener = UnixListener::bind(xdg.join("herdr").join("herdr.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let reports = reports.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = if request["method"] == "pane.list" {
+                    serde_json::json!({"type": "pane_list", "panes": panes.clone()})
+                } else {
+                    reports.lock().unwrap().push(request["params"].clone());
+                    serde_json::json!({})
+                };
+                let response = serde_json::json!({"id": request["id"], "result": result});
+                (&stream)
+                    .write_all(format!("{response}\n").as_bytes())
+                    .unwrap();
+            }
+        })
+    };
+
+    let payload = serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "019d-codex-session",
+        "transcript_path": work.join("rollout.jsonl"),
+        "cwd": work,
+        "source": "startup",
+    });
+    let mut child = Command::new("sh")
+        .arg(&installed.hook_path)
+        .arg("session")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    done.store(true, std::sync::atomic::Ordering::Release);
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&xdg);
+    let _ = fs::remove_dir_all(base);
+    let reports = reports.lock().unwrap().clone();
+    reports
+}
+
+#[cfg(unix)]
+fn codex_pane(pane_id: &str, agent: &str, cwd: &str) -> serde_json::Value {
+    serde_json::json!({"pane_id": pane_id, "agent": agent, "cwd": cwd, "foreground_cwd": cwd})
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_session_hook_finds_the_only_codex_pane_in_the_session_cwd_without_pane_env() {
+    let reports = run_codex_hook_with_work_panes(|work| {
+        vec![
+            codex_pane("w1:p1", "claude", work),
+            codex_pane("w1:p2", "codex", work),
+            codex_pane("w1:p3", "codex", "/elsewhere"),
+        ]
+    });
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["pane_id"], "w1:p2");
+    assert_eq!(reports[0]["source"], "herdr:codex");
+    assert_eq!(reports[0]["agent"], "codex");
+    assert_eq!(reports[0]["agent_session_id"], "019d-codex-session");
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_session_hook_without_pane_env_skips_ambiguous_or_missing_panes() {
+    let ambiguous = run_codex_hook_with_work_panes(|work| {
+        vec![
+            codex_pane("w1:p1", "codex", work),
+            codex_pane("w2:p1", "codex", work),
+        ]
+    });
+    assert!(ambiguous.is_empty(), "{ambiguous:?}");
+    let none = run_codex_hook_with_work_panes(|_| vec![codex_pane("w1:p1", "codex", "/elsewhere")]);
+    assert!(none.is_empty(), "{none:?}");
 }
 
 #[test]

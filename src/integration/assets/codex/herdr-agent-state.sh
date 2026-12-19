@@ -3,7 +3,7 @@
 # managed by herdr; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # HERDR_INTEGRATION_ID=codex
-# HERDR_INTEGRATION_VERSION=10
+# HERDR_INTEGRATION_VERSION=11
 
 set -eu
 
@@ -17,12 +17,16 @@ case "$action" in
   *) exit 0 ;;
 esac
 
-[ "${HERDR_ENV:-}" = "1" ] || exit 0
-[ -n "${HERDR_SOCKET_PATH:-}" ] || exit 0
-[ -n "${HERDR_PANE_ID:-}" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
+# Codex can run hooks in a shared app-server daemon that does not inherit the
+# pane's HERDR_* environment. Without it, the session report finds the pane by
+# asking the local Herdr servers (see find_pane_by_cwd below).
+if [ "${HERDR_ENV:-}" != "1" ] || [ -z "${HERDR_SOCKET_PATH:-}" ] || [ -z "${HERDR_PANE_ID:-}" ]; then
+  unset HERDR_PANE_ID HERDR_SOCKET_PATH
+fi
 
 HERDR_ACTION="$action" HERDR_HOOK_INPUT_FILE="$hook_input_file" python3 - <<'PY'
+import glob
 import json
 import os
 import random
@@ -34,9 +38,6 @@ action = os.environ.get("HERDR_ACTION", "")
 pane_id = os.environ.get("HERDR_PANE_ID")
 socket_path = os.environ.get("HERDR_SOCKET_PATH")
 hook_input_file = os.environ.get("HERDR_HOOK_INPUT_FILE")
-
-if not pane_id or not socket_path:
-    raise SystemExit(0)
 
 hook_input = {}
 if hook_input_file:
@@ -65,6 +66,76 @@ if inherited_session_id and inherited_session_id != agent_session_id:
 session_start_source = hook_input.get("source") if hook_event_name == "SessionStart" else None
 if not isinstance(session_start_source, str) or not session_start_source:
     session_start_source = None
+
+
+def herdr_request(path, method, params):
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(0.5)
+    try:
+        client.connect(path)
+        client.sendall((json.dumps({"id": f"{source}:{method}", "method": method, "params": params}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n") and len(data) < 4 * 1024 * 1024:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        client.close()
+    return json.loads(data.decode())
+
+
+def session_cwd():
+    cwd = hook_input.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        return cwd
+    try:
+        with open(transcript_path, encoding="utf-8") as handle:
+            meta = json.loads(handle.readline())
+        cwd = meta.get("payload", {}).get("cwd")
+        return cwd if isinstance(cwd, str) and cwd else None
+    except Exception:
+        return None
+
+
+def herdr_sockets():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    paths = []
+    for app in ("herdr", "herdr-dev"):
+        root = os.path.join(base, app)
+        paths.append(os.path.join(root, "herdr.sock"))
+        paths.extend(sorted(glob.glob(os.path.join(root, "sessions", "*", "herdr.sock"))))
+    return [path for path in paths if os.path.exists(path)]
+
+
+def find_pane_by_cwd():
+    # Only report when exactly one Codex pane across the local Herdr servers
+    # runs in the session's directory; anything else could be the wrong pane.
+    cwd = session_cwd()
+    if not cwd:
+        return None
+    cwd = os.path.realpath(cwd)
+    matches = []
+    for path in herdr_sockets():
+        try:
+            panes = herdr_request(path, "pane.list", {})["result"]["panes"]
+        except Exception:
+            continue
+        for pane in panes:
+            pane_cwd = pane.get("foreground_cwd") or pane.get("cwd")
+            if pane.get("agent") == "codex" and isinstance(pane_cwd, str) and os.path.realpath(pane_cwd) == cwd:
+                matches.append((path, pane.get("pane_id")))
+    if len(matches) != 1 or not matches[0][1]:
+        return None
+    return matches[0]
+
+
+if agent_session_id and (not pane_id or not socket_path):
+    found = find_pane_by_cwd()
+    if found is None:
+        raise SystemExit(0)
+    socket_path, pane_id = found
+
 if agent_session_id:
     params = {
         "pane_id": pane_id,
