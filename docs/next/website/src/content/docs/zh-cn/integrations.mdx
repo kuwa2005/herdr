@@ -125,7 +125,7 @@ Herdr 默认使用 `~/.claude`,设置了 `CLAUDE_CONFIG_DIR` 时使用后者。C
 herdr integration install codex
 ```
 
-Codex 使用 `--no-daemon` 运行时,钩子通过本地 socket API 上报会话身份和轮次开始／停止状态。屏幕检测仍处理可见的阻塞提示,并在钩子不可用时补充状态。共享的 Codex 守护进程可能把钩子发到错误的窗格,因此请使用 `--no-daemon` 获得可靠的上报;仅禁用自动启动不会停止已经运行的守护进程。
+Codex 使用 `--no-daemon` 运行时,钩子通过本地 socket API 上报会话身份和轮次开始／停止状态。屏幕检测仍处理可见的阻塞提示,并在钩子不可用时补充状态。共享的 Codex 守护进程可能把钩子发到错误的窗格,因此请使用 `--no-daemon` 获得可靠的上报;仅禁用自动启动不会停止已经运行的守护进程。由共享守护进程运行的钩子可能没有窗格的 `HERDR_*` 环境变量,或带着另一个窗格的旧值。钩子只有在自己运行于该窗格的 Codex 进程之内时才信任 `HERDR_PANE_ID`。否则它会向本地 Herdr 服务器查询窗格列表,只有恰好一个 Codex 窗格匹配时才上报:该窗格正在 `codex resume` 这个会话,或者其 Codex 进程运行在会话的目录中、在会话开始前 10 分钟以内启动、会话开始时处于工作状态,并且没有更新的会话。无法确定时不上报,因此这样的会话可能不会被恢复。已知限制:在同一目录中、窗格的 Codex 启动后 10 分钟以内于 Herdr 之外启动的 Codex 会话,如果当时窗格处于工作状态,仍可能被归到该窗格。要获得可靠的上报,请用 `--no-daemon` 启动 Codex。钩子在 Linux 上从 `/proc` 读取进程信息,在其他系统上使用 `ps`。
 
 Herdr 默认使用 `~/.codex`,设置了 `CODEX_HOME` 时使用后者。Codex 配置目录必须已经存在。安装会写入 `herdr-agent-state.sh`、更新 `hooks.json`,并确保 `config.toml` 中有 `[features] hooks = true`。如果存在已弃用的顶层 `codex_hooks` 标志,它也会一并移除。卸载会从 `hooks.json` 中移除 Herdr 条目并删除钩子脚本,但不改动 `config.toml`。
 
