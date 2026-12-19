@@ -10753,7 +10753,7 @@ class ForumRun:
         env: dict[str, str | None] | None = None,
         poll_seconds: float = DEFAULT_POLL_SECONDS,
         stable_seconds: float = TEAM_REPLY_STABLE_SECONDS,
-        join_seconds: float = 30.0,
+        join_seconds: float = 60.0,
     ) -> None:
         self.herdr = herdr
         self.members = {m.name: m for m in members}
@@ -10778,6 +10778,9 @@ class ForumRun:
         self.wake_seq = 0
         self.last_woken = ""
         self.streak = 0
+        self.wakes_in_flight: dict[str, str] = {}
+        self.uncollected: dict[str, str] = {}
+        self.sealed = False
         self.rejections: list[dict[str, Any]] = []
         self.secret_hits: list[dict[str, Any]] = []
         self.outcome = "running"
@@ -10976,7 +10979,9 @@ class ForumRun:
                         self.log(f"member={name} event=gone reason={_truncate_chars(str(err), 120)}")
                 continue
             member.status_errors = 0
-            if status in {"working", "blocked"}:
+            if status not in {"idle", "done"}:
+                # working / blocked, or a status this runner does not know:
+                # never deliver; past the idle-wait limit it counts as a stall.
                 if member.busy_since is None:
                     member.busy_since = now
                     if status == "blocked":
@@ -11028,6 +11033,8 @@ class ForumRun:
             return "自分宛てには送れません", None, {}
         if kind == "open" and to != FORUM_BROADCAST:
             return "open は TO: * で書きます", None, {}
+        if kind == "question" and to == FORUM_BROADCAST:
+            return "全員宛て（*）の質問は受け付けません。全員に聞きたいときは、名指しで 1 人ずつ聞いてください", None, {}
         reply_raw = headers.get("IN_REPLY_TO", "").strip().lstrip("#")
         reply_to: int | None = None
         if reply_raw:
@@ -11066,7 +11073,7 @@ class ForumRun:
                     )
             if self.counted_total() >= self.total_posts:
                 return "全体の発言数の上限に達しています", None, {}
-            if to == FORUM_BROADCAST and member.star_posts >= self.star_per_member:
+            if kind != "open" and to == FORUM_BROADCAST and member.star_posts >= self.star_per_member:
                 return f"全員宛て（*）の上限（{self.star_per_member}）に達しています", None, {}
             if kind == "question":
                 if self.open_questions_by(member.name) >= FORUM_MAX_OPEN_QUESTIONS:
@@ -11126,7 +11133,7 @@ class ForumRun:
             if not fields.get("over_limit"):
                 member.posts += 1
             member.recent.append((post.kind, post.to))
-            if post.to == FORUM_BROADCAST:
+            if post.to == FORUM_BROADCAST and post.kind != "open":
                 member.star_posts += 1
         if post.kind in {"open", "pass"} and self.phase == FORUM_PHASE_OPENING:
             member.opened = True
@@ -11143,12 +11150,25 @@ class ForumRun:
         self.log(f"member={member.name} wake={wake} event=accepted seq={post.seq} kind={post.kind} to={post.to}")
         return post
 
-    def take_reply(self, member: ForumMember, wake: str, status: str, blocks: list[dict[str, Any]], outbox: Path) -> int:
-        """Accept the blocks of one complete reply; return how many were accepted."""
+    def take_reply(
+        self, member: ForumMember, wake: str, status: str, blocks: list[dict[str, Any]],
+        outbox: Path, *, upto: int | None = None,
+    ) -> int:
+        """Accept the blocks of one complete reply; return how many were accepted.
+
+        Only a complete reply moves the member's unread cursor to *upto* (None:
+        a round-0 wake, whose note showed no posts, never moves it). After the
+        result is written (``sealed``) nothing is accepted any more.
+        """
         if status != "ok":
             return 0
         accepted = 0
         with self.lock:
+            if self.sealed:
+                self.log(f"member={member.name} wake={wake} event=late-reply-ignored")
+                return 0
+            if upto is not None:
+                member.cursor = max(member.cursor, upto)
             for index, block in enumerate(blocks, 1):
                 reason, pattern, fields = self.check_block(member, block, accepted)
                 if reason:
@@ -11203,10 +11223,10 @@ class ForumRun:
         else:
             mine = self.unread_for(member.name, upto)
             seen = {p.seq for p in mine}
-            others = [
-                p for p in self.posts[member.cursor : upto]
+            others = sum(
+                1 for p in self.posts[member.cursor : upto]
                 if p.seq not in seen and p.sender != member.name
-            ]
+            )
             lines += [f"## 今回読む投稿（#{upto} までのうち、あなた宛てと全員宛て。全文はファイルで読む）", ""]
             lines += [
                 f"- #{p.seq} {p.sender} → {p.to} [{p.kind}"
@@ -11214,11 +11234,11 @@ class ForumRun:
                 + f"]: {rel / 'posts' / f'{p.seq:04d}.md'}"
                 for p in mine
             ] or ["（なし）"]
-            lines += ["", "## ほかの参加者どうしの投稿（件名だけ。必要なら全文を読む）", ""]
             lines += [
-                f"- #{p.seq} {p.sender} → {p.to} [{p.kind}]: {rel / 'posts' / f'{p.seq:04d}.md'}"
-                for p in others
-            ] or ["（なし）"]
+                "",
+                f"ほかの参加者どうしの投稿（あなた宛てでも全員宛てでもないもの）: {others} 件。"
+                "必要なら、その相手に名指しで聞いてください。",
+            ]
             pending = [
                 p for p in self.posts[:upto]
                 if p.kind == "question" and p.to == member.name and not self.answered(p)
@@ -11284,18 +11304,21 @@ class ForumRun:
         note = self.run_dir / "inbox" / name / f"{wake}.md"
         outbox = self.run_dir / "outbox" / name / f"{wake}.md"
         nonce = new_team_nonce()
+        # Round 0 shows no posts, so its reply must not mark any as read.
+        cursor_to = None if self.phase == FORUM_PHASE_OPENING else upto
         note.write_text(self.note_text(member, wake, upto, outbox, nonce), encoding="utf-8")
         outbox.write_text("", encoding="utf-8")
         notices, member.notices = member.notices, []
         self.log(f"member={name} wake={wake} event=deliver upto={upto} phase={self.phase}")
         thread = threading.Thread(
-            target=self.run_wake, args=(name, wake, upto, note, outbox, nonce, notices), daemon=True
+            target=self.run_wake, args=(name, wake, cursor_to, note, outbox, nonce, notices), daemon=True
         )
         self.threads[name] = thread
+        self.wakes_in_flight[name] = wake
         thread.start()
 
     def run_wake(
-        self, name: str, wake: str, upto: int, note: Path, outbox: Path, nonce: str,
+        self, name: str, wake: str, upto: int | None, note: Path, outbox: Path, nonce: str,
         notices: list[str] | None = None,
     ) -> None:
         member = self.members[name]
@@ -11314,8 +11337,6 @@ class ForumRun:
                 forum_wake_prompt(name=name, wake=wake, note=note, outbox=outbox, nonce=nonce),
                 **common,
             )
-            with self.lock:
-                member.cursor = max(member.cursor, upto)
             status, blocks = parse_forum_reply(
                 wait_for_stable_file(outbox, stable_seconds=self.stable_seconds), nonce
             )
@@ -11338,7 +11359,7 @@ class ForumRun:
                         wait_for_stable_file(outbox, stable_seconds=self.stable_seconds), nonce
                     )
             if status == "ok":
-                self.take_reply(member, wake, status, blocks, outbox)
+                self.take_reply(member, wake, status, blocks, outbox, upto=upto)
             else:
                 with self.lock:
                     member.notices.append(f"{wake} の返信は受理できませんでした（{FORUM_REPLY_PROBLEMS[status]}）")
@@ -11353,13 +11374,14 @@ class ForumRun:
         except HubStopRequested:
             # Stopping: keep a reply that is already complete, ask for nothing.
             status, blocks = parse_forum_reply(_forum_read(outbox), nonce)
-            self.take_reply(member, wake, status, blocks, outbox)
+            self.take_reply(member, wake, status, blocks, outbox, upto=upto)
         except RuntimeError as err:
             self.log(f"member={name} wake={wake} event=error error={_truncate_chars(str(err), 200)}")
             self.stall(member, "配達に失敗した")
         finally:
             with self.lock:
                 self.threads.pop(name, None)
+                self.wakes_in_flight.pop(name, None)
             self.save()
 
     # -- main loop -------------------------------------------------------
@@ -11433,10 +11455,18 @@ class ForumRun:
             _FORUM_STOP.set()
             raise
         finally:
+            # The stop flag cuts every wait, so the workers end quickly; wait
+            # for them so the result matches the board. One that is still
+            # running after join_seconds is listed as uncollected, and its
+            # reply is not accepted any more (sealed).
             deadline = time.monotonic() + self.join_seconds
             for thread in list(self.threads.values()):
                 thread.join(max(deadline - time.monotonic(), 0))
             with self.lock:
+                self.sealed = True
+                self.uncollected = dict(self.wakes_in_flight)
+                for name, wake in self.uncollected.items():
+                    self.log(f"member={name} wake={wake} event=uncollected")
                 self.phase = FORUM_PHASE_CLOSING
                 self.outcome = reason or "failed"
                 self.finished = team_record_timestamp()
@@ -11547,6 +11577,17 @@ class ForumRun:
                 for r in self.rejections
                 if "上限" in r["reason"] or "終了処理" in r["reason"]
             ],
+        )
+        section(
+            "未配達の未読（終了時に、まだ配達していなかった自分宛て・全員宛ての投稿の数）",
+            [
+                f"{m.name}: {len([p for p in self.unread_for(m.name) if p.kind in FORUM_COUNTED_KINDS])} 件"
+                for m in self.members.values()
+            ],
+        )
+        section(
+            "未回収の配達（終了時に返信を待っていた起床。その後に届いた返信は受理していない）",
+            [f"{name} {wake}" for name, wake in self.uncollected.items()],
         )
         section(
             "認証情報らしき記述で拒否した投稿（値は書いていない。outbox は自動で消していないので、確認して削除すること）",
@@ -11670,6 +11711,45 @@ def check_forum_panes_free(panes: list[tuple[str, str]]) -> None:
             raise RuntimeError(f"{name} is running a leader hub; stop it first")
 
 
+FORUM_REGISTER_LOCK_SECONDS = 10.0
+
+
+@contextmanager
+def forum_register_lock(timeout_seconds: float = FORUM_REGISTER_LOCK_SECONDS):
+    """Short critical section around "panes free?" + "register the panes".
+
+    A lock directory next to the forum records (``mkdir`` is atomic); an
+    owner whose pid is gone is cleared. Without it two forums could both
+    see a pane as free and both deliver to it.
+    """
+    lock_dir = _runner_registry_path("forums", "x").parent / ".register-lock"
+    lock_dir.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            lock_dir.mkdir()
+            break
+        except FileExistsError:
+            try:
+                pid = int((lock_dir / "pid").read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                pid = None
+            if pid is not None and not _pid_is_running(pid):
+                shutil.rmtree(lock_dir, ignore_errors=True)
+                continue
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"another forum is starting (lock {lock_dir}); retry, or remove the lock "
+                    "if no herdr-turns forum is running"
+                ) from None
+            time.sleep(0.05)
+    try:
+        (lock_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        yield
+    finally:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+
+
 def resolve_forum_members(
     herdr: str, members: list[ForumMember], moderator: str, *, env: dict[str, str | None] | None = None
 ) -> None:
@@ -11772,52 +11852,63 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
         return 0
 
     panes = [m.pane for m in members] + [moderator]
+    run_dir.mkdir(parents=True, exist_ok=True)
     try:
-        # The daemon parent checked too; check again right before registering.
-        check_forum_panes_free([(m.pane, m.label) for m in members] + [(moderator, "moderator")])
-        _register_runner(
-            "forums",
-            panes,
-            {
-                "pid": os.getpid(),
-                "run_dir": str(run_dir),
-                "panes": panes,
-                "moderator": moderator,
-                "names": [m.name for m in members],
-            },
+        run_lock = claim_team_run(run_dir)
+        run_lock.__enter__()
+    except (RuntimeError, OSError) as err:
+        return fail(f"記録フォルダ {run_dir} は別の進行役が使っています: {err}", 1)
+    try:
+        try:
+            # The daemon parent checked too; check again and register in one
+            # critical section so two forums cannot both take a pane.
+            with forum_register_lock():
+                check_forum_panes_free([(m.pane, m.label) for m in members] + [(moderator, "moderator")])
+                _register_runner(
+                    "forums",
+                    panes,
+                    {
+                        "pid": os.getpid(),
+                        "run_dir": str(run_dir),
+                        "panes": panes,
+                        "moderator": moderator,
+                        "names": [m.name for m in members],
+                    },
+                )
+        except RuntimeError as err:
+            return fail(str(err), 1)
+        previous = install_forum_stop_handler()
+        run = ForumRun(
+            herdr=herdr,
+            members=members,
+            topic=topic,
+            run_dir=run_dir,
+            total_posts=int(opts["max_posts"]),
+            minutes=float(opts["minutes"]),
+            idle_wait_ms=int(float(opts["idle_wait_min"]) * 60_000),
+            timeout_ms=int(float(opts["timeout_min"]) * 60_000),
+            max_chars=int(opts["max_chars"]),
+            star_per_member=int(opts["star_per_member"]),
+            moderator=moderator,
+            env=env,
         )
-    except RuntimeError as err:
-        return fail(str(err), 1)
-    previous = install_forum_stop_handler()
-    run = ForumRun(
-        herdr=herdr,
-        members=members,
-        topic=topic,
-        run_dir=run_dir,
-        total_posts=int(opts["max_posts"]),
-        minutes=float(opts["minutes"]),
-        idle_wait_ms=int(float(opts["idle_wait_min"]) * 60_000),
-        timeout_ms=int(float(opts["timeout_min"]) * 60_000),
-        max_chars=int(opts["max_chars"]),
-        star_per_member=int(opts["star_per_member"]),
-        moderator=moderator,
-        env=env,
-    )
-    notify_herdr(
-        herdr,
-        f"協議を開始: {', '.join(m.name for m in members)}",
-        f"記録: {run_dir} / 止めるときは herdr-turns turn-forum stop",
-        env=env,
-    )
-    try:
-        outcome = run.run()
-    except Exception as err:  # noqa: BLE001
-        print(f"turn-forum: {err}", file=sys.stderr, flush=True)
-        notify_herdr(herdr, "協議が失敗しました", f"{err} / 結果: {run_dir / 'RESULT.md'}", env=env)
-        return 1
+        notify_herdr(
+            herdr,
+            f"協議を開始: {', '.join(m.name for m in members)}",
+            f"記録: {run_dir} / 止めるときは herdr-turns turn-forum stop",
+            env=env,
+        )
+        try:
+            outcome = run.run()
+        except Exception as err:  # noqa: BLE001
+            print(f"turn-forum: {err}", file=sys.stderr, flush=True)
+            notify_herdr(herdr, "協議が失敗しました", f"{err} / 結果: {run_dir / 'RESULT.md'}", env=env)
+            return 1
+        finally:
+            restore_hub_stop_handler(previous)
+            _unregister_runner("forums", panes)
     finally:
-        restore_hub_stop_handler(previous)
-        _unregister_runner("forums", panes)
+        run_lock.__exit__(None, None, None)
     notify_herdr(
         herdr,
         f"協議が終了: {FORUM_OUTCOME_TITLES.get(outcome, outcome)}",
