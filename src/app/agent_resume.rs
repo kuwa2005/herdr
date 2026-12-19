@@ -245,6 +245,11 @@ impl App {
                 agent = %plan.agent,
                 "failed to start deferred agent resume with empty argv"
             );
+            crate::logging::agent_resume_failed(
+                pane_id.raw(),
+                &plan.agent,
+                "resume command is empty",
+            );
             return false;
         };
         let Some(launch_env) = self
@@ -255,6 +260,11 @@ impl App {
         };
 
         if !cwd.is_dir() {
+            crate::logging::agent_resume_failed(
+                pane_id.raw(),
+                &plan.agent,
+                "saved directory is unavailable",
+            );
             if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                 terminal.pending_agent_resume_plan = None;
                 terminal.restore_error = Some("Saved directory is unavailable. Restore the directory and restart this session.".into());
@@ -286,6 +296,11 @@ impl App {
                     err = %err,
                     "failed to start shell for deferred agent resume"
                 );
+                crate::logging::agent_resume_failed(
+                    pane_id.raw(),
+                    &plan.agent,
+                    "shell did not start",
+                );
                 if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                     terminal.pending_agent_resume_plan = None;
                     terminal.restore_error = Some(format!("Could not start the saved shell: {err}. Fix the shell configuration and restart this session."));
@@ -305,10 +320,16 @@ impl App {
                 err = %err,
                 "failed to send deferred agent resume command to shell"
             );
+            crate::logging::agent_resume_failed(
+                pane_id.raw(),
+                &plan.agent,
+                "resume command was not sent",
+            );
             runtime.shutdown();
             return false;
         }
 
+        crate::logging::agent_resume_started(pane_id.raw(), &plan.agent);
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.pending_agent_resume_plan = None;

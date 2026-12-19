@@ -33,6 +33,36 @@ struct PaneRestoreStartup<'a> {
     initial_history_ansi: Option<&'a str>,
     duplicate_agent_session: bool,
     reserved_agent_session: Option<String>,
+    // Logged when decided; kept so tests can check the decision itself.
+    #[cfg_attr(not(test), allow(dead_code))]
+    resume_decision: AgentResumeDecision,
+}
+
+/// Why a pane's saved agent conversation will or will not be resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentResumeDecision {
+    /// Nothing was saved to resume.
+    NoSavedSession,
+    Planned,
+    /// `resume_agents_on_restore` is off.
+    Disabled,
+    /// The saved source/agent pair has no resume command.
+    Unsupported,
+    /// Another pane in this restore already resumes the same session.
+    Duplicate,
+}
+
+impl AgentResumeDecision {
+    fn log(self, source: &str, agent: &str) {
+        let reason = match self {
+            Self::NoSavedSession => return,
+            Self::Planned => return crate::logging::agent_resume_planned(source, agent),
+            Self::Disabled => "disabled",
+            Self::Unsupported => "unsupported",
+            Self::Duplicate => "duplicate",
+        };
+        crate::logging::agent_resume_skipped(source, agent, reason);
+    }
 }
 
 struct RestoreRuntimeContext<'a> {
@@ -844,6 +874,23 @@ fn pane_restore_startup<'a>(
             true
         }
     });
+    let resume_decision = if session.is_none() && reported_resume.is_none() {
+        AgentResumeDecision::NoSavedSession
+    } else if !agent_restore.enabled {
+        AgentResumeDecision::Disabled
+    } else if duplicate_agent_session {
+        AgentResumeDecision::Duplicate
+    } else if has_native_agent_restore {
+        AgentResumeDecision::Planned
+    } else {
+        AgentResumeDecision::Unsupported
+    };
+    if let Some((source, agent)) = reported_resume
+        .map(|resume| (resume.source.as_str(), resume.agent.as_str()))
+        .or_else(|| session.map(|session| (session.source.as_str(), session.agent.as_str())))
+    {
+        resume_decision.log(source, agent);
+    }
     let restore_plan = if duplicate_agent_session {
         None
     } else {
@@ -851,6 +898,7 @@ fn pane_restore_startup<'a>(
     };
 
     PaneRestoreStartup {
+        resume_decision,
         restore_plan,
         initial_history_ansi: if has_native_agent_restore {
             None
@@ -1245,6 +1293,133 @@ mod tests {
         assert!(startup.restore_plan.is_some());
         assert!(startup.initial_history_ansi.is_none());
         assert!(!startup.duplicate_agent_session);
+    }
+
+    #[test]
+    fn pane_restore_startup_records_why_an_agent_is_or_is_not_resumed() {
+        let grok = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:grok".into(),
+            agent: "grok".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "c6a0c867-cd8b-45eb-adbe-225c7e6dbd50".into(),
+        };
+        let unsupported = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:claude".into(),
+            agent: "grok".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "c6a0c867-cd8b-45eb-adbe-225c7e6dbd50".into(),
+        };
+        let cwd = std::path::Path::new("/a");
+        let mut resumed = HashSet::new();
+        let mut enabled = AgentRestoreState {
+            enabled: true,
+            resumed_sessions: &mut resumed,
+        };
+        let decision = |startup: PaneRestoreStartup<'_>| startup.resume_decision;
+
+        assert_eq!(
+            decision(pane_restore_startup(None, None, cwd, None, &mut enabled)),
+            AgentResumeDecision::NoSavedSession
+        );
+        let planned = pane_restore_startup(Some(&grok), None, cwd, None, &mut enabled);
+        assert_eq!(planned.resume_decision, AgentResumeDecision::Planned);
+        assert_eq!(
+            planned.restore_plan.map(|plan| plan.argv),
+            Some(vec![
+                "grok".to_string(),
+                "--resume".to_string(),
+                "c6a0c867-cd8b-45eb-adbe-225c7e6dbd50".to_string(),
+            ])
+        );
+        assert_eq!(
+            decision(pane_restore_startup(
+                Some(&grok),
+                None,
+                cwd,
+                None,
+                &mut enabled
+            )),
+            AgentResumeDecision::Duplicate
+        );
+        assert_eq!(
+            decision(pane_restore_startup(
+                Some(&unsupported),
+                None,
+                cwd,
+                None,
+                &mut enabled
+            )),
+            AgentResumeDecision::Unsupported
+        );
+
+        let mut resumed = HashSet::new();
+        let mut disabled = AgentRestoreState {
+            enabled: false,
+            resumed_sessions: &mut resumed,
+        };
+        assert_eq!(
+            decision(pane_restore_startup(
+                Some(&grok),
+                None,
+                cwd,
+                None,
+                &mut disabled
+            )),
+            AgentResumeDecision::Disabled
+        );
+    }
+
+    #[test]
+    fn agent_resume_decisions_are_logged_without_session_ids() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let session = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:grok".into(),
+            agent: "grok".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "secret-session-id".into(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let mut resumed = HashSet::new();
+            let mut agent_restore = AgentRestoreState {
+                enabled: true,
+                resumed_sessions: &mut resumed,
+            };
+            let cwd = std::path::Path::new("/a");
+            pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
+            pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
+            crate::logging::agent_resume_started(3, "grok");
+            crate::logging::agent_resume_failed(4, "grok", "shell did not start");
+        });
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("agent resume planned"), "{logs}");
+        assert!(logs.contains("agent resume skipped"), "{logs}");
+        assert!(logs.contains("reason=\"duplicate\""), "{logs}");
+        assert!(logs.contains("agent resume started"), "{logs}");
+        assert!(logs.contains("agent resume failed"), "{logs}");
+        assert!(logs.contains("source=\"herdr:grok\""), "{logs}");
+        assert!(!logs.contains("secret-session-id"), "{logs}");
     }
 
     #[test]
