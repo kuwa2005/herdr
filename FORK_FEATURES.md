@@ -443,6 +443,7 @@ install -m 755 scripts/herdr_agent_turns.py ~/.local/bin/herdr_agent_turns.py
 - 右クリックの「ターン開始...」は従来どおり `boss` という名前のペインにだけ出る。
 - 前景でリーダー自身を待ち続けるとデッドロックしやすい。`/turn-run` と `--from-here` は daemon 前提。
 - upstream への機能 Issue / 実装 PR は出さない（フォーク所有者運用。詳細は `FORK.md` / `AGENTS.md`）。
+- **Codex のセッション復元（共有デーモン）の既知の制約**: Codex が共有の app-server デーモンでフックを動かすと、フックはペインの `HERDR_*` を持たない（または別ペインの古い値を持つ）ため、作業フォルダ・プロセスの起動時刻・作業中かどうかで会話とペインを照合し、確信が持てないときは報告しない。ただし、同じフォルダで、ペインの Codex の起動から 10 分以内に Herdr の外で始めた会話を、そのときペインが作業中なら取り違えうる。確実にするには Codex を `codex --no-daemon` で起動する（フックがペインの Codex の中で動き、そのペインにだけ報告する）。照合は Linux では `/proc`、macOS・BSD では `ps` を使う（macOS の実機では未検証）。
 
 ---
 

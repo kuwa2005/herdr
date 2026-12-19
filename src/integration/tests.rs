@@ -1477,6 +1477,8 @@ struct CodexHookRun {
     pane_env: Option<(&'static str, &'static str)>,
     /// Older sessions that exist on disk, with their start offsets.
     known_sessions: Vec<(&'static str, i64)>,
+    /// Replaces /proc for the hook; a missing dir forces its `ps` fallback.
+    proc_root: Option<&'static str>,
 }
 
 #[cfg(unix)]
@@ -1608,6 +1610,9 @@ fn run_codex_hook(setup: impl FnOnce(&str) -> CodexHookRun) -> Vec<(String, serd
         .env("HOME", &home)
         .env("CODEX_HOME", home.join(".codex"))
         .env("XDG_CONFIG_HOME", &xdg);
+    if let Some(root) = run.proc_root {
+        command.env("HERDR_HOOK_PROC_ROOT", root);
+    }
     if let Some((socket, pane)) = run.pane_env {
         command
             .env("HERDR_ENV", "1")
@@ -1694,6 +1699,7 @@ fn codex_daemon_hook_reports_the_only_matching_pane_across_herdr_servers() {
         started_offset_secs: 1,
         pane_env: None,
         known_sessions: vec![],
+        proc_root: None,
     });
     let _ = codex.kill();
     let _ = codex.wait();
@@ -1717,6 +1723,7 @@ fn codex_daemon_hook_fails_closed_when_unsure() {
         started_offset_secs: 1,
         pane_env: None,
         known_sessions: vec![],
+        proc_root: None,
     };
     // Two candidate panes on two servers.
     let two = run_codex_hook(|work| CodexHookRun {
@@ -1806,6 +1813,7 @@ fn codex_daemon_hook_replaces_an_older_session_and_accepts_resume_by_id() {
         started_offset_secs: 1,
         pane_env: None,
         known_sessions: vec![("019d-older", -600)],
+        proc_root: None,
     });
     // `codex resume <id>` names the session itself, even for an old, idle one.
     let resumed = run_codex_hook(|work| CodexHookRun {
@@ -1820,6 +1828,7 @@ fn codex_daemon_hook_replaces_an_older_session_and_accepts_resume_by_id() {
         started_offset_secs: -86_400,
         pane_env: None,
         known_sessions: vec![],
+        proc_root: None,
     });
     let _ = codex.kill();
     let _ = codex.wait();
@@ -1858,6 +1867,7 @@ fn codex_hook_trusts_pane_env_only_inside_that_panes_codex() {
         started_offset_secs: 1,
         pane_env: Some(("herdr/herdr.sock", "w1:p9")),
         known_sessions: vec![],
+        proc_root: None,
     });
     // Inside the pane's own Codex (e.g. `codex --no-daemon`) the pane env is
     // trusted without timing checks: the test process is the hook's ancestor.
@@ -1872,6 +1882,7 @@ fn codex_hook_trusts_pane_env_only_inside_that_panes_codex() {
         started_offset_secs: -86_400,
         pane_env: Some(("herdr/herdr.sock", "w1:p4")),
         known_sessions: vec![],
+        proc_root: None,
     });
     let _ = codex.kill();
     let _ = codex.wait();
@@ -1883,6 +1894,61 @@ fn codex_hook_trusts_pane_env_only_inside_that_panes_codex() {
         reported_panes(&inside),
         vec![("herdr/herdr.sock".into(), "w1:p4".into())]
     );
+}
+
+/// Without /proc (macOS, BSD) the hook reads ancestors and start times from
+/// `ps`, so both the in-pane and the daemon paths still report.
+#[cfg(unix)]
+#[test]
+fn codex_hook_uses_ps_when_proc_is_unavailable() {
+    let mut codex = fresh_process();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let pid = codex.id();
+    let no_proc = Some("/nonexistent-herdr-proc");
+    let inside = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                status: "idle",
+                ..FakeCodexPane::codex("w1:p4", work, std::process::id())
+            }],
+        )],
+        started_offset_secs: -86_400,
+        pane_env: Some(("herdr/herdr.sock", "w1:p4")),
+        known_sessions: vec![],
+        proc_root: no_proc,
+    });
+    let daemon = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane::codex("w1:p2", work, pid)],
+        )],
+        started_offset_secs: 1,
+        pane_env: None,
+        known_sessions: vec![],
+        proc_root: no_proc,
+    });
+    let before = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane::codex("w1:p2", work, pid)],
+        )],
+        started_offset_secs: -3600,
+        pane_env: None,
+        known_sessions: vec![],
+        proc_root: no_proc,
+    });
+    let _ = codex.kill();
+    let _ = codex.wait();
+    assert_eq!(
+        reported_panes(&inside),
+        vec![("herdr/herdr.sock".into(), "w1:p4".into())]
+    );
+    assert_eq!(
+        reported_panes(&daemon),
+        vec![("herdr/herdr.sock".into(), "w1:p2".into())]
+    );
+    assert!(before.is_empty(), "{before:?}");
 }
 
 #[test]

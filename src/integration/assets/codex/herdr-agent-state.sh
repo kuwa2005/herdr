@@ -119,34 +119,65 @@ def transcript_for(session):
     return found[0] if len(found) == 1 else None
 
 
+# /proc where it exists (Linux); `ps` elsewhere (macOS, BSD). The root can be
+# moved for tests, so the `ps` path is exercised on Linux too.
+PROC_ROOT = os.environ.get("HERDR_HOOK_PROC_ROOT", "/proc")
+
+
 def proc_stat(pid):
-    """Fields after the command name in /proc/<pid>/stat (Linux only)."""
+    """Fields after the command name in <proc>/<pid>/stat, or None."""
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+        with open(os.path.join(PROC_ROOT, str(pid), "stat"), encoding="utf-8") as handle:
             return handle.read().rsplit(")", 1)[1].split()
     except Exception:
         return None
 
 
-def proc_start_epoch(pid):
-    fields = proc_stat(pid)
+def ps_field(pid, field):
+    import subprocess
+
     try:
-        with open("/proc/stat", encoding="utf-8") as handle:
-            boot = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
-        return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        out = subprocess.run(
+            ["ps", "-o", f"{field}=", "-p", str(int(pid))],
+            capture_output=True, text=True, timeout=2,
+            env=dict(os.environ, LC_ALL="C", LANG="C"),
+        )
     except Exception:
         return None
+    value = out.stdout.strip()
+    return value if out.returncode == 0 and value else None
+
+
+def proc_start_epoch(pid):
+    fields = proc_stat(pid)
+    if fields:
+        try:
+            with open(os.path.join(PROC_ROOT, "stat"), encoding="utf-8") as handle:
+                boot = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
+            return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        except Exception:
+            return None
+    started = ps_field(pid, "lstart")  # e.g. "Sat Dec 19 17:14:12 2026", local time
+    try:
+        return time.mktime(time.strptime(" ".join(started.split()), "%a %b %d %H:%M:%S %Y"))
+    except Exception:
+        return None
+
+
+def parent_pid(pid):
+    fields = proc_stat(pid)
+    if fields:
+        return int(fields[1])
+    value = ps_field(pid, "ppid")
+    return int(value) if value and value.isdigit() else None
 
 
 def ancestor_pids():
     pids = set()
     pid = os.getpid()
     for _ in range(64):
-        fields = proc_stat(pid)
-        if not fields:
-            break
-        pid = int(fields[1])
-        if pid <= 1:
+        pid = parent_pid(pid)
+        if pid is None or pid <= 1:
             break
         pids.add(pid)
     return pids
