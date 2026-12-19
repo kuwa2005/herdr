@@ -1370,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_resume_decisions_are_logged_without_session_ids() {
+    fn agent_resume_logs_name_each_skip_reason_without_session_ids() {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
@@ -1386,40 +1386,99 @@ mod tests {
             }
         }
 
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:grok".into(),
             agent: "grok".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Id,
             value: "secret-session-id".into(),
         };
-        tracing::subscriber::with_default(subscriber, || {
+        let unsupported = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:claude".into(),
+            agent: "grok".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "secret-session-id".into(),
+        };
+        let lines = |run: &dyn Fn()| {
+            let buffer = Buffer::default();
+            let writer = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, run);
+            let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            logs.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let restore = |session: &super::super::snapshot::PaneAgentSessionSnapshot,
+                       enabled: bool,
+                       times: usize| {
+            let mut resumed = HashSet::new();
+            let mut agent_restore = AgentRestoreState {
+                enabled,
+                resumed_sessions: &mut resumed,
+            };
+            for _ in 0..times {
+                pane_restore_startup(
+                    Some(session),
+                    None,
+                    std::path::Path::new("/a"),
+                    None,
+                    &mut agent_restore,
+                );
+            }
+        };
+
+        let planned_then_duplicate = lines(&|| restore(&session, true, 2));
+        assert_eq!(
+            planned_then_duplicate.len(),
+            2,
+            "{planned_then_duplicate:?}"
+        );
+        assert!(planned_then_duplicate[0].contains("agent resume planned"));
+        assert!(planned_then_duplicate[0].contains("source=\"herdr:grok\" agent=\"grok\""));
+        assert!(planned_then_duplicate[1].contains("agent resume skipped"));
+        assert!(planned_then_duplicate[1].contains("reason=\"duplicate\""));
+
+        let disabled = lines(&|| restore(&session, false, 1));
+        assert_eq!(disabled.len(), 1, "{disabled:?}");
+        assert!(disabled[0].contains("agent resume skipped"));
+        assert!(disabled[0].contains("reason=\"disabled\""));
+
+        let unsupported_lines = lines(&|| restore(&unsupported, true, 1));
+        assert_eq!(unsupported_lines.len(), 1, "{unsupported_lines:?}");
+        assert!(unsupported_lines[0].contains("reason=\"unsupported\""));
+        assert!(unsupported_lines[0].contains("source=\"herdr:claude\" agent=\"grok\""));
+
+        let nothing_saved = lines(&|| {
             let mut resumed = HashSet::new();
             let mut agent_restore = AgentRestoreState {
                 enabled: true,
                 resumed_sessions: &mut resumed,
             };
-            let cwd = std::path::Path::new("/a");
-            pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
-            pane_restore_startup(Some(&session), None, cwd, None, &mut agent_restore);
+            pane_restore_startup(
+                None,
+                None,
+                std::path::Path::new("/a"),
+                None,
+                &mut agent_restore,
+            );
+        });
+        assert!(nothing_saved.is_empty(), "{nothing_saved:?}");
+
+        let start = lines(&|| {
             crate::logging::agent_resume_started(3, "grok");
             crate::logging::agent_resume_failed(4, "grok", "shell did not start");
         });
+        assert!(start[0].contains("agent resume started") && start[0].contains("pane_id=3"));
+        assert!(start[1].contains("agent resume failed"));
+        assert!(start[1].contains("reason=\"shell did not start\""));
 
-        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        assert!(logs.contains("agent resume planned"), "{logs}");
-        assert!(logs.contains("agent resume skipped"), "{logs}");
-        assert!(logs.contains("reason=\"duplicate\""), "{logs}");
-        assert!(logs.contains("agent resume started"), "{logs}");
-        assert!(logs.contains("agent resume failed"), "{logs}");
-        assert!(logs.contains("source=\"herdr:grok\""), "{logs}");
-        assert!(!logs.contains("secret-session-id"), "{logs}");
+        let all = [planned_then_duplicate, disabled, unsupported_lines, start].concat();
+        assert!(
+            all.iter().all(|line| !line.contains("secret-session-id")),
+            "{all:?}"
+        );
     }
 
     #[test]
