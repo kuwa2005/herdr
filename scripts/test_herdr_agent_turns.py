@@ -6038,3 +6038,578 @@ class TeamStage0Tests(unittest.TestCase):
         kill.assert_not_called()
         self.assertFalse(turns.team_registry_path("w1:p1").exists())
         self.assertEqual(sorted(c.args[1][2] for c in herdr_run.call_args_list), ["w1:p1", "w1:p3"])
+
+
+def forum_reply(nonce: str, *blocks: dict[str, str], end: bool = True) -> str:
+    """A member's outbox file: nonce, blocks (headers + body), REPLY_END."""
+    lines = [nonce]
+    for block in blocks:
+        lines += [f"{key}: {value}" for key, value in block.items() if key != "body"]
+        lines += ["---", block.get("body", "本文"), turns.FORUM_POST_END]
+    if end:
+        lines.append(turns.FORUM_REPLY_END)
+    return "\n".join(lines) + "\n"
+
+
+class TurnForumTests(unittest.TestCase):
+    def setUp(self) -> None:
+        turns._FORUM_STOP.clear()
+        self.addCleanup(turns._FORUM_STOP.clear)
+        self._pane = os.environ.pop("HERDR_PANE_ID", None)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.object(turns.tempfile, "gettempdir", return_value=self._tmp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        os.environ.pop("HERDR_PANE_ID", None)
+        if self._pane is not None:
+            os.environ["HERDR_PANE_ID"] = self._pane
+
+    # -- helpers ---------------------------------------------------------
+    def _members(self, *names: str, **limits: dict[str, int]) -> list:
+        members = []
+        for index, name in enumerate(names, 1):
+            member = turns.ForumMember(name=name, pane_ref=f"pane-{index}", role=f"{name} の役割")
+            member.pane = f"w1:p{index}"
+            member.label = f"pane-{index}"
+            for key, value in limits.get(name, {}).items():
+                setattr(member, key, value)
+            members.append(member)
+        return members
+
+    def _forum(self, members, **kwargs):
+        defaults = dict(
+            herdr="h", members=members, topic="議題", run_dir=Path(self._tmp.name) / "run",
+            poll_seconds=0.001, stable_seconds=0, idle_wait_ms=60_000, join_seconds=5,
+        )
+        defaults.update(kwargs)
+        return turns.ForumRun(**defaults)
+
+    def _run(self, members, responders, *, statuses=None, **kwargs):
+        """Drive a forum. ``responders[name](note_text, nonce)`` → outbox text or None."""
+        prompts: list[dict] = []
+        by_pane = {m.pane: m.name for m in members}
+        lock = __import__("threading").Lock()
+
+        def fake_prompt(herdr, pane, text, *, timeout_ms, busy_timeout_ms=None, stop_event=None,
+                        auto_yes=True, on_blocked=None, poll_seconds=1.0, env=None):
+            with lock:
+                prompts.append({"pane": pane, "text": text, "auto_yes": auto_yes, "stop": stop_event})
+            meta = re.search(r"outbox=(\S+) nonce=(\S+)\]", text)
+            note = re.search(r" note=(\S+) ", text)
+            note_text = Path(note.group(1)).read_text(encoding="utf-8") if note else ""
+            reply = responders[by_pane[pane]](note_text, meta.group(2))
+            if reply is not None:
+                Path(meta.group(1)).write_text(reply, encoding="utf-8")
+
+        status_of = statuses or (lambda pane: "idle")
+        forum = self._forum(members, **kwargs)
+        with mock.patch.object(turns, "prompt_and_wait", side_effect=fake_prompt), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda h, pane, env=None: status_of(pane)), \
+                mock.patch.object(turns, "herdr_json", side_effect=AssertionError("no direct herdr call")), \
+                mock.patch.object(turns, "agent_read_text", side_effect=AssertionError("screen read")), \
+                mock.patch.object(turns, "notify_herdr") as notify:
+            outcome = forum.run()
+        return forum, outcome, prompts, notify
+
+    @staticmethod
+    def _opening(note: str) -> bool:
+        return "独立意見（ラウンド0）" in note.split("## 参加者", 1)[0]
+
+    # -- pure parts ------------------------------------------------------
+    def test_parse_forum_reply(self) -> None:
+        self.assertEqual(turns.parse_forum_reply(None, "n")[0], "missing")
+        self.assertEqual(turns.parse_forum_reply("  \n", "n")[0], "missing")
+        self.assertEqual(turns.parse_forum_reply("xn\nREPLY_END\n", "n")[0], "mismatch")
+        partial = forum_reply("n", {"TO": "*", "KIND": "open"}, end=False)
+        self.assertEqual(turns.parse_forum_reply(partial, "n"), ("incomplete", []))
+        text = forum_reply(
+            "n",
+            {"TO": "b", "KIND": "question", "body": "line1\n---\nline3"},
+            {"TO": "*", "KIND": "pass", "body": ""},
+        )
+        status, blocks = turns.parse_forum_reply(text, "n")
+        self.assertEqual(status, "ok")
+        self.assertEqual([b["headers"]["KIND"] for b in blocks], ["question", "pass"])
+        self.assertEqual(blocks[0]["body"], "line1\n---\nline3")
+        self.assertEqual(blocks[0]["error"], "")
+        broken = "n\nTO b\n---\nx\nPOST_END\nTO: *\nKIND: pass\n---\nPOST_END\nREPLY_END\n"
+        status, blocks = turns.parse_forum_reply(broken, "n")
+        self.assertIn("見出しの行を読めません", blocks[0]["error"])
+        self.assertEqual(blocks[1]["error"], "")
+        unclosed = "n\nTO: *\nKIND: open\n---\nbody\nREPLY_END\n"
+        self.assertIn("POST_END", turns.parse_forum_reply(unclosed, "n")[1][0]["error"])
+
+    def test_scheduler_is_pure_and_fair(self) -> None:
+        def slot(name, **kw):
+            base = dict(reachable=True, idle=True, in_flight=False, wakes_left=3, needs_work=True, priority=1)
+            base.update(kw)
+            return turns.ForumSlot(name=name, **base)
+
+        slots = [
+            slot("a"), slot("b", priority=2), slot("c", idle=False), slot("d", in_flight=True),
+            slot("e", wakes_left=0), slot("f", needs_work=False), slot("g", reachable=False),
+        ]
+        self.assertEqual(turns.forum_schedule(slots, last_woken="", streak=0), ["b", "a"])
+        # Woken twice in a row: skipped while someone else can be woken ...
+        self.assertEqual(turns.forum_schedule(slots, last_woken="b", streak=2), ["a"])
+        # ... but woken anyway when nobody else can (no deadlock).
+        self.assertEqual(turns.forum_schedule([slot("b")], last_woken="b", streak=2), ["b"])
+
+    def test_member_needs_work(self) -> None:
+        needs = turns.forum_member_needs_work
+        base = dict(opened=True, closed=False, posts_left=3, unread=0, unread_questions=0)
+        self.assertTrue(needs(phase="opening", **{**base, "opened": False}))
+        self.assertFalse(needs(phase="opening", **base))
+        self.assertFalse(needs(phase="discussion", **base))
+        self.assertTrue(needs(phase="discussion", **{**base, "unread": 1}))
+        # Posts used up or closed: only a question addressed to the member.
+        self.assertFalse(needs(phase="discussion", **{**base, "unread": 2, "posts_left": 0}))
+        self.assertFalse(needs(phase="discussion", **{**base, "unread": 2, "closed": True}))
+        self.assertTrue(needs(phase="discussion", **{**base, "posts_left": 0, "unread_questions": 1}))
+        self.assertFalse(needs(phase="closing", **{**base, "unread": 1, "unread_questions": 1}))
+
+    def test_member_spec_roles_and_low_quota_wakes(self) -> None:
+        self.assertEqual(
+            turns.parse_forum_member_spec("pane-38=law:posts=3"),
+            {"pane": "pane-38", "name": "law", "posts": 3},
+        )
+        for bad in ("pane-38", "pane-38=law:x=1", "pane-38=law:posts=0", "p=law:posts=a"):
+            with self.assertRaises(RuntimeError):
+                turns.parse_forum_member_spec(bad)
+        members = turns.build_forum_members(
+            [{"pane": "p1", "name": "law", "posts": 3}, {"pane": "p2", "name": "ops"},
+             {"pane": "p3", "name": "dev", "posts": 7, "wakes": 4}],
+            {"law": "法務"},
+        )
+        self.assertEqual([(m.max_posts, m.max_wakes) for m in members], [(3, 6), (8, 12), (7, 4)])
+        self.assertEqual(members[0].role, "法務")
+        with self.assertRaisesRegex(RuntimeError, "2-4 members"):
+            turns.build_forum_members([{"pane": "p1", "name": "a"}], {})
+        with self.assertRaisesRegex(RuntimeError, "twice"):
+            turns.build_forum_members([{"pane": "p1", "name": "a"}, {"pane": "p2", "name": "a"}], {})
+        with self.assertRaisesRegex(RuntimeError, "non-member"):
+            turns.build_forum_members([{"pane": "p1", "name": "a"}, {"pane": "p2", "name": "b"}], {"c": "x"})
+        with self.assertRaisesRegex(RuntimeError, "lowercase"):
+            turns.build_forum_members([{"pane": "p1", "name": "*"}, {"pane": "p2", "name": "b"}], {})
+
+    def test_extract_argv(self) -> None:
+        self.assertIsNone(turns.extract_turn_forum_argv(["turn-team"]))
+        self.assertEqual(turns.extract_turn_forum_argv(["turn-forum", "stop"]), {"action": "stop"})
+        opts = turns.extract_turn_forum_argv(
+            ["turn-forum", "--member", "p1=a", "--member=p2=b:posts=3", "--topic", "t", "--minutes", "5"]
+        )
+        self.assertEqual(opts["member"], ["p1=a", "p2=b:posts=3"])
+        self.assertEqual(opts["minutes"], 5.0)
+        self.assertEqual(opts["max_posts"], turns.FORUM_DEFAULT_TOTAL_POSTS)
+        self.assertFalse(opts["foreground"])
+        with self.assertRaises(RuntimeError):
+            turns.extract_turn_forum_argv(["turn-forum", "--bogus"])
+
+    def test_secret_patterns_are_narrow(self) -> None:
+        self.assertEqual(turns.forum_secret_match("key sk-" + "a" * 40), "sk-api-key")
+        self.assertEqual(turns.forum_secret_match("-----BEGIN OPENSSH PRIVATE KEY-----"), "pem-private-key")
+        self.assertEqual(turns.forum_secret_match("AKIA" + "A" * 16), "aws-access-key-id")
+        for harmless in ("password=を書かないこと", "sk-short", "ghp_short", "task-1234"):
+            self.assertIsNone(turns.forum_secret_match(harmless), harmless)
+
+    # -- accepting posts -------------------------------------------------
+    def _discussion(self, *names, **limits):
+        forum = self._forum(self._members(*names, **limits))
+        forum.prepare()
+        forum.phase = turns.FORUM_PHASE_DISCUSSION
+        return forum
+
+    def _take(self, forum, name, *blocks, wake="w001"):
+        member = forum.members[name]
+        outbox = forum.run_dir / "outbox" / name / f"{wake}.md"
+        text = forum_reply("n", *blocks)
+        outbox.write_text(text, encoding="utf-8")
+        status, parsed = turns.parse_forum_reply(text, "n")
+        return forum.take_reply(member, wake, status, parsed, outbox)
+
+    def test_partial_accept_rejects_off_roster_block_only(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        accepted = self._take(
+            forum, "a",
+            {"TO": "b", "KIND": "question", "body": "Q1"},
+            {"TO": "pane-99", "KIND": "question", "body": "外へ"},
+            {"TO": "pane-3", "KIND": "fact", "SOURCE": "unverified", "body": "F"},
+        )
+        self.assertEqual(accepted, 2)
+        self.assertEqual([(p.seq, p.to, p.kind) for p in forum.posts], [(1, "b", "question"), (2, "c", "fact")])
+        self.assertEqual(len(forum.rejections), 1)
+        self.assertEqual(forum.rejections[0]["block"], 2)
+        self.assertIn("参加者の名前か *", forum.members["a"].notices[0])
+        board = [json.loads(line) for line in (forum.run_dir / "board.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["seq"] for r in board], [1, 2])
+        self.assertTrue((forum.run_dir / "posts" / "0002.md").exists())
+        self.assertIn("Q1", (forum.run_dir / "transcript.md").read_text(encoding="utf-8"))
+
+    def test_block_rules(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q"})
+        cases = [
+            ({"TO": "b", "KIND": "answer", "body": "x"}, "IN_REPLY_TO"),
+            ({"TO": "b", "KIND": "answer", "IN_REPLY_TO": "9", "body": "x"}, "#9 はありません"),
+            ({"TO": "b", "KIND": "fact", "body": "x"}, "SOURCE"),
+            ({"TO": "a", "KIND": "question", "body": "x"}, "自分宛て"),
+            ({"TO": "*", "KIND": "open", "body": "x"}, "独立意見の段階だけ"),
+            ({"TO": "b", "KIND": "shout", "body": "x"}, "KIND は"),
+            ({"FROM": "b", "TO": "b", "KIND": "agree", "IN_REPLY_TO": "1", "body": "x"}, "FROM"),
+            ({"TO": "b", "KIND": "agree", "IN_REPLY_TO": "1", "body": ""}, "本文がありません"),
+            ({"TO": "b", "KIND": "answer", "IN_REPLY_TO": "1", "body": "x" * 8001}, "8000 文字"),
+        ]
+        for block, reason in cases:
+            with self.subTest(reason=reason):
+                forum.rejections.clear()
+                self.assertEqual(self._take(forum, "a", block), 0)
+                self.assertIn(reason, forum.rejections[0]["reason"])
+        # FROM may name the member by pane label; pass/close need no TO.
+        self.assertEqual(
+            self._take(forum, "a",
+                       {"FROM": "pane-1", "TO": "b", "KIND": "answer", "IN_REPLY_TO": "#1", "body": "A"},
+                       {"KIND": "close", "body": ""}),
+            2,
+        )
+        self.assertTrue(forum.members["a"].closed)
+        self.assertEqual(forum.members["a"].posts, 1)  # close is not counted
+
+    def test_per_wake_and_question_limits(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        q = {"TO": "b", "KIND": "question", "body": "Q"}
+        # Three accepted per wake; the second open question is the last allowed.
+        accepted = self._take(forum, "a", q, q, {"TO": "c", "KIND": "fact", "SOURCE": "s", "body": "F"},
+                              {"TO": "c", "KIND": "fact", "SOURCE": "s", "body": "F2"})
+        self.assertEqual(accepted, 3)
+        self.assertIn("3 通まで", forum.rejections[-1]["reason"])
+        self.assertEqual(self._take(forum, "a", q, wake="w002"), 0)
+        self.assertIn("答えを待っている質問が 2 件", forum.rejections[-1]["reason"])
+        # Answer both; a third question to b is fine, a fourth in a row is not.
+        self._take(forum, "b", {"TO": "a", "KIND": "answer", "IN_REPLY_TO": "1", "body": "A"},
+                   {"TO": "a", "KIND": "answer", "IN_REPLY_TO": "2", "body": "A"})
+        forum.members["a"].recent = [("question", "b")] * 3
+        self.assertEqual(self._take(forum, "a", q, wake="w003"), 0)
+        self.assertIn("3 回続けて", forum.rejections[-1]["reason"])
+
+    def test_post_star_and_total_limits(self) -> None:
+        forum = self._discussion("a", "b", "c", a={"max_posts": 1})
+        fact = {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"}
+        self.assertEqual(self._take(forum, "a", fact), 1)
+        self.assertEqual(self._take(forum, "a", fact, {"KIND": "pass", "body": ""}, wake="w002"), 1)
+        self.assertIn("以後は pass と close だけ", forum.rejections[-1]["reason"])
+        self.assertEqual(self._take(forum, "b", fact, fact, fact), 3)
+        self.assertEqual(self._take(forum, "b", fact, wake="w002"), 0)
+        self.assertIn("全員宛て（*）の上限（3）", forum.rejections[-1]["reason"])
+        forum.total_posts = forum.counted_total()
+        self.assertEqual(self._take(forum, "c", {"TO": "a", "KIND": "fact", "SOURCE": "s", "body": "F"}), 0)
+        self.assertIn("全体の発言数の上限", forum.rejections[-1]["reason"])
+
+    def test_question_to_member_who_cannot_answer_is_noted(self) -> None:
+        forum = self._discussion("a", "b", "c", b={"max_wakes": 1, "wakes": 1})
+        self._take(forum, "a", {"TO": "b", "KIND": "question", "body": "Q"})
+        self.assertIn("起床回数の上限", forum.members["a"].notices[-1])
+        forum.outcome = "quiet"
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("#1（a） → b: Q（起床回数の上限に達している）", result)
+
+    def test_secret_block_is_rejected_and_never_recorded(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        secret = "sk-" + "Z" * 40
+        accepted = self._take(
+            forum, "a",
+            {"TO": "b", "KIND": "fact", "SOURCE": "s", "body": f"鍵は {secret}"},
+            {"TO": "b", "KIND": "fact", "SOURCE": "s", "body": "password= を書かない"},
+        )
+        self.assertEqual(accepted, 1)
+        self.assertEqual(forum.secret_hits[0]["pattern"], "sk-api-key")
+        forum.outcome = "quiet"
+        forum.write_result()
+        forum.save()
+        for name in ("RESULT.md", "forum.json", "forum.log", "board.jsonl", "transcript.md"):
+            self.assertNotIn(secret, (forum.run_dir / name).read_text(encoding="utf-8"), name)
+        self.assertNotIn(secret, " ".join(forum.members["a"].notices))
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("sk-api-key", result)
+        self.assertIn(str(forum.run_dir / "outbox" / "a" / "w001.md"), result)
+        # The outbox keeps the value for the moderator to check; nothing deletes it.
+        self.assertIn(secret, (forum.run_dir / "outbox" / "a" / "w001.md").read_text(encoding="utf-8"))
+
+    def test_result_lists_agreements_disputes_and_facts(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "unverified", "body": "F1"})
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})
+        self._take(forum, "c", {"TO": "a", "KIND": "agree", "IN_REPLY_TO": "1", "body": "ok"})
+        forum.outcome = "quiet"
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("#1（a） [fact] F1 ← 同意: c", result)
+        self.assertIn("#1（a） に #2（b） が反論（未解決）", result)
+        self.assertIn("F1（未確認） ※異論: #2", result)
+        self.assertIn("空欄。進行役が書く", result)
+        self.assertIn("進行役が書く", (forum.run_dir / "draft.md").read_text(encoding="utf-8"))
+
+    # -- the loop ----------------------------------------------------------
+    def test_full_forum_round_zero_then_addressed_discussion(self) -> None:
+        def a(note, nonce):
+            if self._opening(note):
+                return forum_reply(nonce, {"TO": "*", "KIND": "open", "body": "A の意見"})
+            if "b → * [answer" in note:
+                return forum_reply(nonce, {"KIND": "close", "body": ""})
+            if "a → b [question" not in note:
+                return forum_reply(nonce, {"TO": "b", "KIND": "question", "body": "根拠は？"})
+            return forum_reply(nonce, {"KIND": "pass", "body": ""})
+
+        def b(note, nonce):
+            if self._opening(note):
+                return forum_reply(nonce, {"TO": "*", "KIND": "open", "body": "B の意見"})
+            found = re.search(r"#(\d+) a → b \[question", note)
+            if found and "まだ答えのない質問\n\n- #" in note:
+                # Answered to everyone, so c is woken to read it too.
+                return forum_reply(nonce, {"TO": "*", "KIND": "answer", "IN_REPLY_TO": found.group(1), "body": "第32条"})
+            return forum_reply(nonce, {"KIND": "pass", "body": ""})
+
+        def c(note, nonce):
+            if self._opening(note):
+                # Round 0: no other opinion is shown.
+                assert "posts/" not in note, note
+                return forum_reply(nonce, {"TO": "*", "KIND": "open", "body": "C の意見"})
+            found = re.search(r"#(\d+) b → \* \[answer", note)
+            if found:
+                return forum_reply(nonce, {"TO": "b", "KIND": "agree", "IN_REPLY_TO": found.group(1), "body": "同意"},
+                                   {"KIND": "close", "body": ""})
+            return forum_reply(nonce, {"KIND": "pass", "body": ""})
+
+        members = self._members("a", "b", "c")
+        forum, outcome, prompts, notify = self._run(members, {"a": a, "b": b, "c": c})
+        self.assertIn(outcome, {"quiet", "all-closed"})
+        # Only roster panes, never with auto-yes, always with the forum stop flag.
+        self.assertTrue({p["pane"] for p in prompts} <= {"w1:p1", "w1:p2", "w1:p3"})
+        self.assertTrue(all(p["auto_yes"] is False and p["stop"] is turns._FORUM_STOP for p in prompts))
+        self.assertEqual(sorted(p["pane"] for p in prompts[:3]), ["w1:p1", "w1:p2", "w1:p3"])
+        kinds = [p.kind for p in forum.posts]
+        self.assertEqual(sorted(kinds[:3]), ["open", "open", "open"])
+        for kind in ("question", "answer", "agree"):
+            self.assertIn(kind, kinds)
+        self.assertEqual([p.seq for p in forum.posts], list(range(1, len(forum.posts) + 1)))
+        data = json.loads((forum.run_dir / "forum.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["outcome"], outcome)
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("← 同意: c", result)
+        self.assertIn("## 未回答の質問\n\n（なし）", result)
+        # A delivery names posts by path; it never pastes another member's text.
+        self.assertFalse(any("第32条" in p["text"] for p in prompts))
+
+    def test_busy_member_is_never_prompted_and_others_go_on(self) -> None:
+        def opener(note, nonce):
+            if self._opening(note):
+                return forum_reply(nonce, {"TO": "*", "KIND": "open", "body": "意見"})
+            return forum_reply(nonce, {"KIND": "pass", "body": ""})
+
+        members = self._members("a", "b", "c")
+        forum, outcome, prompts, _ = self._run(
+            members, {"a": opener, "b": opener, "c": opener},
+            statuses=lambda pane: "working" if pane == "w1:p2" else "idle",
+            idle_wait_ms=20,
+        )
+        self.assertNotIn("w1:p2", {p["pane"] for p in prompts})
+        self.assertEqual(forum.members["b"].state, "absent")
+        self.assertEqual(forum.members["b"].stalls, 2)
+        self.assertEqual(forum.members["b"].wakes, 0)
+        self.assertEqual(outcome, "quiet")
+        self.assertTrue(forum.members["a"].opened and forum.members["c"].opened)
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("- b: なし", result)
+
+    def test_blocked_member_is_reported_by_name_only(self) -> None:
+        members = self._members("a", "b")
+        forum, outcome, prompts, notify = self._run(
+            members, {"a": lambda n, x: forum_reply(x, {"KIND": "pass", "body": ""}),
+                      "b": lambda n, x: forum_reply(x, {"KIND": "pass", "body": ""})},
+            statuses=lambda pane: "blocked" if pane == "w1:p2" else "idle",
+            idle_wait_ms=20,
+        )
+        titles = [c.args[1] for c in notify.call_args_list]
+        self.assertIn("協議: pane-2 が確認待ち", titles)
+        self.assertTrue(all(c.args[2] is None for c in notify.call_args_list if "確認待ち" in c.args[1]))
+
+    def test_silent_member_gets_one_reminder_per_wake_then_absent(self) -> None:
+        members = self._members("a", "b")
+        forum, outcome, prompts, _ = self._run(
+            members,
+            {"a": lambda n, x: forum_reply(x, {"KIND": "pass", "body": ""}), "b": lambda n, x: None},
+        )
+        to_b = [p["text"] for p in prompts if p["pane"] == "w1:p2"]
+        self.assertEqual(len(to_b), 4)  # (wake + reminder) × 2 stalls
+        self.assertEqual(sum("reminder" in t for t in to_b), 2)
+        self.assertEqual(forum.members["b"].state, "absent")
+        self.assertEqual(forum.members["b"].wakes, 4)
+
+    def test_wake_limit_is_never_exceeded(self) -> None:
+        members = self._members("a", "b", "c", c={"max_wakes": 1})
+
+        def chatty(note, nonce):
+            if self._opening(note):
+                return forum_reply(nonce, {"TO": "*", "KIND": "open", "body": "意見"})
+            return forum_reply(nonce, {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "また"})
+
+        forum, outcome, prompts, _ = self._run(members, {"a": chatty, "b": chatty, "c": chatty})
+        self.assertEqual(sum(p["pane"] == "w1:p3" for p in prompts), 1)
+        for m in forum.members.values():
+            self.assertLessEqual(m.wakes, m.max_wakes)
+            self.assertLessEqual(m.star_posts, forum.star_per_member)
+
+    def test_stop_ends_waits_and_stops_delivery(self) -> None:
+        def stopper(note, nonce):
+            turns._FORUM_STOP.set()
+            return forum_reply(nonce, {"TO": "*", "KIND": "open", "body": "意見"})
+
+        members = self._members("a", "b")
+        forum, outcome, prompts, _ = self._run(members, {"a": stopper, "b": stopper})
+        self.assertEqual(outcome, "stopped")
+        self.assertLessEqual(len(prompts), 2)
+        self.assertTrue((forum.run_dir / "RESULT.md").exists())
+
+    def test_time_limit_ends_the_forum(self) -> None:
+        members = self._members("a", "b")
+        forum, outcome, prompts, _ = self._run(
+            members, {"a": lambda n, x: None, "b": lambda n, x: None},
+            statuses=lambda pane: "working", minutes=0.0005,
+        )
+        self.assertEqual(outcome, "time")
+        self.assertEqual(prompts, [])
+
+    # -- prompt_and_wait options -------------------------------------------
+    def test_prompt_and_wait_forum_options(self) -> None:
+        stop = __import__("threading").Event()
+        stop.set()
+        with mock.patch.object(turns, "herdr_json") as hj, \
+                mock.patch.object(turns, "agent_status", return_value="idle"):
+            with self.assertRaises(turns.HubStopRequested):
+                turns.prompt_and_wait("h", "a", "x", timeout_ms=1000, stop_event=stop)
+        hj.assert_not_called()
+        self.assertFalse(turns._HUB_STOP.is_set())
+        # A busy target past busy_timeout_ms: nothing is sent; blocked is reported once.
+        seen = []
+        with mock.patch.object(turns, "herdr_json") as hj, \
+                mock.patch.object(turns, "agent_status", return_value="blocked"), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(turns.TargetBusyTimeout):
+                turns.prompt_and_wait("h", "a", "x", timeout_ms=60_000, busy_timeout_ms=0,
+                                      poll_seconds=0, on_blocked=lambda: seen.append(1))
+        hj.assert_not_called()
+        self.assertEqual(seen, [1])
+        # auto_yes=False never answers a permission dialog after the submit.
+        statuses = iter(["idle", "idle", "blocked", "idle"])
+        with mock.patch.object(turns, "prepare_agent"), mock.patch.object(turns, "herdr_json"), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda *a, **k: next(statuses)), \
+                mock.patch.object(turns, "try_auto_yes_for_target") as yes, \
+                mock.patch.object(turns.time, "sleep"):
+            turns.prompt_and_wait("h", "a", "x", timeout_ms=5000, poll_seconds=0, auto_yes=False)
+        yes.assert_not_called()
+
+    # -- registry, CLI -------------------------------------------------------
+    def _alive(self, *pids):
+        alive = set(pids)
+        return mock.patch.object(turns, "_pid_runs_turns_runner", side_effect=lambda pid: pid in alive)
+
+    def test_forum_dialog_team_and_hub_exclude_each_other(self) -> None:
+        turns._register_runner("forums", ["w1:p2", "w1:p9"], {"pid": 55})
+        with self._alive(55):
+            with self.assertRaisesRegex(RuntimeError, "running forum"):
+                turns.check_dialog_panes_free([("w1:p2", "rev")])
+            with self.assertRaisesRegex(RuntimeError, "already taking part in a forum"):
+                turns.check_forum_panes_free([("w1:p9", "mod")])
+            os.environ["HERDR_PANE_ID"] = "w1:p2"
+            with tempfile.TemporaryDirectory() as notes:
+                with self.assertRaisesRegex(RuntimeError, "running forum"):
+                    turns.write_hub_pid(Path(notes), leader="boss")
+        turns.register_dialog(["w1:p3"], {"pid": 66})
+        with self._alive(66):
+            with self.assertRaisesRegex(RuntimeError, "dialog"):
+                turns.check_forum_panes_free([("w1:p3", "x")])
+
+    def test_stop_signals_live_forum_and_cleans_stale(self) -> None:
+        turns._register_runner("forums", ["w1:p1", "w1:p2"], {"pid": 4242, "panes": ["w1:p1", "w1:p2"]})
+        os.environ["HERDR_PANE_ID"] = "w1:p2"
+        with self._alive(4242), mock.patch.object(turns.os, "kill") as kill, \
+                mock.patch.object(turns, "notify_herdr"):
+            self.assertEqual(turns.run_turn_forum(herdr="h", opts={"action": "stop"}), 0)
+        kill.assert_called_once_with(4242, turns.signal.SIGTERM)
+        with self._alive(), mock.patch.object(turns.os, "kill") as kill, \
+                mock.patch.object(turns, "notify_herdr"):
+            self.assertEqual(turns.run_turn_forum_stop(herdr="h"), 1)
+        kill.assert_not_called()
+        self.assertFalse(turns.forum_registry_path("w1:p1").exists())
+
+    def _cli(self, argv, panes, agents):
+        def fake(herdr, args, env=None):
+            if args[:2] == ["pane", "list"]:
+                return {"result": {"panes": panes}}
+            if args[:2] == ["agent", "list"]:
+                return {"result": {"agents": agents}}
+            raise AssertionError(args)
+
+        out = io.StringIO()
+        with mock.patch.object(turns, "herdr_json", side_effect=fake), \
+                mock.patch.object(turns, "notify_herdr") as notify, \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = turns.main(argv)
+        return code, out.getvalue(), notify
+
+    def test_dry_run_fixes_pane_ids_and_refuses_moderator(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}"} for i in range(1, 5)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        base = ["turn-forum", "--topic", "t", "--dry-run", "--run-dir", str(Path(self._tmp.name) / "r")]
+        code, out, _ = self._cli(base + ["--member", "pane-2=law:posts=3", "--member", "pane-3=ops"], panes, agents)
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual([(m["pane"], m["max_posts"], m["max_wakes"]) for m in data["members"]],
+                         [("w1:p2", 3, 6), ("w1:p3", 8, 12)])
+        code, _, notify = self._cli(base + ["--member", "pane-1=law", "--member", "pane-3=ops"], panes, agents)
+        self.assertEqual(code, 2)
+        self.assertIn("moderator", notify.call_args.args[2])
+        code, _, _ = self._cli(base + ["--member", "pane-2=law", "--member", "pane-4=ops"], panes, agents)
+        self.assertEqual(code, 2)  # pane-4 has no agent
+        code, _, _ = self._cli(base + ["--member", "pane-2=law", "--member", "pane-9=ops"], panes, agents)
+        self.assertEqual(code, 2)  # not a pane
+
+    def test_daemon_child_gets_fixed_pane_ids_and_limits(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}"} for i in range(1, 4)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        run_dir = Path(self._tmp.name) / "r"
+        argv = ["turn-forum", "start", "--member", "pane-2=law:posts=3", "--member", "pane-3=ops",
+                "--role", "law=法務", "--topic", "t", "--minutes", "5", "--run-dir", str(run_dir)]
+        with mock.patch.object(turns.subprocess, "Popen") as popen:
+            popen.return_value.pid = 99
+            code, out, _ = self._cli(argv, panes, agents)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["pid"], 99)
+        child = popen.call_args.args[0]
+        self.assertIn("--foreground", child)
+        self.assertIn("--member=w1:p2=law:posts=3:wakes=6", child)
+        self.assertIn("--member=w1:p3=ops:posts=8:wakes=12", child)
+        self.assertIn("--role=law=法務", child)
+        self.assertIn("--minutes=5.0", child)
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        reparsed = turns.extract_turn_forum_argv(child[2:])
+        self.assertEqual(reparsed["member"], ["w1:p2=law:posts=3:wakes=6", "w1:p3=ops:posts=8:wakes=12"])
+
+    def test_gitignore_hint(self) -> None:
+        import shutil as _shutil
+        import subprocess as _sp
+
+        if _shutil.which("git") is None:
+            self.skipTest("git not installed")
+        repo = Path(self._tmp.name) / "repo"
+        repo.mkdir()
+        self.assertFalse(turns.forum_gitignore_hint(repo))  # not a work tree
+        _sp.run(["git", "init", "-q", str(repo)], check=True)
+        self.assertTrue(turns.forum_gitignore_hint(repo))
+        (repo / ".gitignore").write_text("forum-notes/\n", encoding="utf-8")
+        self.assertFalse(turns.forum_gitignore_hint(repo))
