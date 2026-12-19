@@ -5509,6 +5509,37 @@ def interrupt_agent_if_busy(
         time.sleep(poll_seconds)
 
 
+def wait_target_not_busy(
+    herdr: str,
+    target: str,
+    *,
+    timeout_ms: int,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    env: dict[str, str | None] | None = None,
+) -> str:
+    """Wait until *target* is not ``working``/``blocked``; return its status.
+
+    Raises ``TimeoutError`` (without touching the target) when it stays busy
+    for *timeout_ms*, and ``HubStopRequested`` when a hub stop arrives.
+    """
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while True:
+        if _HUB_STOP.is_set():
+            raise HubStopRequested(f"stop requested before prompting {target}")
+        try:
+            status = agent_status(herdr, target, env=env)
+        except RuntimeError:
+            status = None
+        if status not in {"working", "blocked"}:
+            return str(status or "unknown")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"{target} stayed {status} for {timeout_ms} ms; not prompted "
+                "(sending now would interrupt another turn or a permission dialog)"
+            )
+        time.sleep(poll_seconds)
+
+
 def prompt_and_wait(
     herdr: str,
     target: str,
@@ -5521,7 +5552,17 @@ def prompt_and_wait(
     """Submit without --wait, then poll until working settles to idle/done.
 
     Avoids agent_prompt_stalled from --wait's short activity window.
+
+    The target must not be busy when the prompt is submitted: text sent to a
+    ``working`` agent is queued behind an unrelated turn (whose end would be
+    mistaken for this reply), and text sent to a ``blocked`` agent lands in
+    its permission dialog. So first wait up to *timeout_ms* for the target
+    to leave ``working``/``blocked``; if it never does, raise without
+    prompting.
     """
+    wait_target_not_busy(
+        herdr, target, timeout_ms=timeout_ms, poll_seconds=poll_seconds, env=env
+    )
     with _AGENT_SUBMIT_LOCK:
         if _HUB_STOP.is_set():
             raise HubStopRequested(f"stop requested before prompting {target}")
