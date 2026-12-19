@@ -6053,6 +6053,11 @@ def forum_reply(nonce: str, *blocks: dict[str, str], end: bool = True) -> str:
 
 
 class TurnForumTests(unittest.TestCase):
+
+    def test_topic_title_is_first_line_without_heading_marks(self) -> None:
+        self.assertEqual(turns.forum_topic_title("\n# 議題：改良\n\n本文"), "議題：改良")
+        self.assertEqual(turns.forum_topic_title("x" * 200, limit=10), "x" * 9 + "…")
+        self.assertEqual(turns.forum_topic_title(""), "")
     def setUp(self) -> None:
         turns._FORUM_STOP.clear()
         self.addCleanup(turns._FORUM_STOP.clear)
@@ -6328,6 +6333,7 @@ class TurnForumTests(unittest.TestCase):
 
     def test_post_star_and_total_limits(self) -> None:
         forum = self._discussion("a", "b", "c", a={"max_posts": 1})
+        forum.star_per_member = 3
         fact = {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"}
         self.assertEqual(self._take(forum, "a", fact), 1)
         self.assertEqual(self._take(forum, "a", fact, {"KIND": "pass", "body": ""}, wake="w002"), 1)

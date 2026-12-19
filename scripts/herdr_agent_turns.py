@@ -10362,7 +10362,7 @@ FORUM_DEFAULT_MINUTES = 45.0
 FORUM_DEFAULT_IDLE_WAIT_MIN = 10.0
 FORUM_DEFAULT_TIMEOUT_MIN = 15.0
 FORUM_DEFAULT_MAX_CHARS = 8000
-FORUM_DEFAULT_STAR_PER_MEMBER = 3
+FORUM_DEFAULT_STAR_PER_MEMBER = 5
 FORUM_ACCEPT_PER_WAKE = 3
 FORUM_MAX_CONSECUTIVE_WAKES = 2
 FORUM_MAX_CONSECUTIVE_QUESTIONS = 3
@@ -10518,6 +10518,15 @@ def forum_schedule(slots: Iterable[ForumSlot], *, last_woken: str, streak: int) 
     if streak >= FORUM_MAX_CONSECUTIVE_WAKES and len(ready) > 1:
         ready = [s for s in ready if s.name != last_woken]
     return [s.name for s in ready]
+
+
+def forum_topic_title(topic: str, limit: int = 120) -> str:
+    """First non-empty line of *topic* without Markdown heading marks."""
+    for line in topic.splitlines():
+        line = line.strip().lstrip("#").strip()
+        if line:
+            return line if len(line) <= limit else line[: limit - 1] + "…"
+    return ""
 
 
 def forum_secret_match(text: str) -> str | None:
@@ -10801,7 +10810,7 @@ class ForumRun:
             for m in self.members.values()
         )
         (self.run_dir / "transcript.md").write_text(
-            f"# 協議の記録\n\n- 議題: {self.topic}\n- 開始: {self.started}\n\n## 参加者\n\n{roster}\n\n",
+            f"# 協議の記録\n\n- 議題: {forum_topic_title(self.topic)}\n- 開始: {self.started}\n\n## 議題の全文\n\n{self.topic.strip()}\n\n## 参加者\n\n{roster}\n\n",
             encoding="utf-8",
         )
         self.save()
@@ -11539,7 +11548,7 @@ class ForumRun:
         lines = [
             "# 協議の結果（進行役向け）",
             "",
-            f"- 議題: {self.topic}",
+            f"- 議題: {forum_topic_title(self.topic)}",
             f"- 終了理由: {FORUM_OUTCOME_TITLES.get(self.outcome, self.outcome)}（{self.outcome}）",
             f"- 開始: {self.started} / 終了: {self.finished}",
             f"- 全体の発言: {self.counted_total()}/{self.total_posts}（掲示板の投稿 {len(self.posts)} 件）",
@@ -11613,7 +11622,7 @@ class ForumRun:
         draft = self.run_dir / "draft.md"
         if not draft.exists():
             draft.write_text(
-                f"# 結論の草案\n\n議題: {self.topic}\n\n（空欄：進行役が書く。根拠は RESULT.md の投稿番号を参照）\n",
+                f"# 結論の草案\n\n議題: {forum_topic_title(self.topic)}\n\n（空欄：進行役が書く。根拠は RESULT.md の投稿番号を参照）\n",
                 encoding="utf-8",
             )
 

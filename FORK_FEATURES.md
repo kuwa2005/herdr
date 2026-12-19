@@ -481,7 +481,7 @@ REPLY_END
 | 1 人の発言数 | 8 | `--posts-per-member` / `--member …:posts=N` |
 | 全体の発言数 | 40 | `--max-posts` |
 | 1 人の起床回数（催促も 1 回） | 12（posts を下げた人は posts×2） | `--wakes-per-member` / `--member …:wakes=N` |
-| 1 人の全員宛て（*）投稿（独立意見の open は数えない） | 3 | `--star-per-member` |
+| 1 人の全員宛て（*）投稿（独立意見の open は数えない） | 5 | `--star-per-member` |
 | 全体時間 | 45 分 | `--minutes` |
 | 空くまで待つ上限（1 回） | 10 分 | `--idle-wait-min` |
 | 1 回の作業の待ち上限 | 15 分 | `--timeout-min` |
