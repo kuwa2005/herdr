@@ -10374,6 +10374,7 @@ FORUM_COUNTED_KINDS = frozenset({"open", "question", "answer", "rebuttal", "agre
 FORUM_REPLY_KINDS = frozenset({"answer", "rebuttal", "agree"})
 FORUM_ANSWER_KINDS = frozenset({"answer", "rebuttal", "agree", "fact"})
 FORUM_BROADCAST = "*"
+FORUM_POST_START = "=== POST"
 FORUM_POST_END = "POST_END"
 FORUM_REPLY_END = "REPLY_END"
 FORUM_NOTES_DIRNAME = "forum-notes"
@@ -10527,14 +10528,55 @@ def forum_secret_match(text: str) -> str | None:
     return None
 
 
+def _parse_forum_block(lines: list[str]) -> dict[str, Any]:
+    """One block (the lines after a ``=== POST`` line) → headers/body/error."""
+    raw = "\n".join(lines)
+    while lines and not lines[-1].strip():
+        lines = lines[:-1]
+    headers: dict[str, str] = {}
+    error = ""
+    i = 0
+    while i < len(lines) and lines[i].strip() not in {"---", FORUM_POST_END}:
+        key, sep, value = lines[i].strip().partition(":")
+        if sep and key.strip():
+            headers[key.strip().upper()] = value.strip()
+        elif lines[i].strip() and not error:
+            error = f"見出しの行を読めません（{_truncate_chars(lines[i].strip(), 40)}）"
+        i += 1
+    body: list[str] = []
+    if i < len(lines) and lines[i].strip() == "---":
+        i += 1
+        while i < len(lines) and lines[i].strip() != FORUM_POST_END:
+            body.append(lines[i])
+            i += 1
+    elif not error:
+        error = "--- の行がありません"
+    if not error:
+        if i >= len(lines):
+            error = (
+                f"{FORUM_POST_END} がありません（次の {FORUM_POST_START} までに閉じていません）"
+            )
+        elif i != len(lines) - 1:
+            # Text after POST_END inside one block: a POST_END line in the
+            # body, or a missing ``=== POST`` that merged two posts.
+            error = (
+                f"{FORUM_POST_END} の後に行があります（本文に {FORUM_POST_END} だけの行があるか、"
+                f"次の投稿の前の {FORUM_POST_START} が抜けています）"
+            )
+    return {"headers": headers, "body": "\n".join(body).strip(), "error": error, "raw": raw}
+
+
 def parse_forum_reply(text: str | None, nonce: str) -> tuple[str, list[dict[str, Any]]]:
     """``(status, blocks)``; status is ok / missing / mismatch / incomplete.
 
     The first non-empty line must equal *nonce* and the last must be
     ``REPLY_END``; otherwise nothing in the file is accepted (it may still
-    be being written). Each block is header lines (``KEY: value``), a
-    ``---`` line, the body, and ``POST_END``. A malformed block carries an
-    ``error`` and does not spoil the other blocks.
+    be being written). Every block starts with a ``=== POST`` line, then
+    header lines (``KEY: value``), a ``---`` line, the body, and a closing
+    ``POST_END`` that must be the block's last line. The start lines make a
+    missing ``POST_END`` or a ``POST_END`` inside a body detectable: such a
+    block carries an ``error`` (and is rejected) instead of merging with, or
+    being cut off from, its neighbour. Errors do not spoil other blocks.
     """
     if text is None or not text.strip():
         return "missing", []
@@ -10544,36 +10586,29 @@ def parse_forum_reply(text: str | None, nonce: str) -> tuple[str, list[dict[str,
     if len(lines) < 2 or lines[-1].strip() != FORUM_REPLY_END:
         return "incomplete", []
     blocks: list[dict[str, Any]] = []
-    end = len(lines) - 1
-    i = 1
-    while i < end:
-        if not lines[i].strip():
-            i += 1
-            continue
-        start = i
-        headers: dict[str, str] = {}
-        error = ""
-        while i < end and lines[i].strip() not in {"---", FORUM_POST_END}:
-            key, sep, value = lines[i].strip().partition(":")
-            if sep and key.strip():
-                headers[key.strip().upper()] = value.strip()
-            elif not error:
-                error = f"見出しの行を読めません（{_truncate_chars(lines[i].strip(), 40)}）"
-            i += 1
-        body: list[str] = []
-        if i < end and lines[i].strip() == "---":
-            i += 1
-            while i < end and lines[i].strip() != FORUM_POST_END:
-                body.append(lines[i])
-                i += 1
-        elif not error:
-            error = "--- の行がありません"
-        if i >= end and not error:
-            error = f"{FORUM_POST_END} がありません"
-        raw = "\n".join(lines[start : min(i + 1, end)])
-        i += 1
-        blocks.append(
-            {"headers": headers, "body": "\n".join(body).strip(), "error": error, "raw": raw}
+    stray: list[str] = []
+    current: list[str] | None = None
+    for line in lines[1:-1]:
+        if line.strip() == FORUM_POST_START:
+            if current is not None:
+                blocks.append(_parse_forum_block(current))
+            current = []
+        elif current is None:
+            if line.strip():
+                stray.append(line)
+        else:
+            current.append(line)
+    if current is not None:
+        blocks.append(_parse_forum_block(current))
+    if stray:
+        blocks.insert(
+            0,
+            {
+                "headers": {},
+                "body": "",
+                "error": f"最初の {FORUM_POST_START} より前に書かれた行があります",
+                "raw": "\n".join(stray),
+            },
         )
     return "ok", blocks
 
@@ -10678,7 +10713,7 @@ def forum_reminder_prompt(*, name: str, wake: str, outbox: Path, nonce: str, rea
     return (
         f"[turn-forum reminder wake={wake} to={name} outbox={outbox} nonce={nonce}]\n"
         f"返信がファイル {outbox} で受理できる形になっていません（{reason}）。"
-        f"1 行目に {nonce}、最後の行に {FORUM_REPLY_END} を書き、各投稿を {FORUM_POST_END} で閉じて、"
+        f"1 行目に {nonce}、最後の行に {FORUM_REPLY_END} を書き、各投稿を {FORUM_POST_START} の行で始めて {FORUM_POST_END} で閉じて、"
         "そのファイルに書き直してください。画面に書いた内容は届きません。\n"
         f"注意: {FORUM_SAFETY_NOTE}"
     )
@@ -10880,8 +10915,6 @@ class ForumRun:
             return "ペインかエージェントがいない"
         if member.wakes >= member.max_wakes:
             return "起床回数の上限に達している"
-        if member.posts >= member.max_posts:
-            return "発言数の上限に達している"
         return ""
 
     def slot(self, name: str, idle: bool) -> ForumSlot:
@@ -11013,13 +11046,24 @@ class ForumRun:
             return "本文がありません", None, {}
         if len(body) > self.max_chars:
             return f"本文が {self.max_chars} 文字を超えています", None, {}
+        over_limit = False
         if kind in FORUM_COUNTED_KINDS:
             if member.posts >= member.max_posts:
-                return (
-                    f"あなたの発言数の上限（{member.max_posts}）に達しています。以後は pass と close だけ受理します",
-                    None,
-                    {},
+                target = self.posts[reply_to - 1] if reply_to else None
+                # A member out of posts may still answer a question put to it.
+                over_limit = (
+                    kind == "answer"
+                    and target is not None
+                    and target.kind == "question"
+                    and target.to == member.name
                 )
+                if not over_limit:
+                    return (
+                        f"あなたの発言数の上限（{member.max_posts}）に達しています。"
+                        "以後は pass・close と、あなた宛ての質問への answer だけ受理します",
+                        None,
+                        {},
+                    )
             if self.counted_total() >= self.total_posts:
                 return "全体の発言数の上限に達しています", None, {}
             if to == FORUM_BROADCAST and member.star_posts >= self.star_per_member:
@@ -11036,7 +11080,10 @@ class ForumRun:
                     item == ("question", to) for item in tail
                 ):
                     return f"同じ相手への質問は {FORUM_MAX_CONSECUTIVE_QUESTIONS} 回続けてまでです", None, {}
-        return "", None, {"kind": kind, "to": to, "reply_to": reply_to, "source": source, "body": body}
+        return "", None, {
+            "kind": kind, "to": to, "reply_to": reply_to, "source": source, "body": body,
+            "over_limit": over_limit,
+        }
 
     def accept(self, member: ForumMember, fields: dict[str, Any], wake: str) -> ForumPost:
         post = ForumPost(
@@ -11068,12 +11115,16 @@ class ForumRun:
             "reply_to": post.reply_to, "source": post.source, "wake": wake, "ts": post.ts,
             "path": f"posts/{post.seq:04d}.md", "body": post.body,
         }
+        if fields.get("over_limit"):
+            record["over_member_limit"] = True
         with (self.run_dir / "board.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         with (self.run_dir / "transcript.md").open("a", encoding="utf-8") as fh:
             fh.write("#" + text + "\n")
         if post.kind in FORUM_COUNTED_KINDS:
-            member.posts += 1
+            # Over-limit answers count toward the total, not the member's posts.
+            if not fields.get("over_limit"):
+                member.posts += 1
             member.recent.append((post.kind, post.to))
             if post.to == FORUM_BROADCAST:
                 member.star_posts += 1
@@ -11193,6 +11244,7 @@ class ForumRun:
             "",
             "```",
             nonce,
+            FORUM_POST_START,
             f"FROM: {member.name}",
             "TO: <参加者の名前 か *>",
             "KIND: <" + "|".join(FORUM_KINDS) + ">",
@@ -11201,13 +11253,15 @@ class ForumRun:
             "---",
             "本文",
             FORUM_POST_END,
-            "（続けて書くときは、ここに次の投稿。1 回で受理するのは "
+            "（続けて書くときは、ここに次の投稿を " + FORUM_POST_START + " の行から。1 回で受理するのは "
             f"{FORUM_ACCEPT_PER_WAKE} 通まで）",
             FORUM_REPLY_END,
             "```",
             "",
             f"- 1 行目は {nonce} だけ。最後の行に {FORUM_REPLY_END} が無いと、どの投稿も受理されません。",
-            f"- 投稿ごとに {FORUM_POST_END} で閉じる。IN_REPLY_TO・SOURCE は要らない種類では省く。",
+            f"- 投稿ごとに {FORUM_POST_START} の行で始め、{FORUM_POST_END} の行で閉じる。"
+            f"本文に {FORUM_POST_END} だけの行を書かない（その投稿は受理されません）。"
+            "IN_REPLY_TO・SOURCE は要らない種類では省く。",
             "- KIND の意味: open=最初の意見、question=質問、answer=回答、rebuttal=反論、agree=同意、"
             "fact=事実の提示（出典必須）、pass=今は言うことがない、close=自分の側の議論は足りた。",
             "- 相手の主張に根拠なく合わせない。立場を変えるときは、何（投稿番号・出典）を根拠に変えたかを本文に書く。",

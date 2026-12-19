@@ -6044,6 +6044,7 @@ def forum_reply(nonce: str, *blocks: dict[str, str], end: bool = True) -> str:
     """A member's outbox file: nonce, blocks (headers + body), REPLY_END."""
     lines = [nonce]
     for block in blocks:
+        lines.append(turns.FORUM_POST_START)
         lines += [f"{key}: {value}" for key, value in block.items() if key != "body"]
         lines += ["---", block.get("body", "本文"), turns.FORUM_POST_END]
     if end:
@@ -6135,12 +6136,43 @@ class TurnForumTests(unittest.TestCase):
         self.assertEqual([b["headers"]["KIND"] for b in blocks], ["question", "pass"])
         self.assertEqual(blocks[0]["body"], "line1\n---\nline3")
         self.assertEqual(blocks[0]["error"], "")
-        broken = "n\nTO b\n---\nx\nPOST_END\nTO: *\nKIND: pass\n---\nPOST_END\nREPLY_END\n"
+        broken = "n\n=== POST\nTO b\n---\nx\nPOST_END\n=== POST\nTO: *\nKIND: pass\n---\nPOST_END\nREPLY_END\n"
         status, blocks = turns.parse_forum_reply(broken, "n")
         self.assertIn("見出しの行を読めません", blocks[0]["error"])
         self.assertEqual(blocks[1]["error"], "")
-        unclosed = "n\nTO: *\nKIND: open\n---\nbody\nREPLY_END\n"
-        self.assertIn("POST_END", turns.parse_forum_reply(unclosed, "n")[1][0]["error"])
+        unclosed = "n\n=== POST\nTO: *\nKIND: open\n---\nbody\nREPLY_END\n"
+        self.assertIn("POST_END がありません", turns.parse_forum_reply(unclosed, "n")[1][0]["error"])
+
+    def test_post_start_lines_catch_merged_and_cut_posts(self) -> None:
+        def parse(*lines):
+            return turns.parse_forum_reply("\n".join(["n", *lines, "REPLY_END"]) + "\n", "n")[1]
+
+        # POST_END missing: the block ends at the next === POST and is rejected
+        # on its own instead of swallowing the next post.
+        blocks = parse("=== POST", "TO: b", "KIND: question", "---", "Q",
+                       "=== POST", "TO: *", "KIND: pass", "---", "POST_END")
+        self.assertIn("POST_END がありません", blocks[0]["error"])
+        self.assertEqual((blocks[1]["error"], blocks[1]["headers"]["KIND"]), ("", "pass"))
+        # A POST_END line inside the body would cut the post: detected.
+        blocks = parse("=== POST", "TO: b", "KIND: question", "---", "前半", "POST_END", "後半", "POST_END")
+        self.assertIn("POST_END の後に行があります", blocks[0]["error"])
+        # A missing === POST would merge two posts: detected.
+        blocks = parse("=== POST", "TO: b", "KIND: question", "---", "Q", "POST_END",
+                       "TO: *", "KIND: pass", "---", "POST_END")
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("=== POST が抜けて", blocks[0]["error"])
+        # Text before the first === POST is rejected; blank lines are fine.
+        blocks = parse("TO: b", "=== POST", "KIND: close", "", "---", "POST_END", "")
+        self.assertIn("より前に書かれた行", blocks[0]["error"])
+        self.assertEqual(blocks[1]["error"], "")
+        # In the forum, only the broken block is rejected.
+        forum = self._discussion("a", "b", "c")
+        text = "\n".join(["n", "=== POST", "TO: b", "KIND: question", "---", "Q",
+                          "=== POST", "TO: c", "KIND: fact", "SOURCE: s", "---", "F", "POST_END", "REPLY_END"])
+        outbox = forum.run_dir / "outbox" / "a" / "w001.md"
+        self.assertEqual(forum.take_reply(forum.members["a"], "w001", *turns.parse_forum_reply(text, "n"), outbox), 1)
+        self.assertEqual([p.kind for p in forum.posts], ["fact"])
+        self.assertIn("POST_END がありません", forum.rejections[0]["reason"])
 
     def test_scheduler_is_pure_and_fair(self) -> None:
         def slot(name, **kw):
@@ -6299,7 +6331,7 @@ class TurnForumTests(unittest.TestCase):
         fact = {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"}
         self.assertEqual(self._take(forum, "a", fact), 1)
         self.assertEqual(self._take(forum, "a", fact, {"KIND": "pass", "body": ""}, wake="w002"), 1)
-        self.assertIn("以後は pass と close だけ", forum.rejections[-1]["reason"])
+        self.assertIn("以後は pass・close と、あなた宛ての質問への answer だけ", forum.rejections[-1]["reason"])
         self.assertEqual(self._take(forum, "b", fact, fact, fact), 3)
         self.assertEqual(self._take(forum, "b", fact, wake="w002"), 0)
         self.assertIn("全員宛て（*）の上限（3）", forum.rejections[-1]["reason"])
@@ -6613,3 +6645,26 @@ class TurnForumTests(unittest.TestCase):
         self.assertTrue(turns.forum_gitignore_hint(repo))
         (repo / ".gitignore").write_text("forum-notes/\n", encoding="utf-8")
         self.assertFalse(turns.forum_gitignore_hint(repo))
+
+    def test_member_out_of_posts_may_still_answer_its_own_questions(self) -> None:
+        forum = self._discussion("a", "b", "c", a={"max_posts": 1, "posts": 1})
+        self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q to a"},
+                   {"TO": "c", "KIND": "question", "body": "Q to c"})
+        # Asking a member that is out of posts is no longer "cannot answer".
+        self.assertEqual(forum.members["b"].notices, [])
+        self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "answer", "IN_REPLY_TO": "1", "body": "A"}), 1)
+        self.assertEqual(forum.members["a"].posts, 1)  # not counted for a ...
+        self.assertEqual(forum.counted_total(), 3)  # ... but counted in the total
+        board = (forum.run_dir / "board.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(json.loads(board[-1])["over_member_limit"])
+        for block in (
+            {"TO": "b", "KIND": "answer", "IN_REPLY_TO": "2", "body": "not mine"},
+            {"TO": "b", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"},
+            {"TO": "b", "KIND": "answer", "IN_REPLY_TO": "3", "body": "answer to an answer"},
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(self._take(forum, "a", block, wake="w002"), 0)
+                self.assertIn("発言数の上限（1）", forum.rejections[-1]["reason"])
+        forum.total_posts = forum.counted_total()
+        self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q2"}, wake="w003")
+        self.assertIn("全体の発言数の上限", forum.rejections[-1]["reason"])
