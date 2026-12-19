@@ -152,7 +152,7 @@ just agent-turns --coder coder --reviewer reviewer --turns 10 \
 
 リーダー 1 人とメンバー最大 3 人で、目的に向かって step を回す進行役です（既定 10 step、再開を含めて最大 20 step）。TUI の右クリック「チームを開始...」で始め、「チームの状況...」で進捗を確認し、ASK や上限で止まったら「チームを再開...」で続けます（状況と再開はローカル接続のみ）。記録は作業フォルダの `team-notes/<日時>/`（`tasks.json`・`status.md`・`team.log`）に残ります。
 
-計画の書式、VERDICT による自動差し戻し、再開の条件は [`FORK_FEATURES.md`](../../FORK_FEATURES.md#チームモードturn-team) を参照してください。
+計画の書式、VERDICT による自動差し戻し、メンバーごとの役割の説明ファイル（`brief_file`）、再開の条件は [`FORK_FEATURES.md`](../../FORK_FEATURES.md#チームモードturn-team) を参照してください。
 
 ## ドキュメント
 
