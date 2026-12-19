@@ -4536,6 +4536,16 @@ class HubStopAndSnapshotTests(unittest.TestCase):
         # Four status checks (three while waiting, one under the lock) come first.
         self.assertEqual(calls[:5], ["status"] * 4 + ["prompt"])
 
+    def test_prompt_and_wait_does_not_send_when_status_is_unreadable(self) -> None:
+        with mock.patch.object(turns, "prepare_agent") as prep, \
+                mock.patch.object(turns, "herdr_json") as hj, \
+                mock.patch.object(turns, "agent_status", side_effect=RuntimeError("no server")), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                turns.prompt_and_wait("herdr", "a", "x", timeout_ms=0, poll_seconds=0)
+        hj.assert_not_called()
+        prep.assert_not_called()
+
     def test_prompt_and_wait_rechecks_under_lock(self) -> None:
         # Idle while waiting, busy again at the locked re-check, then idle.
         statuses = iter(["idle", "working", "idle", "idle", "working", "idle"])

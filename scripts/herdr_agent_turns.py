@@ -5529,12 +5529,13 @@ def wait_target_not_busy(
         try:
             status = agent_status(herdr, target, env=env)
         except RuntimeError:
+            # Unknown is not free: keep waiting rather than risk interrupting.
             status = None
-        if status not in {"working", "blocked"}:
-            return str(status or "unknown")
+        if status is not None and status not in {"working", "blocked"}:
+            return str(status)
         if time.monotonic() >= deadline:
             raise TimeoutError(
-                f"{target} stayed {status} for {timeout_ms} ms; not prompted "
+                f"{target} stayed {status or 'unreadable'} for {timeout_ms} ms; not prompted "
                 "(sending now would interrupt another turn or a permission dialog)"
             )
         time.sleep(poll_seconds)
@@ -5573,7 +5574,7 @@ def prompt_and_wait(
                 status = agent_status(herdr, target, env=env)
             except RuntimeError:
                 status = None
-            if status not in {"working", "blocked"}:
+            if status is not None and status not in {"working", "blocked"}:
                 prepare_agent(herdr, target, env=env)
                 herdr_json(herdr, ["agent", "prompt", target, text], env=env)
                 break
