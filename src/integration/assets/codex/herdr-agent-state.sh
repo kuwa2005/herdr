@@ -18,9 +18,9 @@ case "$action" in
 esac
 
 command -v python3 >/dev/null 2>&1 || exit 0
-# Codex can run hooks in a shared app-server daemon that does not inherit the
-# pane's HERDR_* environment. Without it, the session report finds the pane by
-# asking the local Herdr servers (see find_pane_by_cwd below).
+# Codex can run hooks in a shared app-server daemon that has no HERDR_*
+# environment, or a stale copy from another pane. find_pane below trusts
+# HERDR_PANE_ID only when this hook runs inside that pane's Codex.
 if [ "${HERDR_ENV:-}" != "1" ] || [ -z "${HERDR_SOCKET_PATH:-}" ] || [ -z "${HERDR_PANE_ID:-}" ]; then
   unset HERDR_PANE_ID HERDR_SOCKET_PATH
 fi
@@ -85,17 +85,71 @@ def herdr_request(path, method, params):
     return json.loads(data.decode())
 
 
-def session_cwd():
-    cwd = hook_input.get("cwd")
-    if isinstance(cwd, str) and cwd:
-        return cwd
+SESSION_START_WINDOW_SECONDS = 600
+WORKING_WAIT_SECONDS = 3.0
+
+
+def iso_epoch(value):
+    from datetime import datetime
+
     try:
-        with open(transcript_path, encoding="utf-8") as handle:
-            meta = json.loads(handle.readline())
-        cwd = meta.get("payload", {}).get("cwd")
-        return cwd if isinstance(cwd, str) and cwd else None
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except Exception:
         return None
+
+
+def transcript_meta(path):
+    """``(cwd, start_epoch)`` from a Codex transcript's session_meta line."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.loads(handle.readline()).get("payload", {})
+    except Exception:
+        return None, None
+    cwd = payload.get("cwd")
+    started = payload.get("timestamp")
+    return (
+        cwd if isinstance(cwd, str) and cwd else None,
+        iso_epoch(started) if isinstance(started, str) else None,
+    )
+
+
+def transcript_for(session):
+    home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    found = glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*-{session}.jsonl"))
+    return found[0] if len(found) == 1 else None
+
+
+def proc_stat(pid):
+    """Fields after the command name in /proc/<pid>/stat (Linux only)."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+            return handle.read().rsplit(")", 1)[1].split()
+    except Exception:
+        return None
+
+
+def proc_start_epoch(pid):
+    fields = proc_stat(pid)
+    try:
+        with open("/proc/stat", encoding="utf-8") as handle:
+            boot = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
+        return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return None
+
+
+def ancestor_pids():
+    pids = set()
+    pid = os.getpid()
+    for _ in range(64):
+        fields = proc_stat(pid)
+        if not fields:
+            break
+        pid = int(fields[1])
+        if pid <= 1:
+            break
+        pids.add(pid)
+    return pids
 
 
 def herdr_sockets():
@@ -105,14 +159,80 @@ def herdr_sockets():
         root = os.path.join(base, app)
         paths.append(os.path.join(root, "herdr.sock"))
         paths.extend(sorted(glob.glob(os.path.join(root, "sessions", "*", "herdr.sock"))))
-    return [path for path in paths if os.path.exists(path)]
+    if socket_path:
+        paths.append(socket_path)
+    unique = []
+    for path in paths:
+        if os.path.exists(path) and os.path.realpath(path) not in [os.path.realpath(p) for p in unique]:
+            unique.append(path)
+    return unique
 
 
-def find_pane_by_cwd():
-    # Only report when exactly one Codex pane across the local Herdr servers
-    # runs in the session's directory; anything else could be the wrong pane.
-    cwd = session_cwd()
-    if not cwd:
+def codex_processes(path, pane):
+    info = herdr_request(path, "pane.process_info", {"pane_id": pane})["result"]["process_info"]
+    return [
+        proc for proc in info.get("foreground_processes") or []
+        if proc.get("name") == "codex"
+        or os.path.basename(str((proc.get("argv") or [""])[0])) == "codex"
+    ]
+
+
+def pane_info(path, pane):
+    return herdr_request(path, "pane.get", {"pane_id": pane})["result"]["pane"]
+
+
+def pane_runs_this_hook(path, pane):
+    """The hook runs inside the pane's own Codex (e.g. ``codex --no-daemon``)."""
+    try:
+        ancestors = ancestor_pids()
+        return any(proc.get("pid") in ancestors for proc in codex_processes(path, pane))
+    except Exception:
+        return False
+
+
+def pane_matches_session(path, pane, cwd, started):
+    """Strict match for a hook that does not run inside the pane: fail closed."""
+    try:
+        processes = [
+            proc for proc in codex_processes(path, pane)
+            if isinstance(proc.get("cwd"), str) and os.path.realpath(proc["cwd"]) == cwd
+        ]
+        if not processes:
+            return False
+        if any(agent_session_id in (proc.get("argv") or []) for proc in processes):
+            return True  # `codex resume <this session>` in this pane
+        process_starts = [proc_start_epoch(proc.get("pid")) for proc in processes]
+        if started is None or not any(
+            start is not None and start - 2 <= started <= start + SESSION_START_WINDOW_SECONDS
+            for start in process_starts
+        ):
+            return False
+        info = pane_info(path, pane)
+        current = (info.get("agent_session") or {}).get("value")
+        if current and current != agent_session_id:
+            _, current_started = transcript_meta(transcript_for(current) or "")
+            if current_started is None or current_started >= started:
+                return False  # never replace a newer (or unknown) session
+        deadline = time.monotonic() + WORKING_WAIT_SECONDS
+        while info.get("agent_status") != "working":
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+            info = pane_info(path, pane)
+        return True
+    except Exception:
+        return False
+
+
+def find_pane():
+    """Return ``(socket, pane)`` for this session, or None when unsure."""
+    if pane_id and socket_path and pane_runs_this_hook(socket_path, pane_id):
+        return socket_path, pane_id
+    # A shared daemon may hold no HERDR_* or a stale copy from another pane:
+    # never trust it, match the session against every local Herdr pane.
+    cwd, started = transcript_meta(transcript_path)
+    cwd = cwd or hook_input.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
         return None
     cwd = os.path.realpath(cwd)
     matches = []
@@ -122,19 +242,19 @@ def find_pane_by_cwd():
         except Exception:
             continue
         for pane in panes:
-            pane_cwd = pane.get("foreground_cwd") or pane.get("cwd")
-            if pane.get("agent") == "codex" and isinstance(pane_cwd, str) and os.path.realpath(pane_cwd) == cwd:
-                matches.append((path, pane.get("pane_id")))
-    if len(matches) != 1 or not matches[0][1]:
-        return None
-    return matches[0]
+            if pane.get("agent") == "codex" and pane.get("pane_id") and pane_matches_session(
+                path, pane["pane_id"], cwd, started
+            ):
+                matches.append((path, pane["pane_id"]))
+    return matches[0] if len(matches) == 1 else None
 
 
-if agent_session_id and (not pane_id or not socket_path):
-    found = find_pane_by_cwd()
-    if found is None:
-        raise SystemExit(0)
-    socket_path, pane_id = found
+if not agent_session_id:
+    raise SystemExit(0)
+found = find_pane()
+if found is None:
+    raise SystemExit(0)
+socket_path, pane_id = found
 
 if agent_session_id:
     params = {

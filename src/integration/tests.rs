@@ -1437,17 +1437,63 @@ fn codex_v2_integration_status_is_outdated() {
     let _ = fs::remove_dir_all(base);
 }
 
-/// Run the installed Codex hook the way the shared app-server daemon does:
-/// without the pane's HERDR_* environment. A fake Herdr server answers
-/// `pane.list` with the panes built for the session's work dir and records
-/// every session report.
+/// A pane served by a fake Herdr server in the Codex hook tests.
 #[cfg(unix)]
-fn run_codex_hook_with_work_panes(
-    panes_for: impl Fn(&str) -> Vec<serde_json::Value>,
-) -> Vec<serde_json::Value> {
+#[derive(Clone)]
+struct FakeCodexPane {
+    pane_id: &'static str,
+    agent: &'static str,
+    cwd: String,
+    status: &'static str,
+    session: Option<&'static str>,
+    pid: u32,
+    argv: Vec<String>,
+}
+
+#[cfg(unix)]
+impl FakeCodexPane {
+    fn codex(pane_id: &'static str, cwd: &str, pid: u32) -> Self {
+        Self {
+            pane_id,
+            agent: "codex",
+            cwd: cwd.to_string(),
+            status: "working",
+            session: None,
+            pid,
+            argv: vec!["codex".into()],
+        }
+    }
+}
+
+/// What the Codex hook test sets up around one SessionStart.
+#[cfg(unix)]
+struct CodexHookRun {
+    /// Fake servers by socket path relative to the fake config dir, e.g.
+    /// `herdr/herdr.sock` or `herdr/sessions/x/herdr.sock`.
+    servers: Vec<(&'static str, Vec<FakeCodexPane>)>,
+    /// Seconds from now to the session start written in the transcript.
+    started_offset_secs: i64,
+    /// `(socket, pane)` placed in HERDR_SOCKET_PATH / HERDR_PANE_ID.
+    pane_env: Option<(&'static str, &'static str)>,
+    /// Older sessions that exist on disk, with their start offsets.
+    known_sessions: Vec<(&'static str, i64)>,
+}
+
+#[cfg(unix)]
+fn iso_from_now(offset_secs: i64) -> String {
+    (time::OffsetDateTime::now_utc() + time::Duration::seconds(offset_secs))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+/// Run the installed Codex hook the way a shared app-server daemon does, with
+/// fake Herdr servers, and return the session reports as `(socket, params)`.
+#[cfg(unix)]
+fn run_codex_hook(setup: impl FnOnce(&str) -> CodexHookRun) -> Vec<(String, serde_json::Value)> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     let _lock = integration_env_lock();
@@ -1465,7 +1511,26 @@ fn run_codex_hook_with_work_panes(
 
     let work = base.join("work");
     fs::create_dir_all(&work).unwrap();
-    let panes = serde_json::Value::Array(panes_for(work.to_str().unwrap()));
+    let run = setup(work.to_str().unwrap());
+    let session = "019d-codex-session";
+    let transcript = work.join("rollout.jsonl");
+    let meta = |cwd: &std::path::Path, offset: i64| {
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {"cwd": cwd, "timestamp": iso_from_now(offset)},
+        })
+        .to_string()
+    };
+    fs::write(&transcript, meta(&work, run.started_offset_secs) + "\n").unwrap();
+    let sessions_dir = home.join(".codex/sessions/2026/12/19");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    for (known, offset) in &run.known_sessions {
+        fs::write(
+            sessions_dir.join(format!("rollout-2026-12-19T00-00-00-{known}.jsonl")),
+            meta(&work, *offset) + "\n",
+        )
+        .unwrap();
+    }
 
     // Unix socket paths are short; keep the fake config dir under /tmp.
     let xdg = PathBuf::from(format!(
@@ -1477,16 +1542,18 @@ fn run_codex_hook_with_work_panes(
             .subsec_nanos()
     ));
     let _ = fs::remove_dir_all(&xdg);
-    fs::create_dir_all(xdg.join("herdr")).unwrap();
-    let listener = UnixListener::bind(xdg.join("herdr").join("herdr.sock")).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let reports = Arc::new(Mutex::new(Vec::new()));
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = {
+    let done = Arc::new(AtomicBool::new(false));
+    let mut servers = Vec::new();
+    for (relative, panes) in run.servers {
+        let socket = xdg.join(relative);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let reports = reports.clone();
         let done = done.clone();
-        std::thread::spawn(move || {
-            while !done.load(std::sync::atomic::Ordering::Acquire) {
+        servers.push(std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
                 let Ok((stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
@@ -1495,34 +1562,59 @@ fn run_codex_hook_with_work_panes(
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let result = if request["method"] == "pane.list" {
-                    serde_json::json!({"type": "pane_list", "panes": panes.clone()})
-                } else {
-                    reports.lock().unwrap().push(request["params"].clone());
-                    serde_json::json!({})
+                let target = request["params"]["pane_id"].as_str().unwrap_or_default();
+                let pane = panes.iter().find(|pane| pane.pane_id == target);
+                let result = match request["method"].as_str().unwrap() {
+                    "pane.list" => serde_json::json!({"panes": panes.iter().map(|pane| {
+                        serde_json::json!({"pane_id": pane.pane_id, "agent": pane.agent, "cwd": pane.cwd})
+                    }).collect::<Vec<_>>()}),
+                    "pane.get" => serde_json::json!({"pane": pane.map(|pane| serde_json::json!({
+                        "pane_id": pane.pane_id,
+                        "agent": pane.agent,
+                        "agent_status": pane.status,
+                        "agent_session": pane.session.map(|value| serde_json::json!({"value": value})),
+                    }))}),
+                    "pane.process_info" => serde_json::json!({"process_info": {
+                        "foreground_processes": pane.map(|pane| vec![serde_json::json!({
+                            "name": pane.agent, "pid": pane.pid, "argv": pane.argv, "cwd": pane.cwd,
+                        })]).unwrap_or_default(),
+                    }}),
+                    _ => {
+                        reports
+                            .lock()
+                            .unwrap()
+                            .push((relative.to_string(), request["params"].clone()));
+                        serde_json::json!({})
+                    }
                 };
                 let response = serde_json::json!({"id": request["id"], "result": result});
-                (&stream)
-                    .write_all(format!("{response}\n").as_bytes())
-                    .unwrap();
+                let _ = (&stream).write_all(format!("{response}\n").as_bytes());
             }
-        })
-    };
+        }));
+    }
 
     let payload = serde_json::json!({
         "hook_event_name": "SessionStart",
-        "session_id": "019d-codex-session",
-        "transcript_path": work.join("rollout.jsonl"),
-        "cwd": work,
+        "session_id": session,
+        "transcript_path": transcript,
         "source": "startup",
     });
-    let mut child = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg(&installed.hook_path)
         .arg("session")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg)
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("XDG_CONFIG_HOME", &xdg);
+    if let Some((socket, pane)) = run.pane_env {
+        command
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET_PATH", xdg.join(socket))
+            .env("HERDR_PANE_ID", pane);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1542,48 +1634,255 @@ fn run_codex_hook_with_work_panes(
         String::from_utf8_lossy(&output.stderr)
     );
 
-    done.store(true, std::sync::atomic::Ordering::Release);
-    server.join().unwrap();
+    done.store(true, Ordering::Release);
+    for server in servers {
+        server.join().unwrap();
+    }
     let _ = fs::remove_dir_all(&xdg);
     let _ = fs::remove_dir_all(base);
     let reports = reports.lock().unwrap().clone();
     reports
 }
 
+/// A process that started just now, standing in for the pane's Codex.
 #[cfg(unix)]
-fn codex_pane(pane_id: &str, agent: &str, cwd: &str) -> serde_json::Value {
-    serde_json::json!({"pane_id": pane_id, "agent": agent, "cwd": cwd, "foreground_cwd": cwd})
+fn fresh_process() -> std::process::Child {
+    std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn reported_panes(reports: &[(String, serde_json::Value)]) -> Vec<(String, String)> {
+    reports
+        .iter()
+        .map(|(socket, params)| {
+            assert_eq!(params["source"], "herdr:codex");
+            assert_eq!(params["agent_session_id"], "019d-codex-session");
+            (
+                socket.clone(),
+                params["pane_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
 }
 
 #[cfg(unix)]
 #[test]
-fn codex_session_hook_finds_the_only_codex_pane_in_the_session_cwd_without_pane_env() {
-    let reports = run_codex_hook_with_work_panes(|work| {
-        vec![
-            codex_pane("w1:p1", "claude", work),
-            codex_pane("w1:p2", "codex", work),
-            codex_pane("w1:p3", "codex", "/elsewhere"),
-        ]
+fn codex_daemon_hook_reports_the_only_matching_pane_across_herdr_servers() {
+    let mut codex = fresh_process();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let pid = codex.id();
+    let reports = run_codex_hook(|work| CodexHookRun {
+        servers: vec![
+            (
+                "herdr/herdr.sock",
+                vec![
+                    FakeCodexPane {
+                        agent: "claude",
+                        ..FakeCodexPane::codex("w1:p1", work, pid)
+                    },
+                    FakeCodexPane::codex("w1:p2", "/elsewhere", pid),
+                ],
+            ),
+            (
+                "herdr/sessions/other/herdr.sock",
+                vec![FakeCodexPane::codex("w1:p3", work, pid)],
+            ),
+        ],
+        started_offset_secs: 1,
+        pane_env: None,
+        known_sessions: vec![],
     });
-    assert_eq!(reports.len(), 1, "{reports:?}");
-    assert_eq!(reports[0]["pane_id"], "w1:p2");
-    assert_eq!(reports[0]["source"], "herdr:codex");
-    assert_eq!(reports[0]["agent"], "codex");
-    assert_eq!(reports[0]["agent_session_id"], "019d-codex-session");
+    let _ = codex.kill();
+    let _ = codex.wait();
+    assert_eq!(
+        reported_panes(&reports),
+        vec![("herdr/sessions/other/herdr.sock".into(), "w1:p3".into())]
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn codex_session_hook_without_pane_env_skips_ambiguous_or_missing_panes() {
-    let ambiguous = run_codex_hook_with_work_panes(|work| {
-        vec![
-            codex_pane("w1:p1", "codex", work),
-            codex_pane("w2:p1", "codex", work),
-        ]
+fn codex_daemon_hook_fails_closed_when_unsure() {
+    let mut codex = fresh_process();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let pid = codex.id();
+    let base = |work: &str| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane::codex("w1:p1", work, pid)],
+        )],
+        started_offset_secs: 1,
+        pane_env: None,
+        known_sessions: vec![],
+    };
+    // Two candidate panes on two servers.
+    let two = run_codex_hook(|work| CodexHookRun {
+        servers: vec![
+            (
+                "herdr/herdr.sock",
+                vec![FakeCodexPane::codex("w1:p1", work, pid)],
+            ),
+            (
+                "herdr/sessions/x/herdr.sock",
+                vec![FakeCodexPane::codex("w1:p1", work, pid)],
+            ),
+        ],
+        ..base(work)
     });
-    assert!(ambiguous.is_empty(), "{ambiguous:?}");
-    let none = run_codex_hook_with_work_panes(|_| vec![codex_pane("w1:p1", "codex", "/elsewhere")]);
-    assert!(none.is_empty(), "{none:?}");
+    // The session started before the pane's Codex: another Codex owns it.
+    let before = run_codex_hook(|work| CodexHookRun {
+        started_offset_secs: -3600,
+        ..base(work)
+    });
+    // Long after the pane's Codex started.
+    let late = run_codex_hook(|work| CodexHookRun {
+        started_offset_secs: 3600,
+        ..base(work)
+    });
+    // The pane is idle, so it did not just start this session.
+    let idle = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                status: "idle",
+                ..FakeCodexPane::codex("w1:p1", work, pid)
+            }],
+        )],
+        ..base(work)
+    });
+    // The pane already holds a newer session, or one whose start is unknown.
+    let newer = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                session: Some("019d-newer"),
+                ..FakeCodexPane::codex("w1:p1", work, pid)
+            }],
+        )],
+        known_sessions: vec![("019d-newer", 5)],
+        ..base(work)
+    });
+    let unknown = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                session: Some("019d-unknown"),
+                ..FakeCodexPane::codex("w1:p1", work, pid)
+            }],
+        )],
+        ..base(work)
+    });
+    let _ = codex.kill();
+    let _ = codex.wait();
+    for (label, reports) in [
+        ("two", two),
+        ("before", before),
+        ("late", late),
+        ("idle", idle),
+        ("newer", newer),
+        ("unknown", unknown),
+    ] {
+        assert!(reports.is_empty(), "{label}: {reports:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_daemon_hook_replaces_an_older_session_and_accepts_resume_by_id() {
+    let mut codex = fresh_process();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let pid = codex.id();
+    let older = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                session: Some("019d-older"),
+                ..FakeCodexPane::codex("w1:p1", work, pid)
+            }],
+        )],
+        started_offset_secs: 1,
+        pane_env: None,
+        known_sessions: vec![("019d-older", -600)],
+    });
+    // `codex resume <id>` names the session itself, even for an old, idle one.
+    let resumed = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                status: "idle",
+                argv: vec!["codex".into(), "resume".into(), "019d-codex-session".into()],
+                ..FakeCodexPane::codex("w1:p1", work, pid)
+            }],
+        )],
+        started_offset_secs: -86_400,
+        pane_env: None,
+        known_sessions: vec![],
+    });
+    let _ = codex.kill();
+    let _ = codex.wait();
+    assert_eq!(
+        reported_panes(&older),
+        vec![("herdr/herdr.sock".into(), "w1:p1".into())]
+    );
+    assert_eq!(
+        reported_panes(&resumed),
+        vec![("herdr/herdr.sock".into(), "w1:p1".into())]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_hook_trusts_pane_env_only_inside_that_panes_codex() {
+    let mut codex = fresh_process();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let pid = codex.id();
+    // A daemon's stale HERDR_* names w1:p9, whose Codex is not this hook's
+    // ancestor; the session belongs to the matching pane on another server.
+    let stale = run_codex_hook(|work| CodexHookRun {
+        servers: vec![
+            (
+                "herdr/herdr.sock",
+                vec![FakeCodexPane {
+                    status: "idle",
+                    ..FakeCodexPane::codex("w1:p9", "/elsewhere", pid)
+                }],
+            ),
+            (
+                "herdr/sessions/x/herdr.sock",
+                vec![FakeCodexPane::codex("w1:p2", work, pid)],
+            ),
+        ],
+        started_offset_secs: 1,
+        pane_env: Some(("herdr/herdr.sock", "w1:p9")),
+        known_sessions: vec![],
+    });
+    // Inside the pane's own Codex (e.g. `codex --no-daemon`) the pane env is
+    // trusted without timing checks: the test process is the hook's ancestor.
+    let inside = run_codex_hook(|work| CodexHookRun {
+        servers: vec![(
+            "herdr/herdr.sock",
+            vec![FakeCodexPane {
+                status: "idle",
+                ..FakeCodexPane::codex("w1:p4", work, std::process::id())
+            }],
+        )],
+        started_offset_secs: -86_400,
+        pane_env: Some(("herdr/herdr.sock", "w1:p4")),
+        known_sessions: vec![],
+    });
+    let _ = codex.kill();
+    let _ = codex.wait();
+    assert_eq!(
+        reported_panes(&stale),
+        vec![("herdr/sessions/x/herdr.sock".into(), "w1:p2".into())]
+    );
+    assert_eq!(
+        reported_panes(&inside),
+        vec![("herdr/herdr.sock".into(), "w1:p4".into())]
+    );
 }
 
 #[test]
