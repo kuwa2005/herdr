@@ -4515,7 +4515,9 @@ class HubStopAndSnapshotTests(unittest.TestCase):
             turns._HUB_STOP.clear()
 
     def test_prompt_and_wait_waits_for_busy_target_before_sending(self) -> None:
-        statuses = iter(["working", "blocked", "idle", "working", "idle"])
+        # working, blocked, idle (wait), idle (re-check under lock), then the
+        # post-submit polling sees working and idle.
+        statuses = iter(["working", "blocked", "idle", "idle", "working", "idle"])
         calls: list[str] = []
 
         def fake_status(*_a, **_k):
@@ -4531,8 +4533,25 @@ class HubStopAndSnapshotTests(unittest.TestCase):
                 mock.patch.object(turns, "agent_status", side_effect=fake_status), \
                 mock.patch.object(turns.time, "sleep"):
             turns.prompt_and_wait("herdr", "a", "x", timeout_ms=5000, poll_seconds=0)
-        # Three status checks (working, blocked, idle) happen before the prompt.
-        self.assertEqual(calls[:4], ["status", "status", "status", "prompt"])
+        # Four status checks (three while waiting, one under the lock) come first.
+        self.assertEqual(calls[:5], ["status"] * 4 + ["prompt"])
+
+    def test_prompt_and_wait_rechecks_under_lock(self) -> None:
+        # Idle while waiting, busy again at the locked re-check, then idle.
+        statuses = iter(["idle", "working", "idle", "idle", "working", "idle"])
+        sent: list[int] = []
+
+        def fake_json(_herdr, args, **_k):
+            if args[:2] == ["agent", "prompt"]:
+                sent.append(1)
+            return {}
+
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda *a, **k: next(statuses)), \
+                mock.patch.object(turns.time, "sleep"):
+            turns.prompt_and_wait("herdr", "a", "x", timeout_ms=5000, poll_seconds=0)
+        self.assertEqual(sent, [1])
 
     def test_prompt_and_wait_does_not_send_to_target_that_stays_busy(self) -> None:
         with mock.patch.object(turns, "prepare_agent") as prep, \

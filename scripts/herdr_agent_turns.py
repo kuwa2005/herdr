@@ -5560,14 +5560,23 @@ def prompt_and_wait(
     to leave ``working``/``blocked``; if it never does, raise without
     prompting.
     """
-    wait_target_not_busy(
-        herdr, target, timeout_ms=timeout_ms, poll_seconds=poll_seconds, env=env
-    )
-    with _AGENT_SUBMIT_LOCK:
-        if _HUB_STOP.is_set():
-            raise HubStopRequested(f"stop requested before prompting {target}")
-        prepare_agent(herdr, target, env=env)
-        herdr_json(herdr, ["agent", "prompt", target, text], env=env)
+    while True:
+        wait_target_not_busy(
+            herdr, target, timeout_ms=timeout_ms, poll_seconds=poll_seconds, env=env
+        )
+        with _AGENT_SUBMIT_LOCK:
+            if _HUB_STOP.is_set():
+                raise HubStopRequested(f"stop requested before prompting {target}")
+            # Re-check under the lock so another runner thread cannot make the
+            # target busy between the wait above and the submit below.
+            try:
+                status = agent_status(herdr, target, env=env)
+            except RuntimeError:
+                status = None
+            if status not in {"working", "blocked"}:
+                prepare_agent(herdr, target, env=env)
+                herdr_json(herdr, ["agent", "prompt", target, text], env=env)
+                break
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     saw_work = False
     idle_ticks = 0
