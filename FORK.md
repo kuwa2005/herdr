@@ -79,8 +79,8 @@ upstream の `release.yml` は `herdrdev/herdr` 専用のまま。この fork �
 | 経路 | 取得元 | 検証 |
 | --- | --- | --- |
 | 自己更新（`herdr update`・更新の確認） | このリポジトリの `master` の `distribution/latest.json` / `preview.json`（GitHub raw、`src/update.rs`） | マニフェストに書かれた SHA-256。stable・preview とも必須 |
-| インストーラー（`install.sh` / `install.ps1` / `install.cmd`） | 同上のマニフェストと、このリポジトリの Releases | 同上。取得は HTTPS 限定 |
-| エージェント検出カタログの自動更新 | このリポジトリの `master` の `distribution/agent-detection/`（`src/detect/manifest_update.rs`） | なし（サイズ上限と取得パスの検査だけ） |
+| インストーラー（`install.sh` / `install.ps1` / `install.cmd`） | 同上のマニフェストと、このリポジトリの Releases | 同上。取得は HTTPS 限定（Windows の試験用に、`HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP=1` のときだけ loopback の http を許す） |
+| エージェント検出カタログの自動更新 | このリポジトリの `master` の `distribution/agent-detection/`（`src/detect/manifest_update.rs`） | なし（サイズ上限と取得パスの検査だけ）。取得は HTTPS 限定。`HERDR_AGENT_DETECTION_MANIFEST_CATALOG_URL` の上書きは `https://` とローカルの `file:///` だけ |
 | リモートホストへの導入（remote attach） | `herdr.dev` のマニフェスト（`src/remote/attach.rs`。この fork の配布物ではない） | マニフェストに書かれた SHA-256 |
 | Homebrew で入れた場合の更新の確認 | 公開の Homebrew formula API（`formulae.brew.sh`） | なし（formula の JSON から版を読むだけ。導入は利用者が `brew` で行う） |
 
