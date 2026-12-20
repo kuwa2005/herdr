@@ -51,6 +51,7 @@ esac
             "curl",
             """#!/bin/sh
 : > "$FAKE_CURL_MARKER"
+printf '%s\n' "$*" >> "$FAKE_CURL_MARKER.args"
 out=""
 previous=""
 url=""
@@ -171,6 +172,16 @@ exec {sha256sum} "$@"
                 self.assertTrue(
                     (self.install_dir / "herdr_turns_constraints.default.md").is_file()
                 )
+
+    def test_every_download_is_restricted_to_https(self) -> None:
+        result = self._run_installer(self.expected_sha256)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "curl-called.args").read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(calls), 2, calls)
+        for call in calls:
+            with self.subTest(call=call):
+                self.assertIn("--proto =https --proto-redir =https --tlsv1.2", call)
 
     def test_android_is_rejected_before_replacing_existing_binary(self) -> None:
         self.install_dir.mkdir()
