@@ -1976,7 +1976,7 @@ pub(crate) fn update_install_instruction(install_command: &str) -> String {
             "detach, run `herdr update`, then run Herdr again to reconnect".to_string()
         }
         HOMEBREW_UPDATE_COMMAND => {
-            "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
+            "detach, run `brew update && brew upgrade herdr` (version from the public Homebrew formula), then run Herdr again to reconnect"
                 .to_string()
         }
         MISE_UPDATE_COMMAND => {
@@ -3083,7 +3083,7 @@ mod tests {
         );
         assert_eq!(
             update_install_instruction(HOMEBREW_UPDATE_COMMAND),
-            "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
+            "detach, run `brew update && brew upgrade herdr` (version from the public Homebrew formula), then run Herdr again to reconnect"
         );
         assert_eq!(
             update_install_instruction(MISE_UPDATE_COMMAND),

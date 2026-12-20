@@ -4406,7 +4406,7 @@ mod tests {
         let toast = state.toast.as_ref().expect("update toast");
         assert_eq!(
             toast.context,
-            "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
+            "detach, run `brew update && brew upgrade herdr` (version from the public Homebrew formula), then run Herdr again to reconnect"
         );
     }
 
