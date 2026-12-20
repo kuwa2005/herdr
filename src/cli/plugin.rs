@@ -973,11 +973,12 @@ fn install_preview_privilege_warning(plugin: &InstalledPluginInfo) -> Option<&'s
         && plugin.startup.is_empty()
         && plugin.actions.is_empty()
         && plugin.events.is_empty()
+        && plugin.panes.is_empty()
     {
         None
     } else {
         Some(
-            "build commands and post-install action, startup, and event commands run with your user privileges and can access files and the network. only install repositories you trust.",
+            "build commands and the plugin's action, startup, event and pane commands run with your user privileges and can access files and the network. only install repositories you trust.",
         )
     }
 }
@@ -1425,7 +1426,7 @@ mod tests {
         assert_eq!(
             install_preview_privilege_warning(&plugin),
             Some(
-                "build commands and post-install action, startup, and event commands run with your user privileges and can access files and the network. only install repositories you trust."
+                "build commands and the plugin's action, startup, event and pane commands run with your user privileges and can access files and the network. only install repositories you trust."
             )
         );
     }
@@ -1446,6 +1447,22 @@ mod tests {
             command: vec!["true".to_string()],
         });
         assert!(install_preview_privilege_warning(&event_plugin).is_some());
+    }
+
+    #[test]
+    fn plugin_install_preview_warns_for_pane_only_plugins() {
+        let mut plugin = github_plugin("examples.pane", "owner", "repo", None);
+        plugin.panes.push(crate::api::schema::PluginManifestPane {
+            id: "view".to_string(),
+            title: "View".to_string(),
+            description: None,
+            platforms: None,
+            placement: Default::default(),
+            width: None,
+            height: None,
+            command: vec!["true".to_string()],
+        });
+        assert!(install_preview_privilege_warning(&plugin).is_some());
     }
 
     #[test]
