@@ -72,6 +72,24 @@ git merge upstream/master   # または rebase。方針に合わせて選択
 
 upstream の `release.yml` は `herdrdev/herdr` 専用のまま。この fork では使わない。
 
+### 更新元と信頼の根（署名なし）
+
+この fork の配布物は **非公式** で、upstream（`herdrdev/herdr`）の署名や検証の仕組みには乗っていない。何を信頼しているかは次のとおり。
+
+| 経路 | 取得元 | 検証 |
+| --- | --- | --- |
+| 自己更新（`herdr update`・更新の確認） | このリポジトリの `master` の `distribution/latest.json` / `preview.json`（GitHub raw、`src/update.rs`） | マニフェストに書かれた SHA-256。stable・preview とも必須 |
+| インストーラー（`install.sh` / `install.ps1` / `install.cmd`） | 同上のマニフェストと、このリポジトリの Releases | 同上。取得は HTTPS 限定 |
+| エージェント検出カタログの自動更新 | このリポジトリの `master` の `distribution/agent-detection/`（`src/detect/manifest_update.rs`） | なし（サイズ上限と取得パスの検査だけ） |
+| リモートホストへの導入（remote attach） | `herdr.dev` のマニフェスト（`src/remote/attach.rs`。この fork の配布物ではない） | マニフェストに書かれた SHA-256 |
+| Homebrew で入れた場合の更新の確認 | 公開の Homebrew formula API（`formulae.brew.sh`） | Homebrew 側の仕組み |
+
+注意:
+
+- SHA-256 は、バイナリと同じ更新元（このリポジトリ）から取る。**このリポジトリや所有者のアカウントが乗っ取られた場合、チェックサムごと差し替えられるので防げない。** 防げるのは、転送中の改ざんと取り違えだけ。
+- 署名付きのマニフェスト（minisign・cosign など）はまだ入れていない（issue #36）。入れる場合は、鍵の初期配布・保管・失効と、古い正規版への巻き戻しの扱いも決める必要がある。
+- 信頼できないときは、`config.toml` の `[update]` で `version_check = false`（更新の確認）と `manifest_check = false`（検出カタログの自動更新）にし、ソースからビルドしたものを使う。更新の確認は通知だけで、導入は利用者が明示的に行う。カタログの更新は自動で反映される。
+
 ## ローカルインストール（ソース）
 
 ```bash
