@@ -1050,8 +1050,48 @@ pub(super) fn url_from_link_target(target: crate::ghostty::LinkTarget) -> Option
     }
 }
 
+/// URLs Herdr will hand to the system opener: any `https://` URL, and plain
+/// `http://` only for a loopback development server (`localhost`, `127.0.0.1`,
+/// `[::1]`, with an optional port). Plain HTTP to any other host is refused so a
+/// pane cannot steer a click to an unencrypted page on the network.
 pub(crate) fn safe_web_url(url: &str) -> Option<&str> {
-    (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return None;
+    }
+    if url.starts_with("https://") {
+        return Some(url);
+    }
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    is_loopback_authority(authority).then_some(url)
+}
+
+/// True for `host[:port]` where host is exactly a loopback name or address.
+/// The whole authority is compared, so `localhost.example` or
+/// `localhost@example.com` never pass as loopback.
+fn is_loopback_authority(authority: &str) -> bool {
+    let (host, port) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let (host, rest) = authority.split_at(end + 1);
+        if rest.is_empty() {
+            (host, None)
+        } else if let Some(port) = rest.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return false;
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let port_ok = port.is_none_or(|port| {
+        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    });
+    port_ok && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2565,6 +2605,49 @@ mod tests {
             None
         );
         assert_eq!(selected_url("open file:///tmp/report", "file"), None);
+    }
+
+    #[test]
+    fn safe_web_url_allows_https_and_only_loopback_http() {
+        for allowed in [
+            "https://example.com/a",
+            "https://user@example.com/",
+            "http://localhost",
+            "http://LOCALHOST:3000/app",
+            "http://127.0.0.1:8080/?q=1",
+            "http://[::1]:5173#top",
+            "http://localhost/",
+        ] {
+            assert_eq!(safe_web_url(allowed), Some(allowed), "{allowed}");
+        }
+        for refused in [
+            "http://example.com/",
+            "http://localhost.example.com/",
+            "http://localhost@example.com/",
+            "http://example.com@localhost.evil/",
+            "http://127.0.0.1.example.com/",
+            "http://127.0.0.2/",
+            "http://localhost:99999/",
+            "http://localhost:/",
+            "http://localhost:80x/",
+            "http://[::1/",
+            "http://[::1]x/",
+            "http://",
+            "file:///tmp/report",
+            "javascript:alert(1)",
+            "https://example.com/a b",
+            "https://example.com/\u{7}",
+        ] {
+            assert_eq!(safe_web_url(refused), None, "{refused}");
+        }
+        assert_eq!(
+            selected_url("dev server http://localhost:3000/app ready", "3000"),
+            Some("http://localhost:3000/app")
+        );
+        assert_eq!(
+            selected_url("see http://example.com/login", "example"),
+            None
+        );
     }
 
     #[test]
