@@ -6,6 +6,8 @@ set "CURL_PROTOCOL=--proto =https --proto-redir =https --tlsv1.2"
 if defined HERDR_INSTALLER_URL set "INSTALLER_URL=%HERDR_INSTALLER_URL%"
 rem Plain HTTP is only for local test servers, and only when explicitly allowed.
 if not "%HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP%"=="1" goto download
+rem A userinfo part (user@host) would let a loopback-looking prefix name another host.
+if not "%INSTALLER_URL:@=%"=="%INSTALLER_URL%" goto download
 set "URL_HEAD=%INSTALLER_URL:~0,17%"
 set "URL_HEAD_V6=%INSTALLER_URL:~0,13%"
 set "LOOPBACK_HTTP=--proto =http --max-redirs 0"

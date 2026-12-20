@@ -264,8 +264,11 @@ function Invoke-CurlDownload {
         throw "Herdr download URL must use HTTPS: $Uri"
     }
     # Plain HTTP is only for local test servers, and only when explicitly allowed.
+    # The host must be exactly a loopback name, with no userinfo, matching install.cmd.
+    $isLoopbackHost = [string]::IsNullOrEmpty($parsedUri.UserInfo) -and
+        $parsedUri.Host -in @("localhost", "127.0.0.1", "[::1]")
     if ($parsedUri.Scheme -eq "http" -and
-        -not ($env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP -eq "1" -and $parsedUri.IsLoopback)) {
+        -not ($env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP -eq "1" -and $isLoopbackHost)) {
         throw "Herdr download URL must use HTTPS: $Uri"
     }
 
