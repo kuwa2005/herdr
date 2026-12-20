@@ -2693,14 +2693,18 @@ fn download_release_asset(platform: &RemotePlatform) -> io::Result<InstallSource
         let _ = fs::remove_dir_all(&dir);
         return Err(io::Error::other("download failed"));
     }
-    if let Some(expected) = &asset.sha256 {
-        if let Err(err) = crate::checksum::verify_sha256(&path, expected) {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(io::Error::new(
-                err.kind(),
-                format!("downloaded remote asset checksum verification failed: {err}"),
-            ));
-        }
+    let Some(expected) = &asset.sha256 else {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(io::Error::other(
+            "remote asset has no SHA-256 checksum; refusing to install it",
+        ));
+    };
+    if let Err(err) = crate::checksum::verify_sha256(&path, expected) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(io::Error::new(
+            err.kind(),
+            format!("downloaded remote asset checksum verification failed: {err}"),
+        ));
     }
 
     Ok(InstallSource::temporary(path, dir))
@@ -2764,11 +2768,20 @@ fn remote_release_asset(asset_key: &str) -> io::Result<RemoteReleaseAsset> {
                 "preview manifest has build {build_id} protocol {protocol}, but this client needs protocol {CURRENT_PROTOCOL}; set {REMOTE_BINARY_ENV_VAR}=target/release/herdr or install a matching Herdr on the remote host manually"
             )));
         }
-        return assets.get(asset_key).map(remote_asset_info).ok_or_else(|| {
-            io::Error::other(format!(
-                "no {asset_key} binary in the preview manifest for build {build_id}"
-            ))
-        });
+        let asset = assets
+            .get(asset_key)
+            .map(remote_asset_info)
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "no {asset_key} binary in the preview manifest for build {build_id}"
+                ))
+            })?;
+        if asset.sha256.is_none() {
+            return Err(io::Error::other(format!(
+                "preview manifest asset {asset_key} for build {build_id} is missing a SHA-256 checksum"
+            )));
+        }
+        return Ok(asset);
     }
 
     let current_version = current_version();

@@ -515,6 +515,10 @@ fn release_info_from_preview_manifest(
         })
         .ok_or_else(|| format!("no binary for {asset_key} in preview manifest"))?;
     let download_url = asset.url.clone();
+    // Preview installs a binary just like stable, so it needs the same integrity check.
+    let sha256 = asset.sha256.clone().ok_or_else(|| {
+        format!("preview manifest asset {asset_key} is missing a SHA-256 checksum")
+    })?;
 
     Ok(Some(ReleaseInfo {
         identity: preview_display_version(&manifest.base_version, build_id),
@@ -527,7 +531,7 @@ fn release_info_from_preview_manifest(
         #[cfg(not(windows))]
         target_endpoint_generation: manifest.endpoint_generation,
         download_url,
-        sha256: asset.sha256.clone(),
+        sha256: Some(sha256),
         #[cfg(windows)]
         package_format: asset.package_format()?,
         notes_body,
@@ -667,15 +671,18 @@ fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
         return Err("download failed".into());
     }
 
-    if let Some(expected) = &release.sha256 {
-        if let Err(e) = crate::checksum::verify_sha256(&tmp_path, expected) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "downloaded update checksum verification failed: {e}"
-            ));
-        }
-        tracing::info!(sha256 = %expected, "downloaded update checksum verified");
+    // Never install a binary that was not verified, whatever channel it came from.
+    let Some(expected) = &release.sha256 else {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("update manifest has no SHA-256 checksum for this binary".into());
+    };
+    if let Err(e) = crate::checksum::verify_sha256(&tmp_path, expected) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "downloaded update checksum verification failed: {e}"
+        ));
     }
+    tracing::info!(sha256 = %expected, "downloaded update checksum verified");
 
     // Make executable
     #[cfg(unix)]
@@ -3981,6 +3988,38 @@ mod tests {
         assert_eq!(release.identity, "9.9.9-preview.2026-06-02-abcdef123456");
         assert_eq!(release.target_protocol, Some(77));
         assert_eq!(release.sha256.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn preview_manifest_without_checksum_is_rejected() {
+        let (os, arch) = platform_target();
+        let asset_key = format!("{os}-{arch}");
+        for asset in [
+            r#"{"url": "https://example.com/herdr"}"#.to_string(),
+            r#"{"url": "https://example.com/herdr", "sha256": "  "}"#.to_string(),
+        ] {
+            let json = format!(
+                r####"{{
+                    "channel": "preview",
+                    "base_version": "9.9.9",
+                    "build_id": "2026-06-02-abcdef123456",
+                    "commit": "abcdef1234567890",
+                    "built_at": "2026-06-02T03:00:00Z",
+                    "protocol": 77,
+                    "notes": "### Fixed\n- One",
+                    "assets": {{ "{asset_key}": {asset} }}
+                }}"####
+            );
+            let manifest: PreviewManifest = serde_json::from_str(&json).unwrap();
+
+            let error = release_info_from_preview_manifest(&manifest)
+                .expect_err("preview without checksum must not install");
+            assert_eq!(
+                error,
+                format!("preview manifest asset {asset_key} is missing a SHA-256 checksum"),
+                "{asset}"
+            );
+        }
     }
 
     #[test]
