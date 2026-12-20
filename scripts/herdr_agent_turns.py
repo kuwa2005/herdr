@@ -69,6 +69,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -12293,9 +12294,13 @@ def run_turn_forum_stop(*, herdr: str) -> int:
 ASK_END_MARK = "ANSWER_END"
 ASK_BUSY = {"working", "blocked"}
 ASK_SENDABLE = {"idle", "done"}
+ASK_SETTLED = {"idle", "done", "blocked"}
 ASK_DEFAULT_TIMEOUT_MIN = 15.0
+ASK_WORKING_WAIT_MS = 15_000
+ASK_SETTLE_WAIT_MS = 15_000
 ASK_STATUS_MISSING = "missing"
 ASK_STATUS_ERROR = "error"
+ASK_STATUS_AMBIGUOUS = "ambiguous"
 ASK_EXIT_OK = 0
 ASK_EXIT_INCOMPLETE = 1
 ASK_EXIT_NOT_SENT = 2
@@ -12316,6 +12321,10 @@ class TurnAskDeliveryUnknown(Exception):
     """prompt を呼んだ後に異常があり、届いたかどうか分からない。"""
 
 
+class TurnAskHelp(Exception):
+    """--help を表示した。"""
+
+
 def extract_turn_ask_argv(argv: list[str]) -> dict[str, Any] | None:
     """``turn-ask --pane ID --out PATH (--prompt TEXT | --prompt-file FILE)``。
 
@@ -12330,6 +12339,7 @@ def extract_turn_ask_argv(argv: list[str]) -> dict[str, Any] | None:
     src.add_argument("--prompt", help="問いの本文")
     src.add_argument("--prompt-file", type=Path, help="問いの本文のファイル")
     parser.add_argument("--timeout-min", type=float, default=ASK_DEFAULT_TIMEOUT_MIN)
+    parser.add_argument("--herdr", help=argparse.SUPPRESS)
 
     def _error(message: str) -> None:
         raise RuntimeError(f"turn-ask: {message}")
@@ -12340,6 +12350,8 @@ def extract_turn_ask_argv(argv: list[str]) -> dict[str, Any] | None:
     except RuntimeError:
         raise
     except SystemExit as exc:
+        if exc.code in (0, None):
+            raise TurnAskHelp() from exc
         raise RuntimeError("turn-ask: invalid arguments") from exc
     return vars(ns)
 
@@ -12380,10 +12392,13 @@ def turn_ask_pane_status(
     *,
     env: dict[str, str | None] | None = None,
 ) -> tuple[str, str | None]:
-    """(状態, 解決した pane_id)。対象が無ければ missing、取得失敗なら error。"""
+    """(状態, 解決した pane_id)。対象が無ければ missing、取得失敗なら error。
+
+    ラベルが複数ペインに付いているときは ambiguous。pane_id の一致を優先する。
+    """
     try:
         payload = herdr_json(herdr, ["pane", "list"], env=env)
-    except RuntimeError:
+    except (RuntimeError, OSError):
         return ASK_STATUS_ERROR, None
     result = payload.get("result")
     panes = result.get("panes") if isinstance(result, dict) else None
@@ -12392,16 +12407,26 @@ def turn_ask_pane_status(
     if not isinstance(panes, list):
         return ASK_STATUS_ERROR, None
     pane = pane.strip()
+    id_matches: list[dict[str, Any]] = []
+    label_matches: list[dict[str, Any]] = []
     for item in panes:
         if not isinstance(item, dict):
             continue
         pane_id = item.get("pane_id")
         label = pane_display_label(item)
-        if pane_id == pane or label == pane or item.get("label") == pane:
-            status = str(item.get("agent_status") or "unknown")
-            resolved = str(pane_id) if pane_id else None
-            return status, resolved
-    return ASK_STATUS_MISSING, None
+        if pane_id == pane:
+            id_matches.append(item)
+        elif label == pane or item.get("label") == pane:
+            label_matches.append(item)
+    if len(id_matches) > 1 or (not id_matches and len(label_matches) > 1):
+        return ASK_STATUS_AMBIGUOUS, None
+    chosen = id_matches[0] if id_matches else (label_matches[0] if label_matches else None)
+    if chosen is None:
+        return ASK_STATUS_MISSING, None
+    status = str(chosen.get("agent_status") or "unknown")
+    pane_id = chosen.get("pane_id")
+    resolved = str(pane_id) if pane_id else None
+    return status, resolved
 
 
 def wait_turn_ask_sendable(
@@ -12426,6 +12451,8 @@ def turn_ask_not_sendable_reason(pane: str, status: str) -> str:
         return f"ペイン {pane} が見つからない（送っていない）"
     if status == ASK_STATUS_ERROR:
         return f"ペイン {pane} の状態を取得できなかった（送っていない）"
+    if status == ASK_STATUS_AMBIGUOUS:
+        return f"ペイン {pane} のラベルが一意でない（送っていない）"
     if status in ASK_BUSY:
         return f"ペイン {pane} が {status} のまま（割り込まずに中止。送っていない）"
     return f"ペイン {pane} の状態が {status}（送ってよい状態でないため中止。送っていない）"
@@ -12441,33 +12468,53 @@ def send_turn_ask_prompt(
     nonce: str | None = None,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
+    prompt_called: list[bool] | None = None,
 ) -> None:
-    """``--wait`` なしで送り、作業が idle / done に戻るまで待つ。
+    """``--wait`` なしで送り、working を待ってから idle / done / blocked まで待つ。
 
+    仕様は pane_ask.py と同じく、working を最大 15 秒待ち、そのあと
+    idle / done / blocked まで待つ。回答ファイルが完全でも、相手が
+    落ち着くまでは短い上限つきで待ってから返す。
     prompt の起動自体に失敗したら TurnAskNotSent。呼んだ後の異常は
     TurnAskDeliveryUnknown。待ちの時間切れは呼び出し側が回答ファイルで判断する。
-    回答ファイルがすでに完全なら、状態待ちを打ち切ってよい。
     """
+    if prompt_called is not None:
+        prompt_called[0] = True
     try:
         herdr_run(herdr, ["agent", "prompt", pane, text], env=env, allow_empty=True)
     except FileNotFoundError as exc:
+        if prompt_called is not None:
+            prompt_called[0] = False
         raise TurnAskNotSent(f"herdr を起動できない: {exc}") from exc
     except OSError as exc:
         raise TurnAskDeliveryUnknown(f"prompt の呼び出しで異常: {exc}") from exc
     except RuntimeError as exc:
         raise TurnAskDeliveryUnknown(f"prompt が失敗した: {exc}") from exc
 
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    saw_work = False
-    while time.monotonic() < deadline:
-        if out is not None and nonce is not None:
-            ok, _body = check_turn_ask_answer(out, nonce)
-            if ok:
-                return
+    def _status() -> str:
         status, _pane_id = turn_ask_pane_status(herdr, pane, env=env)
-        if status in ASK_BUSY:
-            saw_work = True
-        elif status in ASK_SENDABLE and saw_work:
+        return status
+
+    working_deadline = time.monotonic() + (ASK_WORKING_WAIT_MS / 1000.0)
+    while time.monotonic() < working_deadline:
+        if _status() == "working":
+            break
+        time.sleep(poll_seconds)
+
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        if _status() in ASK_SETTLED:
+            break
+        time.sleep(poll_seconds)
+
+    if out is None or nonce is None:
+        return
+    ok, _body = check_turn_ask_answer(out, nonce)
+    if not ok:
+        return
+    settle_deadline = time.monotonic() + (ASK_SETTLE_WAIT_MS / 1000.0)
+    while time.monotonic() < settle_deadline:
+        if _status() in ASK_SETTLED:
             return
         time.sleep(poll_seconds)
 
@@ -12509,6 +12556,7 @@ def ask_turn_pane(
     *,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
+    prompt_called: list[bool] | None = None,
 ) -> tuple[int, str, str | None, str]:
     """問いを送り、(終了コード, 理由 or 本文, nonce, 解決した pane) を返す。"""
     timeout_ms = int(timeout_min * 60_000)
@@ -12522,7 +12570,10 @@ def ask_turn_pane(
         return ASK_EXIT_NOT_SENT, turn_ask_not_sendable_reason(pane, status), None, target
 
     nonce = f"NONCE-{secrets.token_hex(6)}"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return ASK_EXIT_NOT_SENT, f"回答ファイルのフォルダを作れない（送っていない）: {exc}", None, target
     try:
         send_turn_ask_prompt(
             herdr,
@@ -12533,6 +12584,7 @@ def ask_turn_pane(
             nonce=nonce,
             poll_seconds=poll_seconds,
             env=env,
+            prompt_called=prompt_called,
         )
     except TurnAskNotSent as exc:
         return ASK_EXIT_NOT_SENT, str(exc), nonce, target
@@ -12565,6 +12617,7 @@ def ask_turn_pane(
             nonce=nonce,
             poll_seconds=poll_seconds,
             env=env,
+            prompt_called=prompt_called,
         )
     except (TurnAskNotSent, TurnAskDeliveryUnknown) as exc:
         ok, body = check_turn_ask_answer(out, nonce)
@@ -12597,7 +12650,9 @@ def ask_turn_pane(
 def run_turn_ask(*, herdr: str, opts: dict[str, Any]) -> int:
     pane = str(opts.get("pane") or "").strip()
     out = Path(opts["out"])
-    timeout_min = float(opts.get("timeout_min") or ASK_DEFAULT_TIMEOUT_MIN)
+    raw_timeout = opts.get("timeout_min")
+    timeout_min = ASK_DEFAULT_TIMEOUT_MIN if raw_timeout is None else float(raw_timeout)
+    prompt_called = [False]
 
     def finish(code: int, reason: str, nonce: str | None = None, resolved: str | None = None) -> int:
         if code != ASK_EXIT_OK:
@@ -12607,29 +12662,33 @@ def run_turn_ask(*, herdr: str, opts: dict[str, Any]) -> int:
         )
         return code
 
-    if not pane:
-        return finish(ASK_EXIT_NOT_SENT, "--pane is required")
-    if not out.is_absolute():
-        return finish(ASK_EXIT_NOT_SENT, "--out must be an absolute path")
-    out = out.resolve()
-    if timeout_min <= 0:
-        return finish(ASK_EXIT_NOT_SENT, "--timeout-min must be positive")
-    prompt = opts.get("prompt")
-    prompt_file = opts.get("prompt_file")
     try:
-        if prompt is not None:
-            question = str(prompt)
-        else:
-            question = Path(prompt_file).read_text(encoding="utf-8")
-    except OSError as err:
-        return finish(ASK_EXIT_NOT_SENT, f"cannot read --prompt-file: {err}")
-    if not question.strip():
-        return finish(ASK_EXIT_NOT_SENT, "question is empty")
+        if not pane:
+            return finish(ASK_EXIT_NOT_SENT, "--pane is required")
+        if not out.is_absolute():
+            return finish(ASK_EXIT_NOT_SENT, "--out must be an absolute path")
+        out = out.resolve()
+        if not math.isfinite(timeout_min) or timeout_min <= 0:
+            return finish(ASK_EXIT_NOT_SENT, "--timeout-min must be positive")
+        prompt = opts.get("prompt")
+        prompt_file = opts.get("prompt_file")
+        try:
+            if prompt is not None:
+                question = str(prompt)
+            else:
+                question = Path(prompt_file).read_text(encoding="utf-8")
+        except OSError as err:
+            return finish(ASK_EXIT_NOT_SENT, f"cannot read --prompt-file: {err}")
+        if not question.strip():
+            return finish(ASK_EXIT_NOT_SENT, "question is empty")
 
-    code, body, nonce, resolved = ask_turn_pane(
-        herdr, pane, question, out, timeout_min
-    )
-    return finish(code, body, nonce=nonce, resolved=resolved)
+        code, body, nonce, resolved = ask_turn_pane(
+            herdr, pane, question, out, timeout_min, prompt_called=prompt_called
+        )
+        return finish(code, body, nonce=nonce, resolved=resolved)
+    except Exception as exc:
+        code = ASK_EXIT_DELIVERY_UNKNOWN if prompt_called[0] else ASK_EXIT_NOT_SENT
+        return finish(code, f"turn-ask failed: {exc}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -12707,6 +12766,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         turn_ask = extract_turn_ask_argv(raw_argv)
+    except TurnAskHelp:
+        return 0
     except RuntimeError as err:
         print(str(err), file=sys.stderr)
         emit_turn_ask_result(

@@ -7437,13 +7437,32 @@ class TurnAskTests(unittest.TestCase):
     def _pane(self, status="idle", pane_id="w3F:p4", label="worker"):
         return {"pane_id": pane_id, "label": label, "agent_status": status}
 
-    def _herdr(self, panes, on_prompt=None, prompt_error=None):
+    def _herdr(
+        self,
+        panes,
+        on_prompt=None,
+        prompt_error=None,
+        list_error=None,
+        observe_working=True,
+        after_prompt_status=None,
+    ):
         calls: list[list[str]] = []
-        phase = {"prompted": False, "working_seen": False}
+        phase = {"prompted": False, "working_seen": False, "prompts": 0}
 
         def current_panes():
+            if list_error is not None and phase["prompted"]:
+                raise list_error
+            if list_error is not None and not phase["prompted"]:
+                raise list_error
             current = panes() if callable(panes) else panes
-            if not phase["prompted"]:
+            if after_prompt_status is not None and phase["prompted"]:
+                busy = []
+                for item in current:
+                    row = dict(item)
+                    row["agent_status"] = after_prompt_status
+                    busy.append(row)
+                return busy
+            if not phase["prompted"] or not observe_working:
                 return current
             # 送信後は一度 working を挟んでから元の状態に戻す
             if not phase["working_seen"]:
@@ -7466,12 +7485,14 @@ class TurnAskTests(unittest.TestCase):
         def fake_run(herdr, args, env=None, allow_empty=False):
             calls.append(list(args))
             if args[:2] == ["agent", "prompt"]:
-                if prompt_error is not None:
-                    raise prompt_error
+                phase["prompts"] += 1
+                err = prompt_error(phase["prompts"]) if callable(prompt_error) else prompt_error
+                if err is not None:
+                    raise err
                 phase["prompted"] = True
                 phase["working_seen"] = False
                 if on_prompt is not None:
-                    on_prompt(args[2], args[3])
+                    on_prompt(args[2], args[3], phase["prompts"])
                 return {"result": {}}
             if args[:2] == ["pane", "list"]:
                 return {"result": {"panes": current_panes()}}
@@ -7479,20 +7500,48 @@ class TurnAskTests(unittest.TestCase):
 
         return calls, fake_json, fake_run
 
-    def _run_ask(self, argv, panes, on_prompt=None, prompt_error=None):
+    def _run_ask(
+        self,
+        argv,
+        panes,
+        on_prompt=None,
+        prompt_error=None,
+        list_error=None,
+        observe_working=True,
+        after_prompt_status=None,
+        settle_ms=0,
+    ):
         calls, fake_json, fake_run = self._herdr(
-            panes, on_prompt=on_prompt, prompt_error=prompt_error
+            panes,
+            on_prompt=on_prompt,
+            prompt_error=prompt_error,
+            list_error=list_error,
+            observe_working=observe_working,
+            after_prompt_status=after_prompt_status,
         )
         out = io.StringIO()
         err = io.StringIO()
         with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
                 mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
                 mock.patch.object(turns.time, "sleep"), \
+                mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 0), \
+                mock.patch.object(turns, "ASK_SETTLE_WAIT_MS", settle_ms), \
                 redirect_stdout(out), redirect_stderr(err):
             code = turns.main(argv)
         stdout = out.getvalue().strip().splitlines()
         payload = json.loads(stdout[-1]) if stdout else {}
         return code, payload, calls, err.getvalue()
+
+    def _argv(self, out, pane="w3F:p4", prompt="質問"):
+        return [
+            "turn-ask", "--pane", pane, "--out", str(out),
+            "--prompt", prompt, "--timeout-min", "0.05",
+        ]
+
+    def _nonce_from(self, text: str) -> str:
+        if "照合用の値だけにします: " in text:
+            return text.split("照合用の値だけにします: ", 1)[1].splitlines()[0]
+        return text.split("1行目を ", 1)[1].split("、", 1)[0]
 
     def test_extract_argv(self) -> None:
         self.assertIsNone(turns.extract_turn_ask_argv(["turn-dialog", "--to", "a"]))
@@ -7508,7 +7557,7 @@ class TurnAskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "answer.md"
 
-            def on_prompt(_pane, text):
+            def on_prompt(_pane, text, _n):
                 nonce = text.split("照合用の値だけにします: ", 1)[1].splitlines()[0]
                 self.assertIn(str(out), text)
                 self.assertIn("最終行は ANSWER_END だけにします。", text)
@@ -7536,7 +7585,7 @@ class TurnAskTests(unittest.TestCase):
             old = "NONCE-oldoldoldold\n古い回答\nANSWER_END\n"
             out.write_text(old, encoding="utf-8")
 
-            def on_prompt(_pane, _text):
+            def on_prompt(_pane, _text, _n):
                 # 古いファイルを残したまま。nonce 不一致で弾く。
                 return None
 
@@ -7556,11 +7605,8 @@ class TurnAskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "answer.md"
 
-            def on_prompt(_pane, text):
-                nonce = text.split("照合用の値だけにします: ", 1)[1].splitlines()[0] \
-                    if "照合用の値だけにします: " in text else "NONCE-x"
-                if "書き直してください" in text:
-                    nonce = text.split("1行目を ", 1)[1].split("、", 1)[0]
+            def on_prompt(_pane, text, _n):
+                nonce = self._nonce_from(text)
                 out.write_text(f"{nonce}\n終端なしの本文\n", encoding="utf-8")
 
             code, payload, _calls, _err = self._run_ask(
@@ -7577,11 +7623,8 @@ class TurnAskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "answer.md"
 
-            def on_prompt(_pane, text):
-                if "照合用の値だけにします: " in text:
-                    nonce = text.split("照合用の値だけにします: ", 1)[1].splitlines()[0]
-                else:
-                    nonce = text.split("1行目を ", 1)[1].split("、", 1)[0]
+            def on_prompt(_pane, text, _n):
+                nonce = self._nonce_from(text)
                 # 書きかけ: nonce はあるが最終行が ANSWER_END ではない
                 out.write_text(f"{nonce}\n途中まで書いた本文\nまだ続き", encoding="utf-8")
 
@@ -7636,3 +7679,361 @@ class TurnAskTests(unittest.TestCase):
             accepted, body = turns.check_turn_ask_answer(path, "NONCE-abc")
             self.assertTrue(accepted)
             self.assertEqual(body, "body")
+
+    def test_herdr_oserror_before_send_is_not_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                list_error=FileNotFoundError("herdr missing"),
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def test_oserror_after_prompt_still_emits_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, _text, _n):
+                return None
+
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                list_error=None,
+            )
+            # 送信後の pane list だけ OSError にする
+            calls2: list[list[str]] = []
+            prompted = {"v": False}
+
+            def fake_json(herdr, args, env=None):
+                calls2.append(list(args))
+                if args[:2] == ["pane", "list"]:
+                    if prompted["v"]:
+                        raise OSError("pane list failed")
+                    return {"result": {"panes": [self._pane("idle")]}}
+                raise AssertionError(args)
+
+            def fake_run(herdr, args, env=None, allow_empty=False):
+                calls2.append(list(args))
+                if args[:2] == ["agent", "prompt"]:
+                    prompted["v"] = True
+                    return {"result": {}}
+                raise AssertionError(args)
+
+            stdout = io.StringIO()
+            with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                    mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                    mock.patch.object(turns.time, "sleep"), \
+                    mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 0), \
+                    mock.patch.object(turns, "ASK_SETTLE_WAIT_MS", 0), \
+                    redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                code = turns.main(self._argv(out))
+            payload = json.loads(stdout.getvalue().strip().splitlines()[-1])
+            self.assertIn(code, (1, 3))
+            self.assertIn(payload["result"], ("incomplete", "delivery_unknown"))
+            self.assertTrue(any(c[:2] == ["agent", "prompt"] for c in calls2))
+
+    def test_duplicate_label_does_not_send(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            panes = [
+                self._pane("idle", pane_id="w3F:p4", label="worker"),
+                self._pane("idle", pane_id="w3F:p5", label="worker"),
+            ]
+            code, payload, calls, _err = self._run_ask(self._argv(out, pane="worker"), panes)
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertIn("一意でない", payload.get("reason", ""))
+            self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def test_missing_pane_does_not_send(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out, pane="ghost"), [self._pane("idle")]
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def test_pane_list_runtime_error_does_not_send(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                list_error=RuntimeError("no server"),
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def test_busy_timeout_does_not_send(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, calls, _err = self._run_ask(
+                ["turn-ask", "--pane", "w3F:p4", "--out", str(out),
+                 "--prompt", "質問", "--timeout-min", "0.001"],
+                [self._pane("working")],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def test_blocked_after_send_does_not_remind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, _n):
+                nonce = self._nonce_from(text)
+                out.write_text(f"{nonce}\n途中\n", encoding="utf-8")
+
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                after_prompt_status="blocked",
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["result"], "incomplete")
+            prompts = [c for c in calls if c[:2] == ["agent", "prompt"]]
+            self.assertEqual(len(prompts), 1)
+
+    def test_working_after_send_does_not_remind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, _n):
+                nonce = self._nonce_from(text)
+                out.write_text(f"{nonce}\n途中\n", encoding="utf-8")
+
+            code, payload, calls, _err = self._run_ask(
+                ["turn-ask", "--pane", "w3F:p4", "--out", str(out),
+                 "--prompt", "質問", "--timeout-min", "0.001"],
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                after_prompt_status="working",
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["result"], "incomplete")
+            prompts = [c for c in calls if c[:2] == ["agent", "prompt"]]
+            self.assertEqual(len(prompts), 1)
+
+    def test_reminder_delivery_unknown_is_3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, n):
+                nonce = self._nonce_from(text)
+                out.write_text(f"{nonce}\n途中\n", encoding="utf-8")
+
+            def prompt_error(n):
+                if n >= 2:
+                    return RuntimeError("reminder failed")
+                return None
+
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                prompt_error=prompt_error,
+            )
+            self.assertEqual(code, 3)
+            self.assertEqual(payload["result"], "delivery_unknown")
+            self.assertEqual(len([c for c in calls if c[:2] == ["agent", "prompt"]]), 2)
+
+    def test_reminder_not_sent_is_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, n):
+                nonce = self._nonce_from(text)
+                out.write_text(f"{nonce}\n途中\n", encoding="utf-8")
+
+            def prompt_error(n):
+                if n >= 2:
+                    return FileNotFoundError("herdr missing")
+                return None
+
+            code, payload, _calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                prompt_error=prompt_error,
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["result"], "incomplete")
+
+    def test_reminder_failure_but_complete_file_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            saved = {"nonce": ""}
+
+            def on_prompt(_pane, text, n):
+                nonce = self._nonce_from(text)
+                saved["nonce"] = nonce
+                if n == 1:
+                    out.write_text(f"{nonce}\n途中\n", encoding="utf-8")
+                else:
+                    out.write_text(f"{nonce}\n書き直した\nANSWER_END\n", encoding="utf-8")
+
+            def prompt_error(n):
+                if n >= 2:
+                    nonce = saved["nonce"]
+                    out.write_text(f"{nonce}\n書き直した\nANSWER_END\n", encoding="utf-8")
+                    return RuntimeError("reminder failed")
+                return None
+
+            code, payload, _calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                prompt_error=prompt_error,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["result"], "accepted")
+
+    def test_prompt_filenotfound_is_not_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                prompt_error=FileNotFoundError("herdr missing"),
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertTrue(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def test_reminder_rewrite_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, n):
+                nonce = self._nonce_from(text)
+                if n == 1:
+                    out.write_text(f"{nonce}\n途中\n", encoding="utf-8")
+                else:
+                    out.write_text(f"{nonce}\n書き直した\nANSWER_END\n", encoding="utf-8")
+
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["result"], "accepted")
+            self.assertEqual(len([c for c in calls if c[:2] == ["agent", "prompt"]]), 2)
+
+    def test_relative_out_empty_prompt_and_missing_prompt_file(self) -> None:
+        code, payload, _calls, _err = self._run_ask(
+            ["turn-ask", "--pane", "w3F:p4", "--out", "relative.md",
+             "--prompt", "質問", "--timeout-min", "0.05"],
+            [self._pane("idle")],
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, _calls, _err = self._run_ask(
+                self._argv(out, prompt="   "),
+                [self._pane("idle")],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+
+            missing = Path(tmp) / "no-such-prompt.md"
+            code, payload, _calls, _err = self._run_ask(
+                ["turn-ask", "--pane", "w3F:p4", "--out", str(out),
+                 "--prompt-file", str(missing), "--timeout-min", "0.05"],
+                [self._pane("idle")],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+
+    def test_accepts_when_working_is_never_observed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, _n):
+                nonce = self._nonce_from(text)
+                out.write_text(f"{nonce}\n速い返答\nANSWER_END\n", encoding="utf-8")
+
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                observe_working=False,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["result"], "accepted")
+            self.assertEqual(len([c for c in calls if c[:2] == ["agent", "prompt"]]), 1)
+
+    def test_timeout_zero_and_nan_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            code, payload, calls, _err = self._run_ask(
+                ["turn-ask", "--pane", "w3F:p4", "--out", str(out),
+                 "--prompt", "質問", "--timeout-min", "0"],
+                [self._pane("idle")],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+            self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+            code, payload, calls, _err = self._run_ask(
+                ["turn-ask", "--pane", "w3F:p4", "--out", str(out),
+                 "--prompt", "質問", "--timeout-min", "nan"],
+                [self._pane("idle")],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+
+    def test_help_exits_zero_without_treating_as_invalid(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = turns.main(["turn-ask", "--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("turn-ask", out.getvalue())
+
+    def test_herdr_flag_is_accepted(self) -> None:
+        opts = turns.extract_turn_ask_argv(
+            ["turn-ask", "--pane", "w3F:p4", "--out", "/tmp/a.md",
+             "--prompt", "hello", "--herdr", "/usr/bin/herdr"]
+        )
+        self.assertEqual(opts["pane"], "w3F:p4")
+        self.assertEqual(opts["herdr"], "/usr/bin/herdr")
+
+    def test_complete_file_waits_until_settled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            polls = {"n": 0}
+
+            def panes():
+                polls["n"] += 1
+                # 送信前は idle。送信後しばらく working、そのあと idle。
+                if polls["n"] <= 1:
+                    return [self._pane("idle")]
+                if polls["n"] < 6:
+                    return [self._pane("working")]
+                return [self._pane("idle")]
+
+            def on_prompt(_pane, text, _n):
+                nonce = self._nonce_from(text)
+                out.write_text(f"{nonce}\n本文\nANSWER_END\n", encoding="utf-8")
+
+            code, payload, _calls, _err = self._run_ask(
+                self._argv(out),
+                panes,
+                on_prompt=on_prompt,
+                observe_working=False,
+                settle_ms=50,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(payload["result"], "accepted")
+            self.assertGreaterEqual(polls["n"], 6)
