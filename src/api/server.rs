@@ -125,6 +125,9 @@ fn start_server_inner(
             &listener_running,
             ACCEPT_ERROR_BACKOFF,
             |stream| {
+                if crate::platform::authorize_local_stream_peer(&stream, "api").is_err() {
+                    return;
+                }
                 let api_tx = api_tx.clone();
                 let event_hub = event_hub.clone();
                 let capabilities = capabilities.clone();
@@ -293,6 +296,7 @@ fn retired_pane_graphics_method_error(line: &str, id: &str) -> Option<ErrorRespo
 }
 
 fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
+    crate::ipc::ensure_server_socket_parent(path)?;
     crate::ipc::prepare_socket_path(path, |path| {
         format!(
             "herdr is already running (socket busy at {})",

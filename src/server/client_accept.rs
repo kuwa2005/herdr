@@ -21,6 +21,9 @@ pub(crate) fn accept_pending_client_connections(
         }
         match listener.accept() {
             Ok(stream) => {
+                if crate::platform::authorize_local_stream_peer(&stream, "client").is_err() {
+                    continue;
+                }
                 let client_id = *next_client_id;
                 *next_client_id = next_client_id.saturating_add(1);
 

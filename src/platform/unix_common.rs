@@ -400,6 +400,81 @@ pub(crate) fn spawn_server_signal_monitor(
     }
 }
 
+/// Admits a connection on one of herdr's Unix sockets only when the peer runs
+/// as the server's effective uid. A peer whose uid cannot be read is rejected.
+/// Rejections are logged here so every listener reports them the same way.
+pub(crate) fn authorize_local_peer_fd(
+    fd: std::os::fd::BorrowedFd<'_>,
+    listener: &str,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let server_uid = unsafe { libc::geteuid() };
+    let peer_uid = super::socket_peer_uid(fd.as_raw_fd());
+    let decision = super::check_local_peer_uid(peer_uid.as_ref().copied(), server_uid);
+    if decision.is_err() {
+        match peer_uid {
+            Ok(peer_uid) => tracing::warn!(
+                listener,
+                peer_uid,
+                server_uid,
+                "rejected local socket connection from another user"
+            ),
+            Err(err) => tracing::warn!(
+                listener,
+                err = %err,
+                server_uid,
+                "rejected local socket connection; peer uid unavailable"
+            ),
+        }
+    }
+    decision
+}
+
+/// [`authorize_local_peer_fd`] for an accepted `interprocess` local stream.
+pub(crate) fn authorize_local_stream_peer(
+    stream: &crate::ipc::LocalStream,
+    listener: &str,
+) -> std::io::Result<()> {
+    use std::os::fd::AsFd as _;
+
+    let crate::ipc::LocalStream::UdSocket(socket) = stream;
+    authorize_local_peer_fd(socket.as_fd(), listener)
+}
+
+/// Creates a missing socket parent as 0700 and refuses an existing parent that
+/// another user owns or that others can write without the sticky bit. The
+/// directory's permissions are never changed.
+pub(crate) fn ensure_private_socket_parent(parent: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    if !parent.as_os_str().is_empty() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let checked = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let metadata = std::fs::metadata(checked)?;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let server_uid = unsafe { libc::geteuid() };
+    match super::socket_parent_problem(metadata.uid(), metadata.mode(), server_uid) {
+        None => Ok(()),
+        Some(problem) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing socket directory {}: {problem}; choose a directory only you can write",
+                checked.display()
+            ),
+        )),
+    }
+}
+
 /// Describes the process on the other end of a local socket, for logs.
 pub(crate) fn local_stream_peer_description(stream: &crate::ipc::LocalStream) -> Option<String> {
     use std::os::fd::{AsFd as _, AsRawFd as _};
@@ -959,5 +1034,83 @@ mod shared_ssh_tests {
             std::io::ErrorKind::PermissionDenied
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod local_peer_tests {
+    use super::*;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-test-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn same_uid_unix_socket_peer_is_admitted() {
+        let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+        authorize_local_peer_fd(server.as_fd(), "test").unwrap();
+    }
+
+    #[test]
+    fn same_uid_local_stream_peer_is_admitted() {
+        use interprocess::local_socket::traits::Listener as _;
+
+        let dir = scratch_dir("peer-stream");
+        let path = dir.join("api.sock");
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let _client = crate::ipc::connect_local_stream(&path).unwrap();
+        let server = listener.accept().unwrap();
+        authorize_local_stream_peer(&server, "test").unwrap();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_uid_lookup_failure_is_refused() {
+        // A regular file has no peer credentials, so the uid lookup fails.
+        let dir = scratch_dir("peer-file");
+        let file = std::fs::File::create(dir.join("not-a-socket")).unwrap();
+        let err = authorize_local_peer_fd(file.as_fd(), "test").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_socket_parent_is_created_private() {
+        let dir = scratch_dir("parent-create");
+        let parent = dir.join("a").join("b");
+        ensure_private_socket_parent(&parent).unwrap();
+        let mode = std::fs::metadata(&parent).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_socket_parent_is_checked_without_chmod() {
+        let dir = scratch_dir("parent-check");
+        let open = dir.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = ensure_private_socket_parent(&open).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::metadata(&open).unwrap().mode() & 0o7777, 0o777);
+
+        let sticky = dir.join("sticky");
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        ensure_private_socket_parent(&sticky).unwrap();
+
+        ensure_private_socket_parent(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
