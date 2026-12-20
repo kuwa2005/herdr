@@ -10563,7 +10563,8 @@ FORUM_STALLS_TO_ABSENT = 2
 # Replies a member out of posts may still send to rebuttals addressed to it by
 # name (one per rebuttal). Bounds two exhausted members rebutting each other;
 # 3 covers the most named rebuttals one exhausted member got in the 30-topic
-# trial (f04: 3).
+# trial (f04: 3). Once a member has used them up, later named rebuttals to it
+# are not delivered and stay in RESULT.md's undelivered list for the moderator.
 FORUM_REBUTTAL_REPLIES_OVER_LIMIT = 3
 FORUM_GONE_AFTER_ERRORS = 3
 FORUM_KINDS = ("open", "question", "answer", "rebuttal", "agree", "fact", "pass", "close")
@@ -11202,12 +11203,17 @@ class ForumRun:
         # A member out of posts may still answer a question put to it ...
         if kind == "answer" and target.kind == "question":
             return "question"
-        # ... and reply once to each rebuttal addressed to it, up to a cap.
+        # ... and reply once to each rebuttal addressed to it, up to a cap. A
+        # reply sent within its posts counts as that one reply.
         if (
             kind in FORUM_REPLY_KINDS
             and target.kind == "rebuttal"
             and target.seq not in member.rebuttal_replies
             and self.rebuttal_replies_left(member) > 0
+            and not any(
+                p.sender == member.name and p.reply_to == target.seq and p.kind in FORUM_REPLY_KINDS
+                for p in self.posts
+            )
         ):
             return "rebuttal"
         return ""
