@@ -4514,6 +4514,65 @@ class HubStopAndSnapshotTests(unittest.TestCase):
         finally:
             turns._HUB_STOP.clear()
 
+    def test_prompt_and_wait_waits_for_busy_target_before_sending(self) -> None:
+        # working, blocked, idle (wait), idle (re-check under lock), then the
+        # post-submit polling sees working and idle.
+        statuses = iter(["working", "blocked", "idle", "idle", "working", "idle"])
+        calls: list[str] = []
+
+        def fake_status(*_a, **_k):
+            calls.append("status")
+            return next(statuses)
+
+        def fake_json(_herdr, args, **_k):
+            calls.append("prompt" if args[:2] == ["agent", "prompt"] else "other")
+            return {}
+
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "agent_status", side_effect=fake_status), \
+                mock.patch.object(turns.time, "sleep"):
+            turns.prompt_and_wait("herdr", "a", "x", timeout_ms=5000, poll_seconds=0)
+        # Four status checks (three while waiting, one under the lock) come first.
+        self.assertEqual(calls[:5], ["status"] * 4 + ["prompt"])
+
+    def test_prompt_and_wait_does_not_send_when_status_is_unreadable(self) -> None:
+        with mock.patch.object(turns, "prepare_agent") as prep, \
+                mock.patch.object(turns, "herdr_json") as hj, \
+                mock.patch.object(turns, "agent_status", side_effect=RuntimeError("no server")), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                turns.prompt_and_wait("herdr", "a", "x", timeout_ms=0, poll_seconds=0)
+        hj.assert_not_called()
+        prep.assert_not_called()
+
+    def test_prompt_and_wait_rechecks_under_lock(self) -> None:
+        # Idle while waiting, busy again at the locked re-check, then idle.
+        statuses = iter(["idle", "working", "idle", "idle", "working", "idle"])
+        sent: list[int] = []
+
+        def fake_json(_herdr, args, **_k):
+            if args[:2] == ["agent", "prompt"]:
+                sent.append(1)
+            return {}
+
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda *a, **k: next(statuses)), \
+                mock.patch.object(turns.time, "sleep"):
+            turns.prompt_and_wait("herdr", "a", "x", timeout_ms=5000, poll_seconds=0)
+        self.assertEqual(sent, [1])
+
+    def test_prompt_and_wait_does_not_send_to_target_that_stays_busy(self) -> None:
+        with mock.patch.object(turns, "prepare_agent") as prep, \
+                mock.patch.object(turns, "herdr_json") as hj, \
+                mock.patch.object(turns, "agent_status", return_value="working"), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                turns.prompt_and_wait("herdr", "a", "x", timeout_ms=0, poll_seconds=0)
+        hj.assert_not_called()
+        prep.assert_not_called()
+
     def test_reader_snapshot_includes_uncommitted_and_untracked(self) -> None:
         import shutil as _shutil
         import subprocess as _sp
