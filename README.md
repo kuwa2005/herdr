@@ -105,6 +105,8 @@ curl.exe -fsSLo install.cmd https://raw.githubusercontent.com/kuwa2005/herdr/mas
 | バイナリ直リンク | [Releases（このリポジトリ）](https://github.com/kuwa2005/herdr/releases) |
 | ソースビルド | 下記「開発」 |
 
+Homebrew で入れた場合、更新の確認は公開の Homebrew formula API（`formulae.brew.sh`）を見ており、このフォークのリリースは見ません。
+
 作業ディレクトリで起動:
 
 ```bash

@@ -40,6 +40,11 @@ const TURNS_HELPERS: [(&str, u32); 3] = [
 const HOMEBREW_FORMULA_API_URL: &str = "https://formulae.brew.sh/api/formula/herdr.json";
 const HERDR_UPDATE_COMMAND: &str = "herdr update";
 const HOMEBREW_UPDATE_COMMAND: &str = "brew update && brew upgrade herdr";
+/// Homebrew installs are checked against the public formula API, which is a
+/// different source from this fork's own release manifests. Say so wherever the
+/// Homebrew update path reports a version, so the two are never confused.
+const HOMEBREW_UPDATE_ORIGIN_NOTE: &str =
+    "Update source: the public Homebrew formula API (formulae.brew.sh), not this fork's releases.";
 const MISE_UPDATE_COMMAND: &str = "mise upgrade herdr";
 const NIX_UPDATE_COMMAND: &str = "update through Nix";
 const MISE_INSTALLS_DIR_ENV: &str = "MISE_INSTALLS_DIR";
@@ -1971,7 +1976,7 @@ pub(crate) fn update_install_instruction(install_command: &str) -> String {
             "detach, run `herdr update`, then run Herdr again to reconnect".to_string()
         }
         HOMEBREW_UPDATE_COMMAND => {
-            "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
+            "detach, run `brew update && brew upgrade herdr` (version from the public Homebrew formula), then run Herdr again to reconnect"
                 .to_string()
         }
         MISE_UPDATE_COMMAND => {
@@ -2188,7 +2193,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
             );
         }
         return Err(format!(
-            "self-update is disabled for Homebrew installs; run `{HOMEBREW_UPDATE_COMMAND}`"
+            "self-update is disabled for Homebrew installs; run `{HOMEBREW_UPDATE_COMMAND}`. {HOMEBREW_UPDATE_ORIGIN_NOTE}"
         ));
     }
 
@@ -2520,6 +2525,7 @@ fn auto_update_homebrew(events: tokio::sync::mpsc::Sender<crate::events::AppEven
     }
 
     tracing::info!(
+        origin = HOMEBREW_FORMULA_API_URL,
         "auto-update check: v{} available through Homebrew, waiting for explicit install",
         version
     );
@@ -2532,7 +2538,14 @@ fn auto_update_homebrew(events: tokio::sync::mpsc::Sender<crate::events::AppEven
 
 fn homebrew_release_notes_body(version: &Version) -> String {
     let manifest = fetch_update_manifest().ok();
-    homebrew_release_notes_body_from_manifest(version, manifest.as_ref())
+    with_homebrew_origin_note(homebrew_release_notes_body_from_manifest(
+        version,
+        manifest.as_ref(),
+    ))
+}
+
+fn with_homebrew_origin_note(body: String) -> String {
+    format!("{HOMEBREW_UPDATE_ORIGIN_NOTE}\n\n{body}")
 }
 
 fn homebrew_release_notes_body_from_manifest(
@@ -3049,6 +3062,11 @@ mod tests {
             }"####,
         )
         .unwrap();
+        assert_eq!(
+            with_homebrew_origin_note("### Changed\n- One".to_string()),
+            "Update source: the public Homebrew formula API (formulae.brew.sh), not this fork's releases.\n\n### Changed\n- One"
+        );
+        assert!(HOMEBREW_FORMULA_API_URL.starts_with("https://formulae.brew.sh/"));
         let body = homebrew_release_notes_body_from_manifest(
             &Version::parse("0.6.3").unwrap(),
             Some(&manifest),
@@ -3065,7 +3083,7 @@ mod tests {
         );
         assert_eq!(
             update_install_instruction(HOMEBREW_UPDATE_COMMAND),
-            "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
+            "detach, run `brew update && brew upgrade herdr` (version from the public Homebrew formula), then run Herdr again to reconnect"
         );
         assert_eq!(
             update_install_instruction(MISE_UPDATE_COMMAND),
