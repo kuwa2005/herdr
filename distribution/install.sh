@@ -44,7 +44,7 @@ main() {
     # on the public latest release.
     TARGET="${os}-${arch}"
     log "fetching latest release manifest..."
-    MANIFEST="$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 20 "$MANIFEST_URL")" \
+    MANIFEST="$(curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 20 "$MANIFEST_URL")" \
         || err "can't reach ${MANIFEST_URL}. Please try again later; GitHub might be down. Who let the sheeps out? baaa."
     URL="$(printf '%s\n' "$MANIFEST" | awk -v target="\"${TARGET}\"" '
         /^[[:space:]]*"assets"[[:space:]]*:/ { in_assets = 1; next }
@@ -97,7 +97,7 @@ main() {
     TMP="$(mktemp -d)"
     trap 'rm -rf "$TMP"' EXIT
 
-    if ! curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$URL" -o "${TMP}/${BIN}"; then
+    if ! curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 120 "$URL" -o "${TMP}/${BIN}"; then
         err "download failed from ${URL}"
     fi
 
@@ -159,7 +159,7 @@ install_helper_script() {
     mode="$2"
     dest="${INSTALL_DIR}/${name}"
     url="${SCRIPTS_BASE_URL}/${name}"
-    if ! curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 "$url" -o "${TMP}/${name}"; then
+    if ! curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 60 "$url" -o "${TMP}/${name}"; then
         err "download failed from ${url}"
     fi
     if [ ! -s "${TMP}/${name}" ]; then

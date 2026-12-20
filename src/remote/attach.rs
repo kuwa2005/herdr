@@ -2683,7 +2683,7 @@ fn download_release_asset(platform: &RemotePlatform) -> io::Result<InstallSource
 
     let dir = private_download_dir(&asset_key)?;
     let path = dir.join("herdr.tmp");
-    let status = crate::noninteractive_process::curl_command()
+    let status = crate::noninteractive_process::https_curl_command()
         .args(["-sfL", "--max-time", "120", "-o"])
         .arg(&path)
         .arg(&asset.url)
@@ -2707,7 +2707,7 @@ fn download_release_asset(platform: &RemotePlatform) -> io::Result<InstallSource
 }
 
 fn fetch_remote_manifest(url: &str) -> io::Result<Vec<u8>> {
-    let output = crate::noninteractive_process::curl_command()
+    let output = crate::noninteractive_process::https_curl_command()
         .args([
             "-sfL",
             "--retry",

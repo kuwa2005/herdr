@@ -350,7 +350,7 @@ fn fetch_json_manifest<T>(url: &str) -> Result<T, String>
 where
     T: serde::de::DeserializeOwned,
 {
-    let output = crate::noninteractive_process::curl_command()
+    let output = crate::noninteractive_process::https_curl_command()
         .args([
             "-sfL",
             "--retry",
@@ -592,7 +592,7 @@ fn homebrew_update_from_formula_json(
 fn check_homebrew_latest() -> Result<Option<Version>, String> {
     let current = Version::current();
 
-    let output = crate::noninteractive_process::curl_command()
+    let output = crate::noninteractive_process::https_curl_command()
         .args([
             "-sfL",
             "--retry",
@@ -655,7 +655,7 @@ fn download_update(release: &ReleaseInfo) -> Result<DownloadedUpdate, String> {
     let tmp_path = parent.join(format!(".herdr-update-{}.tmp", std::process::id()));
 
     // Download the exact asset URL (pinned to the release we checked)
-    let status = crate::noninteractive_process::curl_command()
+    let status = crate::noninteractive_process::https_curl_command()
         .args(["-sfL", "--max-time", "120", "-o"])
         .arg(&tmp_path)
         .arg(&release.download_url)
@@ -733,7 +733,7 @@ fn install_turns_helpers(release: &ReleaseInfo, exe: &Path) -> Result<(), String
     for (name, mode) in TURNS_HELPERS {
         let url = turns_helper_url(release, name);
         let tmp_path = dir.join(format!(".{name}.herdr-update-{}.tmp", std::process::id()));
-        let status = crate::noninteractive_process::curl_command()
+        let status = crate::noninteractive_process::https_curl_command()
             .args(["-sfL", "--max-time", "60", "-o"])
             .arg(&tmp_path)
             .arg(&url)
@@ -793,7 +793,7 @@ fn download_windows_update(release: &ReleaseInfo) -> Result<DownloadedWindowsUpd
     fs::write(&update.installer_path, WINDOWS_INSTALLER)
         .map_err(|err| format!("failed to prepare Windows installer: {err}"))?;
 
-    let status = crate::noninteractive_process::curl_command()
+    let status = crate::noninteractive_process::https_curl_command()
         .args(["-sfL", "--max-time", "120", "-o"])
         .arg(&update.package_path)
         .arg(&release.download_url)
