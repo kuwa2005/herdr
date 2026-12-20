@@ -11498,6 +11498,8 @@ class ForumRun:
             "",
             f"- あなたの発言: {member.posts}/{member.max_posts}"
             "（open・question・answer・rebuttal・agree・fact が数える。pass・close は数えない）",
+            "- 個人の発言上限の後も、自分宛ての question への answer は受理される"
+            "（全体の上限・起床の上限・終了条件は別に効く）",
             f"- あなたの起床: {member.wakes}/{member.max_wakes}",
             f"- あなたの全員宛て（*）: {member.star_posts}/{self.star_per_member}",
             f"- 全体の発言: {self.counted_total()}/{self.total_posts}",
@@ -11725,13 +11727,21 @@ class ForumRun:
             return f"#{p.seq}（{p.sender}）"
 
         by_seq = {p.seq: p for p in self.posts}
+        last_by_sender: dict[str, int] = {}
+        for p in self.posts:
+            last_by_sender[p.sender] = p.seq
         agreements: list[str] = []
+        close_pass_agrees: list[str] = []
         for target in self.posts:
             agreers = sorted({p.sender for p in self.posts if p.kind == "agree" and p.reply_to == target.seq})
-            if agreers:
-                agreements.append(
-                    f"{ref(target)} [{target.kind}] {target.first_line()} ← 同意: {', '.join(agreers)}"
-                )
+            if not agreers:
+                continue
+            line = f"{ref(target)} [{target.kind}] {target.first_line()} ← 同意: {', '.join(agreers)}"
+            # close / pass への agree は合意ではないので、別欄に出す。
+            if target.kind in {"close", "pass"}:
+                close_pass_agrees.append(line)
+            else:
+                agreements.append(line)
         disputes: list[str] = []
         for r in self.posts:
             if r.kind != "rebuttal" or r.reply_to not in by_seq:
@@ -11741,10 +11751,15 @@ class ForumRun:
                 p.kind == "agree" and p.reply_to == r.seq and p.sender == target.sender for p in self.posts
             )
             if not settled:
-                last = [p.seq for p in self.posts if p.sender in {r.sender, target.sender} and p.seq >= r.seq]
+                parties: list[str] = []
+                seen_parties: set[str] = set()
+                for name in (target.sender, r.sender):
+                    if name in last_by_sender and name not in seen_parties:
+                        seen_parties.add(name)
+                        parties.append(f"{name} #{last_by_sender[name]}")
                 disputes.append(
-                    f"{ref(target)} に {ref(r)} が反論（未解決）。双方の最後の投稿: "
-                    + ", ".join(f"#{n}" for n in last[-2:])
+                    f"{ref(target)} に {ref(r)} が反論（形式上の解消記録なし）。"
+                    "当事者それぞれの最後の投稿: " + ", ".join(parties)
                 )
         unanswered: list[str] = []
         for q in self.posts:
@@ -11772,6 +11787,7 @@ class ForumRun:
         ]
         return {
             "agreements": agreements,
+            "close_pass_agrees": close_pass_agrees,
             "disputes": disputes,
             "unanswered": unanswered,
             "facts": facts,
@@ -11827,8 +11843,10 @@ class ForumRun:
                 f"{self.stop_reason(m)} |"
             )
 
-        def section(title: str, items: list[str]) -> None:
+        def section(title: str, items: list[str], note: str = "") -> None:
             lines.extend(["", f"## {title}", ""])
+            if note:
+                lines.extend([note, ""])
             if items:
                 lines.extend(f"- {item}" for item in items)
             else:
@@ -11837,7 +11855,13 @@ class ForumRun:
         section("結論の草案", ["draft.md（空欄。進行役が書く）"])
         section("各人の最初の意見（open / pass）", data["opens"])
         section("合意点（agree が付いた投稿）", data["agreements"])
-        section("対立点（未解決の rebuttal）", data["disputes"])
+        section("終了・保留への応答", data["close_pass_agrees"])
+        section(
+            "形式上の解消記録が無い rebuttal",
+            data["disputes"],
+            note="反論された側がその rebuttal に agree したときだけ解消とみなす形式判定。"
+            "撤回や受け入れを本文で書いた投稿は、進行役が読んで判断する。",
+        )
         section("未回答の質問", data["unanswered"])
         section("事実の一覧（fact。出典は本人の申告で、ランナーは確かめていない）", data["facts"])
         section(
