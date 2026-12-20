@@ -82,7 +82,7 @@ upstream の `release.yml` は `herdrdev/herdr` 専用のまま。この fork �
 | インストーラー（`install.sh` / `install.ps1` / `install.cmd`） | 同上のマニフェストと、このリポジトリの Releases | 同上。取得は HTTPS 限定 |
 | エージェント検出カタログの自動更新 | このリポジトリの `master` の `distribution/agent-detection/`（`src/detect/manifest_update.rs`） | なし（サイズ上限と取得パスの検査だけ） |
 | リモートホストへの導入（remote attach） | `herdr.dev` のマニフェスト（`src/remote/attach.rs`。この fork の配布物ではない） | マニフェストに書かれた SHA-256 |
-| Homebrew で入れた場合の更新の確認 | 公開の Homebrew formula API（`formulae.brew.sh`） | Homebrew 側の仕組み |
+| Homebrew で入れた場合の更新の確認 | 公開の Homebrew formula API（`formulae.brew.sh`） | なし（formula の JSON から版を読むだけ。導入は利用者が `brew` で行う） |
 
 注意:
 
