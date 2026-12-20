@@ -27,11 +27,11 @@ https://github.com/user-attachments/assets/043ec09f-4bdd-41d5-aee0-8fda6b83e267
 
 **the runtime your coding agents live on.**
 
-This repository ([`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)) is a **Japanese-oriented fork** of [herdrdev/herdr](https://github.com/herdrdev/herdr). Useful upstream updates may be merged when needed. Internal workflow: [`FORK.md`](./FORK.md).
+This repository ([`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)) is a **Japanese-oriented fork** of [herdrdev/herdr](https://github.com/herdrdev/herdr). Useful upstream updates may be merged when needed. Internal workflow: [`独自改良.md`](./独自改良.md#フォークの運用).
 
 ### only in this fork
 
-features for running several agents as a team, not available upstream (details in [`FORK_FEATURES.md`](./FORK_FEATURES.md), Japanese):
+features for running several agents as a team, not available upstream (details in [`独自改良.md`](./独自改良.md#独自機能の使い方), Japanese):
 
 - **call panes by number** — unnamed panes get server-unique names `pane-1`, `pane-2`, …; people and agents can target `herdr agent prompt pane-38 "…"` without looking up ids like `w3F:p2`.
 - **team mode** — a leader and up to 3 members work through steps; the leader writes `plan.json`, members write `reply.md`, so conclusions never scroll off screen. automatic rework on `VERDICT: REVISE`, `ASK` for owner decisions, resume, and a status board.

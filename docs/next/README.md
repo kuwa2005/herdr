@@ -27,7 +27,7 @@ https://github.com/user-attachments/assets/043ec09f-4bdd-41d5-aee0-8fda6b83e267
 
 **コーディングエージェントが住むランタイム。**
 
-このリポジトリ（[`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)）は [herdrdev/herdr](https://github.com/herdrdev/herdr) の **日本語寄りフォーク**です。UI 言語（`en` / `ja` / `zh-cn`）やローカル向け修正を載せています。upstream の有用な更新は必要に応じて取り込みます。内部運用は [`FORK.md`](./FORK.md) を参照してください。
+このリポジトリ（[`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)）は [herdrdev/herdr](https://github.com/herdrdev/herdr) の **日本語寄りフォーク**です。UI 言語（`en` / `ja` / `zh-cn`）やローカル向け修正を載せています。upstream の有用な更新は必要に応じて取り込みます。内部運用は [`独自改良.md`](./独自改良.md#フォークの運用) を参照してください。
 
 - **閉じても作業は止まらない** — クライアントを閉じたり SSH が切れても、バックグラウンドサーバー上でターミナルが動き続けます。サーバーやマシン再起動後は保存済みレイアウトを復元し、対応エージェントは再開できます（元プロセスは残りません）。[セッション状態 →](https://herdr.dev/ja/docs/session-state/)
 - **複数マシンを一つの窓で** — ローカルと保存済み SSH を並べ、エージェント一覧をまとめ、接続ごとに独立して再接続できます。[リモートマシン →](https://herdr.dev/ja/docs/connecting-machines/)
@@ -146,19 +146,19 @@ just agent-turns --coder coder --reviewer reviewer --turns 10 \
   --goal "..." --notes-dir /var/tmp/herdr-turns-notes --workdir "$PWD"
 ```
 
-詳細は [`FORK.md`](../../FORK.md#マルチエージェント自動化自己進化) と [`.agents/skills/herdr-self-evolve/SKILL.md`](../../.agents/skills/herdr-self-evolve/SKILL.md) を参照してください。
+詳細は [`独自改良.md`](../../独自改良.md#マルチエージェント自動化自己進化) と [`.agents/skills/herdr-self-evolve/SKILL.md`](../../.agents/skills/herdr-self-evolve/SKILL.md) を参照してください。
 
 ### チームモード（`turn-team`）
 
 リーダー 1 人とメンバー最大 3 人で、目的に向かって step を回す進行役です（既定 10 step、再開を含めて最大 20 step）。TUI の右クリック「チームを開始...」で始め、「チームの状況...」で進捗を確認し、ASK や上限で止まったら「チームを再開...」で続けます（状況と再開はローカル接続のみ）。記録は作業フォルダの `team-notes/<日時>/`（`tasks.json`・`status.md`・`team.log`）に残ります。
 
-計画の書式、VERDICT による自動差し戻し、メンバーごとの役割の説明ファイル（`brief_file`）、再開の条件は [`FORK_FEATURES.md`](../../FORK_FEATURES.md#チームモードturn-team) を参照してください。
+計画の書式、VERDICT による自動差し戻し、メンバーごとの役割の説明ファイル（`brief_file`）、再開の条件は [`独自改良.md`](../../独自改良.md#チームモードturn-team) を参照してください。
 
 ### 協議モード（`turn-forum`）
 
 2〜4 人の AI が、進行役の中継なしに、互いに名指しで質問・反論・事実確認をし合います。進行役は議題・参加者・上限を渡して `herdr-turns turn-forum start --member <ペイン>=<名前> … --topic "…"` で始め、最後に結果を読んで判断します。参加者は投稿をファイルに書くだけで、配達はランナーだけがします（参加者以外のペインや作業中のペインには送りません）。まず全員の独立した意見をそろえ、そのあと手の空いた人へ未読の投稿を配ります。発言数・起床回数・時間には上限があり、使用量の上限が低い AI は発言数を下げられます。記録と結果（合意点・対立点・未回答の質問・事実の一覧）は作業フォルダの `forum-notes/<日時>/` に残ります。
 
-投稿の書式、上限、終了の条件は [`FORK_FEATURES.md`](../../FORK_FEATURES.md#協議モードturn-forum) を参照してください。
+投稿の書式、上限、終了の条件は [`独自改良.md`](../../独自改良.md#協議モードturn-forum) を参照してください。
 
 ## ドキュメント
 

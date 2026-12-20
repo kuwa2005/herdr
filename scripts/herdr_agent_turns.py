@@ -60,7 +60,7 @@ Manual multi-party (2–4 already-running named agents, no nest/split):
 
 Wave 3 (AI-driven): ``--goal-file`` / ``--task-pack``, ``--test-command``,
 per-role ``--*-arg``, bundled default constraints, ``--notify-webhook`` —
-see ``FORK.md`` 「AI駆動・自己進化（wave 3）」.
+see ``独自改良.md`` 「AI駆動・自己進化（wave 3）」.
 """
 
 from __future__ import annotations
@@ -6798,7 +6798,7 @@ def format_turn_init_usage(names: list[str]) -> str:
             "       STATUS: CONTINUE|DONE|STOP|ESCALATE",
             "     書き込み役（開発部など）は 1 人ずつ、読み取り役は並列で動く",
             "  任意: herdr-turns /auto-yes   # 確認ダイアログを自動 Yes",
-            "  詳細: FORK_FEATURES.md",
+            "  詳細: 独自改良.md",
         ]
     )
 

@@ -9,7 +9,7 @@ Allowed write roots (unless the owner goal explicitly widens scope):
 
 - `scripts/`
 - `.agents/skills/herdr-self-evolve/`
-- `FORK.md`
+- `独自改良.md`
 - `README.md`
 
 Do **not** edit `src/` or other staged Rust / upstream cherry-pick trees.
