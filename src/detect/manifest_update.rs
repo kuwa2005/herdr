@@ -234,7 +234,7 @@ pub(crate) struct ManifestUpdateOutput {
 }
 
 pub(crate) fn check_and_update() -> Result<ManifestUpdateOutput, String> {
-    check_and_update_from_url(&catalog_url())
+    check_and_update_from_url(&catalog_url()?)
 }
 
 fn check_and_update_from_url(url: &str) -> Result<ManifestUpdateOutput, String> {
@@ -499,17 +499,83 @@ fn state_root() -> PathBuf {
     crate::config::state_dir().join("agent-detection")
 }
 
-fn catalog_url() -> String {
-    std::env::var(CATALOG_URL_ENV)
+/// The catalog URL, honouring the override only for `https://` and local
+/// `file:///` URLs. The override changes which detection rules Herdr trusts,
+/// so it is logged whenever it is active. The URL itself is not logged because
+/// it may carry credentials in its userinfo or query.
+fn catalog_url() -> Result<String, String> {
+    let Some(value) = std::env::var(CATALOG_URL_ENV)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string())
+    else {
+        return Ok(DEFAULT_CATALOG_URL.to_string());
+    };
+    let scheme = catalog_url_scheme(&value).ok_or_else(|| {
+        format!("{CATALOG_URL_ENV} must be an https:// URL or a local file:/// URL")
+    })?;
+    tracing::warn!(
+        scheme,
+        "agent detection catalog URL is overridden by {CATALOG_URL_ENV}"
+    );
+    Ok(value)
+}
+
+/// Only HTTPS and local files (an empty `file://` authority) are allowed.
+fn catalog_url_scheme(url: &str) -> Option<&'static str> {
+    if url.starts_with("https://") {
+        Some("https")
+    } else if url.starts_with("file:///") {
+        Some("file")
+    } else {
+        None
+    }
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
+    match catalog_url_scheme(url) {
+        Some("https") => fetch_https_text(url),
+        Some(_) => read_local_text(url),
+        None => Err("agent detection manifests must use https:// or file:///".to_string()),
+    }
+}
+
+/// Reads a `file:///` URL directly instead of handing it to curl, so the
+/// HTTPS-only curl used for remote catalogs never needs to allow `file`.
+fn read_local_text(url: &str) -> Result<String, String> {
+    let path = local_file_path(url).ok_or_else(|| format!("invalid local file URL {url}"))?;
+    let file = std::fs::File::open(&path).map_err(|err| format!("failed to read {url}: {err}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_FETCH_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {url}: {err}"))?;
+    if bytes.len() > MAX_FETCH_BYTES {
+        return Err(format!(
+            "response from {url} exceeded {MAX_FETCH_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| format!("response was not UTF-8: {err}"))
+}
+
+/// `file:///tmp/x` is `/tmp/x`; `file:///C:/x` is `C:/x`. Remote authorities
+/// such as `file://host/x` are refused before this point.
+fn local_file_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file:///")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let is_drive_path = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    Some(if is_drive_path {
+        PathBuf::from(rest)
+    } else {
+        PathBuf::from(format!("/{rest}"))
+    })
+}
+
+fn fetch_https_text(url: &str) -> Result<String, String> {
     let max_fetch_bytes = MAX_FETCH_BYTES.to_string();
-    let mut child = crate::noninteractive_process::curl_command()
+    let mut child = crate::noninteractive_process::https_curl_command()
         .args([
             "-sfL",
             "--retry",
@@ -588,6 +654,60 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_override_allows_only_https_and_local_files() {
+        assert_eq!(
+            catalog_url_scheme("https://example.com/index.toml"),
+            Some("https")
+        );
+        assert_eq!(catalog_url_scheme("file:///tmp/index.toml"), Some("file"));
+        for refused in [
+            "http://example.com/index.toml",
+            "file://host/share/index.toml",
+            "ftp://example.com/index.toml",
+            "HTTPS://example.com/index.toml",
+            "/tmp/index.toml",
+        ] {
+            assert_eq!(catalog_url_scheme(refused), None, "{refused}");
+            assert!(fetch_text(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn local_file_urls_map_to_paths() {
+        assert_eq!(
+            local_file_path("file:///tmp/index.toml"),
+            Some(PathBuf::from("/tmp/index.toml"))
+        );
+        assert_eq!(
+            local_file_path("file:///C:/catalog/index.toml"),
+            Some(PathBuf::from("C:/catalog/index.toml"))
+        );
+        assert_eq!(local_file_path("file:///"), None);
+        assert_eq!(local_file_path("https://example.com/x"), None);
+    }
+
+    #[test]
+    fn local_file_reads_are_size_limited() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-manifest-update-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.toml");
+        fs::write(&path, vec![b'a'; MAX_FETCH_BYTES + 1]).unwrap();
+        let url = format!(
+            "file:///{}",
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let error = fetch_text(&url).expect_err("oversized local catalog");
+        assert!(error.contains("exceeded"), "{error}");
+        fs::write(&path, "schema_version = 1").unwrap();
+        assert_eq!(fetch_text(&url).unwrap(), "schema_version = 1");
+        let _ = fs::remove_dir_all(&dir);
+    }
     fn remote_manifest(version: &str, contains: &str) -> String {
         remote_manifest_for("codex", version, contains)
     }
