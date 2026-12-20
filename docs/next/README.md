@@ -154,6 +154,12 @@ just agent-turns --coder coder --reviewer reviewer --turns 10 \
 
 計画の書式、VERDICT による自動差し戻し、メンバーごとの役割の説明ファイル（`brief_file`）、再開の条件は [`FORK_FEATURES.md`](../../FORK_FEATURES.md#チームモードturn-team) を参照してください。
 
+### 協議モード（`turn-forum`）
+
+2〜4 人の AI が、進行役の中継なしに、互いに名指しで質問・反論・事実確認をし合います。進行役は議題・参加者・上限を渡して `herdr-turns turn-forum start --member <ペイン>=<名前> … --topic "…"` で始め、最後に結果を読んで判断します。参加者は投稿をファイルに書くだけで、配達はランナーだけがします（参加者以外のペインや作業中のペインには送りません）。まず全員の独立した意見をそろえ、そのあと手の空いた人へ未読の投稿を配ります。発言数・起床回数・時間には上限があり、使用量の上限が低い AI は発言数を下げられます。記録と結果（合意点・対立点・未回答の質問・事実の一覧）は作業フォルダの `forum-notes/<日時>/` に残ります。
+
+投稿の書式、上限、終了の条件は [`FORK_FEATURES.md`](../../FORK_FEATURES.md#協議モードturn-forum) を参照してください。
+
 ## ドキュメント
 
 公開ドキュメントは [herdr.dev/ja/docs](https://herdr.dev/ja/docs/) を参照してください。  
