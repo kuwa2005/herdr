@@ -468,7 +468,8 @@ pub(crate) fn ensure_private_socket_parent(parent: &Path) -> std::io::Result<()>
         Some(problem) => Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "refusing socket directory {}: {problem}; choose a directory only you can write",
+                "refusing socket directory {}: {problem}; run `chmod 700 {}` if you own it, or choose a directory only you can write",
+                checked.display(),
                 checked.display()
             ),
         )),

@@ -62,7 +62,7 @@ fn spawn_server_with_env(
     extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
-    fs::create_dir_all(runtime_dir).unwrap();
+    support::create_private_dir(runtime_dir);
     fs::write(
         config_home.join("herdr/config.toml"),
         "onboarding = false\n",
@@ -106,7 +106,7 @@ fn spawn_named_session_server(
     session_name: &str,
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr-dev")).unwrap();
-    fs::create_dir_all(runtime_dir).unwrap();
+    support::create_private_dir(runtime_dir);
     fs::write(
         config_home.join("herdr-dev/config.toml"),
         "onboarding = false\n",
@@ -141,7 +141,7 @@ fn spawn_named_session_server(
 
 fn spawn_default_session_server(config_home: &Path, runtime_dir: &Path) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr-dev")).unwrap();
-    fs::create_dir_all(runtime_dir).unwrap();
+    support::create_private_dir(runtime_dir);
     fs::write(
         config_home.join("herdr-dev/config.toml"),
         "onboarding = false\n",
@@ -183,7 +183,7 @@ fn spawn_server_with_args_and_socket_env(
     client_socket_env: Option<&Path>,
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr-dev")).unwrap();
-    fs::create_dir_all(runtime_dir).unwrap();
+    support::create_private_dir(runtime_dir);
     fs::write(
         config_home.join("herdr-dev/config.toml"),
         "onboarding = false\n",
