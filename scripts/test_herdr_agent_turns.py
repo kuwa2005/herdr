@@ -6540,6 +6540,67 @@ class TurnForumTests(unittest.TestCase):
         self.assertTrue((forum.run_dir / "posts" / "0002.md").exists())
         self.assertIn("Q1", (forum.run_dir / "transcript.md").read_text(encoding="utf-8"))
 
+    def test_rejections_carry_a_code_without_the_input(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        self._take(forum, "b", {"TO": "*", "KIND": "question", "body": "全員に聞く"})
+        self._take(forum, "a", {"TO": "zz-secret-name", "KIND": "agree", "IN_REPLY_TO": "1", "body": "x"},
+                   wake="w002")
+        self.assertEqual([r["code"] for r in forum.rejections], ["star-question", "to-invalid"])
+        log = (forum.run_dir / "forum.log").read_text(encoding="utf-8")
+        self.assertIn("event=rejected block=1 code=star-question", log)
+        self.assertIn("code=to-invalid", log)
+        forum.save()
+        saved = json.loads((forum.run_dir / "forum.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["rejections"], 2)
+        self.assertEqual(
+            saved["rejection_details"],
+            [{"member": "b", "wake": "w001", "block": 1, "code": "star-question"},
+             {"member": "a", "wake": "w002", "block": 1, "code": "to-invalid"}],
+        )
+        self.assertNotIn("zz-secret-name", json.dumps(saved, ensure_ascii=False))
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("b w001 の 1 通目: 全員宛て（*）の質問（star-question）", result)
+        self.assertNotIn("zz-secret-name", result)
+        self.assertTrue(all(code in turns.FORUM_REJECT_LABELS for code in ("other", "opening-only")))
+
+    def test_opening_rejects_fact_with_code_and_note_says_so(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        note = forum.note_text(forum.members["a"], "w001", 0, forum.run_dir / "o.md", "n")
+        self.assertIn("確かめた事実や出典は open の本文に書いてください", note)
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "https://example.org", "body": "F"},
+                   {"TO": "*", "KIND": "open", "body": "意見"})
+        self.assertEqual([r["code"] for r in forum.rejections], ["opening-only"])
+        self.assertEqual([p.kind for p in forum.posts], ["open"])
+
+    def test_note_lists_own_accepted_posts(self) -> None:
+        forum = self._discussion("a", "b")
+        self._take(forum, "a", {"TO": "b", "KIND": "question", "body": "Q"})
+        self._take(forum, "b", {"TO": "a", "KIND": "answer", "IN_REPLY_TO": "1", "body": "A"})
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "unverified", "body": "F"}, wake="w003")
+        note = forum.note_text(forum.members["a"], "w004", len(forum.posts), forum.run_dir / "o.md", "n")
+        own = note.split("## あなたの投稿", 1)[1].split("##", 1)[0]
+        self.assertIn("- #1 [question] → b", own)
+        self.assertIn("- #3 [fact] → *", own)
+        self.assertNotIn("#2", own)
+
+    def test_result_shows_stop_reason_and_unseen_rebuttals(self) -> None:
+        forum = self._discussion("a", "b", "c", c={"max_posts": 1})
+        self._take(forum, "a", {"TO": "b", "KIND": "question", "body": "Q"})
+        self._take(forum, "c", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})
+        self._take(forum, "a", {"KIND": "close", "body": ""}, wake="w003")
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R2"}, wake="w004")
+        forum.members["a"].cursor = 2  # a read up to #2, then closed; #4 never reached it
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("| 停止理由 |", result)
+        self.assertRegex(result, r"\| a \|.*\| close \|")
+        self.assertRegex(result, r"\| c \|.*\| 発言の上限 \|")
+        unseen = result.split("## 本人に届かなかった名指しの反論", 1)[1].split("##", 1)[0]
+        self.assertIn("#4（b）→ a（← #1）: a の停止理由は close", unseen)
+        self.assertNotIn("#2（c）", unseen)
+
     def test_block_rules(self) -> None:
         forum = self._discussion("a", "b", "c")
         self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q"})

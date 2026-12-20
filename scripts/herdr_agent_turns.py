@@ -10578,6 +10578,34 @@ FORUM_PHASE_TITLES = {
     FORUM_PHASE_DISCUSSION: "相互の議論",
     FORUM_PHASE_CLOSING: "終了処理",
 }
+# Rejection codes as the moderator sees them (RESULT.md); fixed text, never the member's input.
+FORUM_REJECT_LABELS = {
+    "secret": "認証情報らしき記述",
+    "format": "書式の誤り（区切り行・POST_END など）",
+    "per-wake": "1 回の起床で受理する数を超えた",
+    "from-mismatch": "FROM が本人の名前と違う",
+    "kind-unknown": "KIND が不明",
+    "opening-only": "独立意見の段階に open・pass 以外を出した",
+    "open-late": "独立意見の段階の後に open を出した",
+    "closing": "終了処理の段階に question・rebuttal を出した",
+    "to-invalid": "TO が参加者でも * でもない",
+    "to-self": "自分宛て",
+    "open-to": "open の TO が * でない",
+    "star-question": "全員宛て（*）の質問",
+    "reply-invalid": "IN_REPLY_TO が番号でない",
+    "reply-missing-post": "IN_REPLY_TO の投稿が無い",
+    "reply-required": "IN_REPLY_TO が無い",
+    "source-missing": "fact に SOURCE が無い",
+    "empty": "本文が無い",
+    "too-long": "本文が長すぎる",
+    "member-posts": "本人の発言数の上限",
+    "total-posts": "全体の発言数の上限",
+    "star-limit": "全員宛ての上限",
+    "open-questions": "答え待ちの質問が多すぎる",
+    "repeat-question": "同じ相手への質問の連続",
+    "other": "その他",
+}
+
 FORUM_OUTCOME_TITLES = {
     "quiet": "配達する仕事が無くなった",
     "all-closed": "全員が close または上限に達した",
@@ -11061,6 +11089,10 @@ class ForumRun:
                 "secret_rejections": [
                     {k: v for k, v in hit.items() if k != "reason"} for hit in self.secret_hits
                 ],
+                # Codes only: a reason text can quote what the member wrote.
+                "rejection_details": [
+                    {k: r[k] for k in ("member", "wake", "block", "code")} for r in self.rejections
+                ],
             }
             tmp = self.run_dir / "forum.json.tmp"
             try:
@@ -11205,55 +11237,55 @@ class ForumRun:
         """``(reason, secret_pattern, fields)``; empty reason = acceptable."""
         pattern = forum_secret_match(block.get("raw") or "")
         if pattern:
-            return "認証情報らしき記述があるため受理しません（値は記録していません）", pattern, {}
+            return "認証情報らしき記述があるため受理しません（値は記録していません）", pattern, {"code": "secret"}
         if block.get("error"):
-            return str(block["error"]), None, {}
+            return str(block["error"]), None, {"code": "format"}
         if accepted >= FORUM_ACCEPT_PER_WAKE:
-            return f"1 回の起床で受理するのは {FORUM_ACCEPT_PER_WAKE} 通までです", None, {}
+            return f"1 回の起床で受理するのは {FORUM_ACCEPT_PER_WAKE} 通までです", None, {"code": "per-wake"}
         headers = block["headers"]
         body = block["body"]
         sender = headers.get("FROM", "").strip()
         if sender and self.resolve_member(sender) != member.name:
-            return f"FROM（{_truncate_chars(sender, 40)}）があなたの名前と一致しません", None, {}
+            return f"FROM（{_truncate_chars(sender, 40)}）があなたの名前と一致しません", None, {"code": "from-mismatch"}
         kind = headers.get("KIND", "").strip().lower()
         if kind not in FORUM_KINDS:
-            return f"KIND は {' / '.join(FORUM_KINDS)} のどれかです", None, {}
+            return f"KIND は {' / '.join(FORUM_KINDS)} のどれかです", None, {"code": "kind-unknown"}
         if self.phase == FORUM_PHASE_OPENING and kind not in {"open", "pass"}:
-            return "独立意見の段階では open か pass だけを受け付けます", None, {}
+            return "独立意見の段階では open か pass だけを受け付けます", None, {"code": "opening-only"}
         if self.phase != FORUM_PHASE_OPENING and kind == "open":
-            return "open は独立意見の段階だけです", None, {}
+            return "open は独立意見の段階だけです", None, {"code": "open-late"}
         if self.phase == FORUM_PHASE_CLOSING and kind in {"question", "rebuttal"}:
-            return "終了処理の段階では question と rebuttal を受け付けません", None, {}
+            return "終了処理の段階では question と rebuttal を受け付けません", None, {"code": "closing"}
         to_raw = headers.get("TO", "").strip()
         if not to_raw and kind in {"pass", "close", "open"}:
             to_raw = FORUM_BROADCAST
         to = self.resolve_to(to_raw) if to_raw else None
         if to is None:
-            return f"TO（{_truncate_chars(to_raw, 40) or '空'}）は参加者の名前か * だけです", None, {}
+            return f"TO（{_truncate_chars(to_raw, 40) or '空'}）は参加者の名前か * だけです", None, {"code": "to-invalid"}
         if to == member.name:
-            return "自分宛てには送れません", None, {}
+            return "自分宛てには送れません", None, {"code": "to-self"}
         if kind == "open" and to != FORUM_BROADCAST:
-            return "open は TO: * で書きます", None, {}
+            return "open は TO: * で書きます", None, {"code": "open-to"}
         if kind == "question" and to == FORUM_BROADCAST:
-            return "全員宛て（*）の質問は受け付けません。全員に聞きたいときは、名指しで 1 人ずつ聞いてください", None, {}
+            return "全員宛て（*）の質問は受け付けません。全員に聞きたいときは、名指しで 1 人ずつ聞いてください", None, {"code": "star-question"}
         reply_raw = headers.get("IN_REPLY_TO", "").strip().lstrip("#")
         reply_to: int | None = None
         if reply_raw:
             try:
                 reply_to = int(reply_raw)
             except ValueError:
-                return f"IN_REPLY_TO（{_truncate_chars(reply_raw, 20)}）は投稿番号です", None, {}
+                return f"IN_REPLY_TO（{_truncate_chars(reply_raw, 20)}）は投稿番号です", None, {"code": "reply-invalid"}
             if not 1 <= reply_to <= len(self.posts):
-                return f"IN_REPLY_TO の投稿 #{reply_to} はありません", None, {}
+                return f"IN_REPLY_TO の投稿 #{reply_to} はありません", None, {"code": "reply-missing-post"}
         if kind in FORUM_REPLY_KINDS and reply_to is None:
-            return f"{kind} には IN_REPLY_TO（応答先の投稿番号）が必要です", None, {}
+            return f"{kind} には IN_REPLY_TO（応答先の投稿番号）が必要です", None, {"code": "reply-required"}
         source = headers.get("SOURCE", "").strip()
         if kind == "fact" and not source:
-            return "fact には SOURCE（出典、または unverified）が必要です", None, {}
+            return "fact には SOURCE（出典、または unverified）が必要です", None, {"code": "source-missing"}
         if kind in FORUM_COUNTED_KINDS and not body:
-            return "本文がありません", None, {}
+            return "本文がありません", None, {"code": "empty"}
         if len(body) > self.max_chars:
-            return f"本文が {self.max_chars} 文字を超えています", None, {}
+            return f"本文が {self.max_chars} 文字を超えています", None, {"code": "too-long"}
         over_limit = False
         if kind in FORUM_COUNTED_KINDS:
             if member.posts >= member.max_posts:
@@ -11270,24 +11302,24 @@ class ForumRun:
                         f"あなたの発言数の上限（{member.max_posts}）に達しています。"
                         "以後は pass・close と、あなた宛ての質問への answer だけ受理します",
                         None,
-                        {},
+                        {"code": "member-posts"},
                     )
             if self.counted_total() >= self.total_posts:
-                return "全体の発言数の上限に達しています", None, {}
+                return "全体の発言数の上限に達しています", None, {"code": "total-posts"}
             if kind != "open" and to == FORUM_BROADCAST and member.star_posts >= self.star_per_member:
-                return f"全員宛て（*）の上限（{self.star_per_member}）に達しています", None, {}
+                return f"全員宛て（*）の上限（{self.star_per_member}）に達しています", None, {"code": "star-limit"}
             if kind == "question":
                 if self.open_questions_by(member.name) >= FORUM_MAX_OPEN_QUESTIONS:
                     return (
                         f"答えを待っている質問が {FORUM_MAX_OPEN_QUESTIONS} 件あります。答えが来てから質問してください",
                         None,
-                        {},
+                        {"code": "open-questions"},
                     )
                 tail = member.recent[-FORUM_MAX_CONSECUTIVE_QUESTIONS:]
                 if len(tail) == FORUM_MAX_CONSECUTIVE_QUESTIONS and all(
                     item == ("question", to) for item in tail
                 ):
-                    return f"同じ相手への質問は {FORUM_MAX_CONSECUTIVE_QUESTIONS} 回続けてまでです", None, {}
+                    return f"同じ相手への質問は {FORUM_MAX_CONSECUTIVE_QUESTIONS} 回続けてまでです", None, {"code": "repeat-question"}
         return "", None, {
             "kind": kind, "to": to, "reply_to": reply_to, "source": source, "body": body,
             "over_limit": over_limit,
@@ -11373,7 +11405,10 @@ class ForumRun:
             for index, block in enumerate(blocks, 1):
                 reason, pattern, fields = self.check_block(member, block, accepted)
                 if reason:
-                    record = {"member": member.name, "wake": wake, "block": index, "reason": reason}
+                    record = {
+                        "member": member.name, "wake": wake, "block": index, "reason": reason,
+                        "code": fields.get("code", "other"),
+                    }
                     if pattern:
                         record["pattern"] = pattern
                         record["outbox"] = str(outbox)
@@ -11381,7 +11416,7 @@ class ForumRun:
                     self.rejections.append(record)
                     member.notices.append(f"{wake} の {index} 通目を受理しませんでした: {reason}")
                     self.log(
-                        f"member={member.name} wake={wake} event=rejected block={index}"
+                        f"member={member.name} wake={wake} event=rejected block={index} code={record['code']}"
                         + (f" pattern={pattern}" if pattern else "")
                     )
                     continue
@@ -11419,6 +11454,8 @@ class ForumRun:
                 "",
                 "他の参加者の意見はまだ見せません。議題についてのあなたの独立した意見を、"
                 "KIND: open（TO: *）で 1 通書いてください。言うことがなければ KIND: pass。",
+                "この段階では open と pass 以外（fact・question など）は受理しません。"
+                "確かめた事実や出典は open の本文に書いてください。fact は次の段階から出せます。",
                 "",
             ]
         else:
@@ -11444,6 +11481,12 @@ class ForumRun:
                 p for p in self.posts[:upto]
                 if p.kind == "question" and p.to == member.name and not self.answered(p)
             ]
+            own = [p for p in self.posts if p.sender == member.name]
+            lines += ["", "## あなたの投稿（受理済み。引用するときはこの番号を使う）", ""]
+            lines += [
+                f"- #{p.seq} [{p.kind}] → {p.to}" + (f"（← #{p.reply_to}）" if p.reply_to else "")
+                for p in own
+            ] or ["（なし）"]
             lines += ["", "## あなた宛てで、まだ答えのない質問", ""]
             lines += [f"- #{p.seq}（{p.sender} から）" for p in pending] or ["（なし）"]
             lines.append("")
@@ -11735,6 +11778,31 @@ class ForumRun:
             "opens": opens,
         }
 
+    def stop_reason(self, member: ForumMember) -> str:
+        """Why *member* stopped (shown in RESULT.md): close is not the same as a limit."""
+        if member.closed:
+            return "close"
+        if member.posts >= member.max_posts:
+            return "発言の上限"
+        if member.wakes >= member.max_wakes:
+            return "起床の上限"
+        if not member.reachable():
+            return "応答不能"
+        return "途中（協議の終了で止まった）"
+
+    def unseen_rebuttals(self) -> list[str]:
+        """Rebuttals addressed by name that their target never had delivered."""
+        items = []
+        for m in self.members.values():
+            for p in self.unread_for(m.name):
+                if p.kind == "rebuttal" and p.to == m.name:
+                    items.append(
+                        f"#{p.seq}（{p.sender}）→ {m.name}"
+                        + (f"（← #{p.reply_to}）" if p.reply_to else "")
+                        + f": {m.name} の停止理由は {self.stop_reason(m)}"
+                    )
+        return items
+
     def write_result(self) -> None:
         data = self.result_data()
         lines = [
@@ -11749,13 +11817,14 @@ class ForumRun:
             "",
             "## 参加者",
             "",
-            "| 名前 | ペイン | 状態 | 起床 | 発言 | 全員宛て | close |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| 名前 | ペイン | 状態 | 起床 | 発言 | 全員宛て | close | 停止理由 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for m in self.members.values():
             lines.append(
                 f"| {m.name} | {m.label or m.pane} | {m.state} | {m.wakes}/{m.max_wakes} | "
-                f"{m.posts}/{m.max_posts} | {m.star_posts}/{self.star_per_member} | {'済' if m.closed else '-'} |"
+                f"{m.posts}/{m.max_posts} | {m.star_posts}/{self.star_per_member} | {'済' if m.closed else '-'} | "
+                f"{self.stop_reason(m)} |"
             )
 
         def section(title: str, items: list[str]) -> None:
@@ -11772,12 +11841,16 @@ class ForumRun:
         section("未回答の質問", data["unanswered"])
         section("事実の一覧（fact。出典は本人の申告で、ランナーは確かめていない）", data["facts"])
         section(
-            "上限・終了処理で受理しなかった投稿",
+            "受理しなかった投稿（理由は定型の分類。本人への通知に詳しい理由、outbox に原文がある）",
             [
-                f"{r['member']} {r['wake']} の {r['block']} 通目: {r['reason']}"
+                f"{r['member']} {r['wake']} の {r['block']} 通目: "
+                f"{FORUM_REJECT_LABELS.get(r['code'], r['code'])}（{r['code']}）"
                 for r in self.rejections
-                if "上限" in r["reason"] or "終了処理" in r["reason"]
             ],
+        )
+        section(
+            "本人に届かなかった名指しの反論（close・上限などで、その後の配達が無かった）",
+            self.unseen_rebuttals(),
         )
         section(
             "未配達の未読（終了時に、まだ配達していなかった自分宛て・全員宛ての投稿の数）",
