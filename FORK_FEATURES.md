@@ -539,6 +539,33 @@ REPLY_END
 - ハブの部下のペインは実行中の記録に載らないため、ハブの部下のペインでも協議を始められてしまいます（対話・チームと同じ、既存の穴）。
 - 開始時の参加者の名前は、サーバー全体のペイン名・エージェント名から探します。別のタブに同じ名前があると取り違えることがあります（対話・チームと同じ）。開始後はペイン ID に固定するので、実行中に取り違えることはありません。迷うときは `--member` にペイン ID を書いてください。
 
+## 送信の安全と追跡（agent prompt --require-idle と送信ログ）
+
+AI エージェントを道具から操るときに、「作業中の相手に割り込まない」「どのペインに届いたかを後から追える」ための機能です。
+
+### `herdr agent prompt --require-idle`
+
+```bash
+herdr agent prompt reviewer "…" --require-idle
+```
+
+- 相手の状態（`agent_status`）が `idle` か `done` のときだけ送ります。`working`・`unknown` は、文字を入力する前にエラー `agent_not_idle` で断ります。`blocked` は、これまでどおり `agent_blocked` で断ります。
+- 旗を付けないときの動きは、これまでと同じです（作業中の相手にも送れます）。
+- 状態の検出には遅れがあるので、割り込みを完全には防げません。「送る直前に見た状態が idle/done だった」ことを保証するものです。
+- 古いサーバーはこの旗を知らずに無視して送ってしまうので、CLI は送る前にサーバーの能力（`agent_prompt_require_idle`）を確かめ、無ければ何も送らずに `capability_unavailable` で終わります。サーバーを新しい herdr で起動し直してください。
+
+### 送信ログ（宛先のペインを残す。本文は残さない）
+
+サーバーログ（`herdr-server.log`）に、入力系の要求ごとに次の行が出ます（kuwa2005/herdr #66）。
+
+| event | 出るとき | 主な欄 |
+| --- | --- | --- |
+| `api.input.target` | `agent.prompt`、`pane.send_text`・`pane.send_input`（`pane run`）・`pane.send_keys` の要求1件につき1行。断ったときも出ます | `request_id`、`method`、`input_target`（渡された宛先の文字。64文字を超えるものは本文の書き間違いとみなして書かない）、`pane_id`（解決後。分からなければ `-`）、`text_chars`（文字数）、`key_count`（キーの数）、`outcome`（`queued`＝送信の列に入れた・`sent`・`rejected`・`submit_failed`）、`error_code`（断ったときのエラーコード。`agent_not_idle` など） |
+| `api.input.completed` | `agent.prompt` の送信が終わったとき | `request_id`、`pane_id`、`outcome`（`completed`＝文字と Enter を書き終えた・`timeout`＝入力の前に時間切れ・`failed`） |
+
+- 送った本文はログに書きません（認証情報がログに残らないように）。本文の記録は、これまでどおりセッションの記録（`[session] journal`）の設定に従います。
+- `completed` は「文字と Enter を書き終えた」ことで、相手が回答を書き終えたことではありません。
+
 ---
 
 ## 4. よく使うコマンド早見表

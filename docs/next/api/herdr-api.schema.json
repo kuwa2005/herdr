@@ -1230,6 +1230,10 @@
       "$defs": {
         "AgentPromptParams": {
           "properties": {
+            "require_idle": {
+              "description": "Refuse before typing unless the agent status is idle or done.\nServers that support this advertise `agent_prompt_require_idle`.",
+              "type": "boolean"
+            },
             "target": {
               "type": "string"
             },
@@ -10420,6 +10424,11 @@
         },
         "ServerCapabilities": {
           "properties": {
+            "agent_prompt_require_idle": {
+              "default": false,
+              "description": "Supports `require_idle` on `agent.prompt`. Clients must not send the\nfield to servers without this capability: older servers ignore it.",
+              "type": "boolean"
+            },
             "detached_server_daemon": {
               "default": false,
               "type": "boolean"

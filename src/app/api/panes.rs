@@ -1914,6 +1914,28 @@ impl App {
         id: String,
         params: PaneSendTextParams,
     ) -> String {
+        let input_target = params.pane_id.clone();
+        let text_chars = params.text.chars().count();
+        let key_count = 0;
+        let pane_id = self
+            .parse_pane_id(&params.pane_id)
+            .and_then(|(ws_idx, pane_id)| self.public_pane_id(ws_idx, pane_id));
+        let response = self.pane_send_text_inner(id.clone(), params);
+        let code = super::agents::error_code_of(&response);
+        crate::logging::api_input_target(&crate::logging::InputRoute {
+            request_id: &id,
+            method: "pane.send_text",
+            input_target: &input_target,
+            pane_id: pane_id.as_deref(),
+            text_chars,
+            key_count,
+            stage: if code.is_some() { "rejected" } else { "sent" },
+            error_code: code.as_deref(),
+        });
+        response
+    }
+
+    fn pane_send_text_inner(&mut self, id: String, params: PaneSendTextParams) -> String {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
@@ -1932,6 +1954,28 @@ impl App {
         id: String,
         params: PaneSendInputParams,
     ) -> String {
+        let input_target = params.pane_id.clone();
+        let text_chars = params.text.chars().count();
+        let key_count = params.keys.len();
+        let pane_id = self
+            .parse_pane_id(&params.pane_id)
+            .and_then(|(ws_idx, pane_id)| self.public_pane_id(ws_idx, pane_id));
+        let response = self.pane_send_input_inner(id.clone(), params);
+        let code = super::agents::error_code_of(&response);
+        crate::logging::api_input_target(&crate::logging::InputRoute {
+            request_id: &id,
+            method: "pane.send_input",
+            input_target: &input_target,
+            pane_id: pane_id.as_deref(),
+            text_chars,
+            key_count,
+            stage: if code.is_some() { "rejected" } else { "sent" },
+            error_code: code.as_deref(),
+        });
+        response
+    }
+
+    fn pane_send_input_inner(&mut self, id: String, params: PaneSendInputParams) -> String {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
@@ -2037,6 +2081,28 @@ impl App {
         id: String,
         params: PaneSendKeysParams,
     ) -> String {
+        let input_target = params.pane_id.clone();
+        let text_chars = 0;
+        let key_count = params.keys.len();
+        let pane_id = self
+            .parse_pane_id(&params.pane_id)
+            .and_then(|(ws_idx, pane_id)| self.public_pane_id(ws_idx, pane_id));
+        let response = self.pane_send_keys_inner(id.clone(), params);
+        let code = super::agents::error_code_of(&response);
+        crate::logging::api_input_target(&crate::logging::InputRoute {
+            request_id: &id,
+            method: "pane.send_keys",
+            input_target: &input_target,
+            pane_id: pane_id.as_deref(),
+            text_chars,
+            key_count,
+            stage: if code.is_some() { "rejected" } else { "sent" },
+            error_code: code.as_deref(),
+        });
+        response
+    }
+
+    fn pane_send_keys_inner(&mut self, id: String, params: PaneSendKeysParams) -> String {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };

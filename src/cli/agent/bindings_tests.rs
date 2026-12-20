@@ -212,3 +212,11 @@ fn agent_projection_clap_relations_and_help_before_transport() {
         );
     }
 }
+
+#[test]
+fn agent_prompt_require_idle_flag_sets_field_only_when_given() {
+    let with_flag = params(&["prompt", "reviewer", "hi", "--require-idle"]);
+    assert_eq!(with_flag["require_idle"], true);
+    let without = params(&["prompt", "reviewer", "hi"]);
+    assert!(without.get("require_idle").is_none(), "{without}");
+}

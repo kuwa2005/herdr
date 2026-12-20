@@ -75,6 +75,7 @@ fn default_capabilities() -> Option<ServerCapabilities> {
         surface_interest: true,
         health_check: true,
         ssh_agent_registration: false,
+        agent_prompt_require_idle: true,
     })
 }
 
@@ -1026,6 +1027,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
+                require_idle: false,
             }),
         },
         &tx,
@@ -1051,6 +1053,16 @@ fn error_response_json(id: String, code: &str, message: String) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+
+    #[test]
+    fn default_capabilities_advertise_agent_prompt_require_idle() {
+        assert!(
+            super::default_capabilities()
+                .unwrap()
+                .agent_prompt_require_idle
+        );
+    }
+
     use super::*;
     use interprocess::local_socket::traits::Listener as _;
     use std::collections::HashMap;
@@ -1401,6 +1413,7 @@ mod tests {
                 surface_interest: true,
                 health_check: true,
                 ssh_agent_registration: false,
+                agent_prompt_require_idle: false,
             }),
             None,
             None,
