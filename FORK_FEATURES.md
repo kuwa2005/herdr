@@ -568,6 +568,38 @@ herdr agent prompt reviewer "…" --require-idle
 
 ---
 
+## 単発の問い（turn-ask）
+
+進行役が、すでに AI が動いている 1 ペインへ問いを送り、回答を**ファイル**で受け取るためのコマンドです。画面（`herdr pane read`）は読みません。長い回答が欠けることがあるためです。
+
+```bash
+herdr-turns turn-ask --pane w3F:p4 --out /path/answer.md \
+  --prompt-file question.md [--timeout-min 15]
+herdr-turns turn-ask --pane worker --out /path/answer.md \
+  --prompt "この差分の要点を書いて"
+```
+
+- `--pane` は pane_id か一意なラベル。`--out` は回答ファイルの絶対パス。問いは `--prompt` か `--prompt-file` のどちらか一方。同じラベルが複数あるときは送らず、終了コード 2 です。
+- 送る前に、相手の `agent_status` が `idle` か `done` になるまで待ちます。`working` と `blocked` は待ちます。`unknown`、ペインが無い、状態が取れないときは送らず、終了コード 2 です。
+- 送ったあとは、`working` を最大 15 秒待ち、そのあと `idle` / `done` / `blocked` まで待ちます。回答ファイルが先にそろっても、相手が落ち着くまで短い上限つきで待ってから返します。
+- 問いの本文のあとに、回答を `--out` に書くこと、1行目は今回の照合用の値（nonce）だけ、最終行は `ANSWER_END` だけ、という指示を付けます。
+- 受理するのは、1行目が nonce と完全一致し、かつ最終行が `ANSWER_END` のときだけです。書きかけは受理しません。古い回答ファイルは消さず、nonce の不一致で弾きます。
+- 回答がそろわないときは 1 回だけ催促します。画面を読んで代わりにしません。
+- `herdr agent prompt --wait` は使いません（短い待ちで `agent_prompt_stalled` になるため）。`--wait` なしで送り、状態を見て完了を待ちます。
+
+終了コード:
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 受理（今回の nonce と終端行がそろった） |
+| 1 | 送ったが回答がそろわない（時間切れを含む） |
+| 2 | 送る前に中止（送っていないと確かめられる場合だけ） |
+| 3 | 配送不明（prompt を呼んだ後の異常。再送の根拠にしない） |
+
+標準出力の最後の 1 行は、機械が読む JSON です。例: `{"result":"accepted","pane":"w3F:p4","out":"/path/answer.md","nonce":"NONCE-…"}`。
+
+---
+
 ## 4. よく使うコマンド早見表
 
 | やりたいこと | コマンド |
@@ -586,6 +618,7 @@ herdr agent prompt reviewer "…" --require-idle
 | ペイン間対話の停止・進捗 | 対話中は両方のペインのサイドバーの状態が `対話中 2/3 ⇄ 相手名` になる（表示用メタデータ source `user:herdr-dialog`、token `herdr_dialog`）。どちらのペインでも右クリック「対話を停止」（対話中は「ペイン間で対話...」は出ない）。止めた後も相手の返信待ちで最大 `--timeout-min` 分（既定 20 分）動くことがある。対話中のペインではハブを開始できず、ハブ実行中の boss では対話を開始できない |
 | チーム（最大 4 ペイン） | 右クリック「チームを開始...」（右クリックしたペインがリーダー）。目的・step 上限（1〜20、既定 10）・メンバー 1〜3（役割 impl/review/test/research か自由入力、読取/書込）を指定。実行中は「チームの状況...」で進捗表、終了後はリーダーのペインから「チームを再開...」（どちらもローカル接続のみ。`asking` なら返信欄あり）。止めるときは「チームを停止」。CLI: `herdr-turns turn-team start --leader <名前> --member <名前>=<role>[:read\|write] … --goal "…" --daemon` / `turn-team resume --run-dir <run> --extra-steps N` / `turn-team stop`。記録は `team-notes/<日時>/`（`tasks.json`・`status.md`・`team.log`）。詳細は [チームモード](#チームモードturn-team) |
 | 協議（2〜4 人、進行役の中継なし） | 進行役のペインで `herdr-turns turn-forum start --member <ペイン>=<名前>[:posts=N] … --topic "…"`（既定 daemon）。止めるときは `herdr-turns turn-forum stop`。記録と結果は `forum-notes/<日時>/RESULT.md`。詳細は [協議モード](#協議モードturn-forum) |
+| 1 ペインへ単発の問い | `herdr-turns turn-ask --pane <pane_id\|label> --out <絶対パス> --prompt-file <file>`（または `--prompt`）。回答はファイル。終了コード 0/1/2/3。詳細は [単発の問い](#単発の問いturn-ask) |
 | ペイン名で別ペインを指定 | `herdr pane rename <ID> boss` のあと `herdr agent prompt boss "…" --wait`、`herdr agent read boss`、`herdr pane read boss` など（ID・エージェント名が優先。同じペイン名が複数あるとエラー。`w1:p2` や `p_…` の形の名前は ID 扱い） |
 
 ---
