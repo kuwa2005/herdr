@@ -8753,6 +8753,11 @@ TEAM_PRESET_TITLES = {
     "research": "調査",
 }
 TEAM_RESULT_MAX_CHARS = 3000
+# Optional per-member brief file (team.toml ``brief_file``). The brief is never
+# embedded in prompts: the member is told to read it and echo its token back.
+TEAM_BRIEF_MAX_BYTES = 256 * 1024
+TEAM_BRIEF_TOKEN_RE = re.compile(r"BRIEF_TOKEN\s*[:：]\s*([A-Za-z0-9]{8,32})")
+TEAM_BRIEF_ACK_RE = re.compile(r"BRIEF_ACK\s*[:：]\s*(\S+)", re.IGNORECASE)
 # ``auto`` members take whatever work the leader assigns (implement, review,
 # verify, research). Several may be requested; build_team gives each a unique
 # key (auto, auto-2, ...) because tasks address members by role.
@@ -8774,6 +8779,7 @@ class TeamMember:
     instructions: str = ""
     deliverable: str = ""
     report_to: str = TEAM_LEADER_ROLE
+    brief_file: str = ""
     pane: str = ""
     name: str = ""
 
@@ -8794,6 +8800,7 @@ class TeamTask:
     depends_on: list[str] = field(default_factory=list)
     verdict: str | None = None
     reason: str = ""
+    warning: str = ""
     updated_at: str = ""
 
 
@@ -8821,7 +8828,67 @@ def load_team_file(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not isinstance(members, list) or not all(isinstance(m, dict) for m in members):
         raise RuntimeError(f"{path}: [[member]] entries are required")
     settings = {k: data[k] for k in ("goal", "steps", "timeout_min") if k in data}
+    for member in members:
+        brief = member.get("brief_file")
+        if isinstance(brief, str) and brief.strip():
+            # Relative to the folder of team.toml, not the current directory.
+            member["brief_file"] = str((path.parent / brief.strip()).expanduser().resolve())
     return settings, members
+
+
+def _team_fence_free_lines(text: str) -> Iterable[str]:
+    """Stripped lines outside fenced code blocks."""
+    fence_length = 0
+    for line in text.splitlines():
+        line = line.strip()
+        fence = re.fullmatch(r"(`{3,})(.*)", line)
+        if fence_length:
+            if fence and len(fence[1]) >= fence_length and not fence[2].strip():
+                fence_length = 0
+            continue
+        if fence:
+            fence_length = len(fence[1])
+            continue
+        yield line
+
+
+def read_team_brief_token(path: str) -> str:
+    """Return the single ``BRIEF_TOKEN`` of a brief file or raise RuntimeError."""
+    brief = Path(path)
+    try:
+        if not brief.is_file():
+            raise RuntimeError(f"brief_file {path} does not exist")
+        if brief.stat().st_size > TEAM_BRIEF_MAX_BYTES:
+            raise RuntimeError(f"brief_file {path} is larger than {TEAM_BRIEF_MAX_BYTES} bytes")
+        text = brief.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        raise RuntimeError(f"cannot read brief_file {path}: {err}") from err
+    tokens = {
+        match[1] for line in _team_fence_free_lines(text)
+        if (match := TEAM_BRIEF_TOKEN_RE.fullmatch(line))
+    }
+    if not tokens:
+        raise RuntimeError(
+            f"brief_file {path} has no line 'BRIEF_TOKEN: <8-32 letters or digits>'"
+        )
+    if len(tokens) > 1:
+        raise RuntimeError(f"brief_file {path} has more than one BRIEF_TOKEN")
+    return tokens.pop()
+
+
+def _brief_token_or_empty(path: str) -> str:
+    try:
+        return read_team_brief_token(path)
+    except RuntimeError:
+        return ""
+
+
+def parse_team_brief_ack(body: str) -> set[str]:
+    """Values of standalone ``BRIEF_ACK:`` lines outside code fences."""
+    return {
+        match[1] for line in _team_fence_free_lines(body)
+        if (match := TEAM_BRIEF_ACK_RE.fullmatch(line))
+    }
 
 
 def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
@@ -8879,10 +8946,21 @@ def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
             )
             if auto and role != TEAM_AUTO_ROLE and not raw.get("title"):
                 title = f"{title}{role.rsplit('-', 1)[-1]}"
+        brief_file = raw.get("brief_file")
+        if brief_file is not None and not isinstance(brief_file, str):
+            raise RuntimeError(f"role {role!r}: brief_file must be a string")
+        brief_file = (brief_file or "").strip()
+        if brief_file:
+            if not Path(brief_file).is_absolute():
+                raise RuntimeError(
+                    f"role {role!r}: brief_file must be set in a team file (got relative {brief_file!r})"
+                )
+            read_team_brief_token(brief_file)
         members.append(
             TeamMember(
                 role=role,
                 pane_ref=pane,
+                brief_file=brief_file,
                 title=title,
                 mode=mode,
                 instructions=str(
@@ -9034,6 +9112,8 @@ def validate_team_plan(
     summary = plan.get("summary", "")
     if not isinstance(summary, str):
         errors.append("summary must be a string")
+    if "brief_ack" in plan and not isinstance(plan["brief_ack"], str):
+        errors.append("brief_ack must be a string")
     tasks = plan.get("tasks", [])
     if not isinstance(tasks, list):
         errors.append("tasks must be a list")
@@ -9098,6 +9178,8 @@ def validate_team_plan(
     }
     if version == 2:
         accepted["schema_version"] = version
+    if "brief_ack" in plan:
+        accepted["brief_ack"] = plan["brief_ack"]
     return accepted, []
 
 
@@ -9125,6 +9207,7 @@ def team_leader_prompt(
     results_text: str,
     errors: list[str] | None = None,
     resuming: bool = False,
+    brief_file: str = "",
 ) -> str:
     workers = [m.role for m in members if m.role != TEAM_LEADER_ROLE]
     writer = next((m.role for m in members if m.mode == HUB_MODE_WRITE), workers[0])
@@ -9135,6 +9218,8 @@ def team_leader_prompt(
         "summary": "今の状況と判断の要約",
         "tasks": [{"id": f"s{step}-1", "to": writer, "kind": "implement", "instructions": "具体的な依頼内容"}],
     }
+    if brief_file:
+        example["brief_ack"] = "<説明ファイルにある BRIEF_TOKEN の値>"
     if reviewer := next((role for role in workers if role != writer), None):
         example["tasks"].append({
             "id": f"s{step}-2",
@@ -9148,6 +9233,14 @@ def team_leader_prompt(
         "あなた自身は作業せず、作業の分解・割り当てと、結果の判定だけを行います。",
         f"目的: {goal}",
         "",
+    ]
+    if brief_file:
+        parts += [
+            f"最初に、あなたの役割の説明ファイル {brief_file} を読み、その内容に従ってください"
+            "（このプロンプトには説明の本文を含めていません）。",
+            "",
+        ]
+    parts += [
         "メンバー:",
         team_roster_text(members),
         "",
@@ -9175,6 +9268,7 @@ def team_leader_prompt(
         "- verify が REVISE のままなら DONE にしないでください。",
         "- 同じメンバーへの複数の task は順番に、書き込みメンバーの task は 1 つずつ実行されます。",
         f"- nonce は必ず {nonce} のままにしてください。",
+        *(["- brief_ack には、説明ファイルにある BRIEF_TOKEN の値をそのまま書いてください。"] if brief_file else []),
         "書き終えたら、それ以上の作業はせずに待機してください。",
     ]
     return "\n".join(parts)
@@ -9202,6 +9296,13 @@ def team_task_prompt(
         parts.append("あなたは読み取り担当です。ファイルを編集しないでください。")
     if workdir_note:
         parts.append(workdir_note)
+    if member.brief_file:
+        parts += [
+            "",
+            f"最初に、あなたの役割の説明ファイル {member.brief_file} を読み、その内容に従ってください"
+            "（このプロンプトには説明の本文を含めていません）。",
+            "結果の本文に、行頭から `BRIEF_ACK: <説明ファイルにある BRIEF_TOKEN の値>` を 1 行で書いてください。",
+        ]
     parts += [
         "",
         "依頼:",
@@ -9370,7 +9471,9 @@ class TeamRun:
                 "tasks": [
                     {
                         key: value for key, value in vars(t).items()
-                        if value or key not in {"kind", "depends_on", "verdict", "reason", "updated_at"}
+                        if value or key not in {
+                            "kind", "depends_on", "verdict", "reason", "warning", "updated_at",
+                        }
                     }
                     for t in self.tasks
                 ],
@@ -9411,6 +9514,12 @@ class TeamRun:
                     f"{'（' + t.error + '）' if t.error else ''} | {t.reply_path or '-'} |"
                     f" {t.attempt} | {t.verdict or '-'} |"
                 )
+            warnings = [
+                f"- リーダー step {p['step']}（attempt {p['attempt']}）: {p['warning']}"
+                for p in self.plans if p.get("warning")
+            ] + [f"- {t.id}（attempt {t.attempt}）: {t.warning}" for t in self.tasks if t.warning]
+            if warnings:
+                lines += ["", "## 警告", "", *warnings]
             (self.run_dir / "status.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def role_label(self, role: str) -> str:
@@ -9476,6 +9585,7 @@ class TeamRun:
                     results_text=results_text,
                     errors=errors,
                     resuming=self.resuming and step == self.previous_step + 1,
+                    brief_file=self.leader.brief_file,
                 ),
                 timeout_ms=self.timeout_ms,
                 env=self.env,
@@ -9489,6 +9599,8 @@ class TeamRun:
             self.plans.append(
                 {"step": step, "attempt": attempt, "path": str(plan_path), "errors": errors}
             )
+            if plan is not None and self.leader.brief_file:
+                plan = self.check_leader_brief_ack(step, plan, plan_path, nonce, used)
             if plan is not None:
                 self.plans[-1].update({"status": plan["status"], "summary": plan["summary"]})
                 if "schema_version" in plan:
@@ -9551,6 +9663,8 @@ class TeamRun:
                     env=self.env,
                 )
                 status, body = parse_team_reply(wait_for_stable_file(reply), task.nonce)
+            if status == "ok" and member.brief_file:
+                status, body = self.check_brief_ack(task, member, reply, body, prefix)
             if status == "ok":
                 task.state = "done"
                 task.result = body
@@ -9571,6 +9685,84 @@ class TeamRun:
                 self.show(member, "待機中")
             finally:
                 self.save((task,))
+
+    def check_brief_ack(
+        self, task: TeamTask, member: TeamMember, reply: Path, body: str, prefix: str,
+    ) -> tuple[str, str]:
+        """Soft gate: re-ask once on a missing/wrong BRIEF_ACK, then warn and go on."""
+        task.warning = ""
+
+        def acked(text: str) -> bool:
+            return parse_team_brief_ack(text) == {token} if token else False
+
+        token = _brief_token_or_empty(member.brief_file)
+        if acked(body):
+            return "ok", body
+        self.log(f"{prefix} event=brief-ack-reask")
+        try:
+            prompt_and_wait(
+                self.herdr,
+                member.pane,
+                f"task {task.id} の結果に、正しい BRIEF_ACK がありません。"
+                f"役割の説明ファイル {member.brief_file} を読み、ファイル {reply} を書き直してください。"
+                f"1 行目に {task.nonce}、本文に行頭から `BRIEF_ACK: <説明ファイルにある BRIEF_TOKEN の値>` を 1 行、"
+                f"最後の行に {TEAM_REPLY_END} を書いてください。",
+                timeout_ms=self.timeout_ms,
+                env=self.env,
+            )
+            status, retry_body = parse_team_reply(wait_for_stable_file(reply), task.nonce)
+        except (RuntimeError, TimeoutError) as err:
+            # The first reply was valid: keep it and only warn (soft gate).
+            self.log(f"{prefix} event=brief-ack-reask-failed error={_truncate_chars(str(err), 200)!r}")
+            interrupt_agent_if_busy(self.herdr, member.pane, env=self.env)
+            status, retry_body = "failed", ""
+        if status != "ok":
+            # Keep the first valid reply rather than failing the task.
+            retry_body = body
+        if not acked(retry_body):
+            task.warning = "BRIEF_ACK が一致しません（説明ファイルを読んだか未確認）"
+            self.log(f"{prefix} event=brief-ack-mismatch")
+        return "ok", retry_body
+
+    def check_leader_brief_ack(
+        self, step: int, plan: dict[str, Any], plan_path: Path, nonce: str, used: set[str],
+    ) -> dict[str, Any]:
+        """Leader version of the soft gate: ``brief_ack`` in plan.json."""
+        def acked(candidate: dict[str, Any]) -> bool:
+            return bool(token) and candidate.get("brief_ack") == token
+
+        token = _brief_token_or_empty(self.leader.brief_file)
+        if acked(plan):
+            return plan
+        self.log(f"step={step} event=brief-ack-reask role={TEAM_LEADER_ROLE}")
+        try:
+            prompt_and_wait(
+                self.herdr,
+                self.leader.pane,
+                f"[チーム運営 step {step}/{self.steps}] 計画のファイル {plan_path} に、正しい brief_ack がありません。"
+                f"役割の説明ファイル {self.leader.brief_file} を読み、同じ計画に "
+                '"brief_ack": "<説明ファイルにある BRIEF_TOKEN の値>" を加えて、'
+                f"ファイル {plan_path} を書き直してください。nonce は必ず {nonce} のままにしてください。",
+                timeout_ms=self.timeout_ms,
+                env=self.env,
+            )
+            retry, _ = validate_team_plan(
+                wait_for_stable_file(plan_path), nonce=nonce, workers=self.workers, used_ids=used,
+            )
+        except (RuntimeError, TimeoutError) as err:
+            self.log(
+                f"step={step} event=brief-ack-reask-failed role={TEAM_LEADER_ROLE}"
+                f" error={_truncate_chars(str(err), 200)!r}"
+            )
+            interrupt_agent_if_busy(self.herdr, self.leader.pane, env=self.env)
+            retry = None
+        if retry is not None:
+            # A broken rewrite keeps the first valid plan.
+            plan = retry
+        if not acked(plan):
+            self.plans[-1]["warning"] = "brief_ack が一致しません（説明ファイルを読んだか未確認）"
+            self.log(f"step={step} event=brief-ack-mismatch role={TEAM_LEADER_ROLE}")
+        return plan
 
     def run_step(self, step: int, plan: dict[str, Any]) -> None:
         new_tasks = [

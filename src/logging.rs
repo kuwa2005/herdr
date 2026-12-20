@@ -341,6 +341,54 @@ pub(crate) fn session_restored(workspaces: usize, outcome: &'static str) {
     );
 }
 
+/// Restore decided whether a saved agent conversation will be resumed.
+/// Session ids are not logged; source and agent are enough to diagnose.
+pub(crate) fn agent_resume_planned(source: &str, agent: &str) {
+    tracing::info!(
+        event = "agent_resume.plan",
+        subsystem = "agent_resume",
+        outcome = "planned",
+        source,
+        agent,
+        "agent resume planned"
+    );
+}
+
+pub(crate) fn agent_resume_skipped(source: &str, agent: &str, reason: &'static str) {
+    tracing::info!(
+        event = "agent_resume.plan",
+        subsystem = "agent_resume",
+        outcome = "skipped",
+        source,
+        agent,
+        reason,
+        "agent resume skipped"
+    );
+}
+
+pub(crate) fn agent_resume_started(pane_id: u32, agent: &str) {
+    tracing::info!(
+        event = "agent_resume.start",
+        subsystem = "agent_resume",
+        outcome = "ok",
+        pane_id,
+        agent,
+        "agent resume started"
+    );
+}
+
+pub(crate) fn agent_resume_failed(pane_id: u32, agent: &str, reason: &str) {
+    tracing::warn!(
+        event = "agent_resume.start",
+        subsystem = "agent_resume",
+        outcome = "error",
+        pane_id,
+        agent,
+        reason,
+        "agent resume failed"
+    );
+}
+
 pub(crate) fn update_check_started() {
     tracing::info!(
         event = "update.check.start",
