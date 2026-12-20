@@ -2,11 +2,20 @@
 setlocal
 
 set "INSTALLER_URL=https://raw.githubusercontent.com/kuwa2005/herdr/master/distribution/install.ps1"
-set "CURL_PROTOCOL=--proto =https --tlsv1.2"
-if defined HERDR_INSTALLER_URL (
-    set "INSTALLER_URL=%HERDR_INSTALLER_URL%"
-    set "CURL_PROTOCOL=--proto =http,https"
-)
+set "CURL_PROTOCOL=--proto =https --proto-redir =https --tlsv1.2"
+if defined HERDR_INSTALLER_URL set "INSTALLER_URL=%HERDR_INSTALLER_URL%"
+rem Plain HTTP is only for local test servers, and only when explicitly allowed.
+if not "%HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP%"=="1" goto download
+set "URL_HEAD=%INSTALLER_URL:~0,17%"
+set "URL_HEAD_V6=%INSTALLER_URL:~0,13%"
+set "LOOPBACK_HTTP=--proto =http --max-redirs 0"
+if /i "%URL_HEAD%"=="http://127.0.0.1:" set "CURL_PROTOCOL=%LOOPBACK_HTTP%"
+if /i "%URL_HEAD%"=="http://127.0.0.1/" set "CURL_PROTOCOL=%LOOPBACK_HTTP%"
+if /i "%URL_HEAD%"=="http://localhost:" set "CURL_PROTOCOL=%LOOPBACK_HTTP%"
+if /i "%URL_HEAD%"=="http://localhost/" set "CURL_PROTOCOL=%LOOPBACK_HTTP%"
+if /i "%URL_HEAD_V6%"=="http://[::1]:" set "CURL_PROTOCOL=%LOOPBACK_HTTP%"
+if /i "%URL_HEAD_V6%"=="http://[::1]/" set "CURL_PROTOCOL=%LOOPBACK_HTTP%"
+:download
 set "INSTALLER_PATH=%TEMP%\herdr-install-%RANDOM%-%RANDOM%.ps1"
 
 curl.exe --fail --silent --show-error --location --connect-timeout 30 --speed-limit 1024 --speed-time 30 %CURL_PROTOCOL% --output "%INSTALLER_PATH%" -- "%INSTALLER_URL%"
