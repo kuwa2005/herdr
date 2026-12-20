@@ -28,3 +28,6 @@ __pycache__/
 **/.wrangler/
 .venv/
 auto/runs/
+
+# herdr session journal written into the working directory
+herdrlog.md
