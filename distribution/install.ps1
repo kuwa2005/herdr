@@ -261,7 +261,15 @@ function Invoke-CurlDownload {
     $parsedUri = $null
     if (-not [System.Uri]::TryCreate($Uri, [System.UriKind]::Absolute, [ref]$parsedUri) -or
         $parsedUri.Scheme -notin @("http", "https")) {
-        throw "Herdr download URL must use HTTP or HTTPS: $Uri"
+        throw "Herdr download URL must use HTTPS: $Uri"
+    }
+    # Plain HTTP is only for local test servers, and only when explicitly allowed.
+    # The host must be exactly a loopback name, with no userinfo, matching install.cmd.
+    $isLoopbackHost = [string]::IsNullOrEmpty($parsedUri.UserInfo) -and
+        $parsedUri.Host -in @("localhost", "127.0.0.1", "[::1]")
+    if ($parsedUri.Scheme -eq "http" -and
+        -not ($env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP -eq "1" -and $isLoopbackHost)) {
+        throw "Herdr download URL must use HTTPS: $Uri"
     }
 
     $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue |
@@ -280,7 +288,10 @@ function Invoke-CurlDownload {
         "--speed-time", "30"
     )
     if ($parsedUri.Scheme -eq "https") {
-        $arguments += @("--proto", "=https", "--tlsv1.2")
+        $arguments += @("--proto", "=https", "--proto-redir", "=https", "--tlsv1.2")
+    } else {
+        # Allowed loopback HTTP must not follow a redirect anywhere else.
+        $arguments += @("--proto", "=http", "--max-redirs", "0")
     }
     $arguments += @("--output", $Destination, "--", $Uri)
 

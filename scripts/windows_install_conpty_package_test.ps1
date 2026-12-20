@@ -156,6 +156,7 @@ $customPreviewManifest | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $custom
 $server = $null
 $oldHerdrHome = $env:HERDR_HOME
 $oldInstallerUrl = $env:HERDR_INSTALLER_URL
+$oldAllowLoopbackHttp = $env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP
 $oldProcessPath = $env:Path
 $registryOptions = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 $realUserEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
@@ -175,6 +176,8 @@ $realUserPathKind = if ($realUserPathExisted) {
 }
 $realUserEnvironmentKey.Dispose()
 try {
+    # The local test server is plain HTTP on loopback; the installer refuses it otherwise.
+    $env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP = "1"
     $server = Start-Process python -ArgumentList @("-m", "http.server", "$port", "--bind", "127.0.0.1", "--directory", $webRoot) -PassThru -WindowStyle Hidden
     $env:HERDR_HOME = Join-Path $root "unused\..\home"
     $previewManifestUrl = "http://127.0.0.1:$port/preview.json"
@@ -621,6 +624,7 @@ exit /b 1
 } finally {
     $env:HERDR_HOME = $oldHerdrHome
     $env:HERDR_INSTALLER_URL = $oldInstallerUrl
+    $env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP = $oldAllowLoopbackHttp
     $env:Path = $oldProcessPath
     if ($null -ne $server -and -not $server.HasExited) {
         Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue

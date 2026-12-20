@@ -66,6 +66,37 @@ class WindowsConptyPackageTests(unittest.TestCase):
             source = package.PROJECT_ROOT / notice["source"]
             self.assertEqual(package.sha256_file(source), notice["sha256"])
 
+    def test_windows_installers_only_use_http_for_allowed_loopback(self) -> None:
+        installer = (package.PROJECT_ROOT / "distribution/install.ps1").read_text(
+            encoding="utf-8"
+        )
+        bootstrap = (package.PROJECT_ROOT / "distribution/install.cmd").read_text(
+            encoding="utf-8"
+        )
+        # HTTPS downloads never follow a redirect to another scheme.
+        self.assertIn('"--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"', installer)
+        self.assertIn(
+            '$env:HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP -eq "1" -and $isLoopbackHost',
+            installer,
+        )
+        self.assertIn("[string]::IsNullOrEmpty($parsedUri.UserInfo)", installer)
+        self.assertIn('$parsedUri.Host -in @("localhost", "127.0.0.1", "[::1]")', installer)
+        self.assertIn('"--proto", "=http", "--max-redirs", "0"', installer)
+        # Overriding the bootstrap URL alone no longer enables HTTP.
+        self.assertNotIn("=http,https", bootstrap)
+        self.assertIn('set "CURL_PROTOCOL=--proto =https --proto-redir =https --tlsv1.2"', bootstrap)
+        self.assertIn('if not "%HERDR_INSTALLER_ALLOW_LOOPBACK_HTTP%"=="1" goto download', bootstrap)
+        # A url such as http://localhost:80@evil.example/ must not count as loopback.
+        lines = bootstrap.splitlines()
+        userinfo_guard = lines.index('if not "%INSTALLER_URL:@=%"=="%INSTALLER_URL%" goto download')
+        first_loopback = next(
+            index for index, line in enumerate(lines) if "%LOOPBACK_HTTP%" in line
+        )
+        self.assertLess(userinfo_guard, first_loopback)
+        for line in lines:
+            if "LOOPBACK_HTTP%" in line and line.lstrip().startswith("if /i"):
+                self.assertRegex(line, r'"http://(127\.0\.0\.1|localhost|\[::1\])[:/]"')
+
     def test_powershell_wrapper_verifies_package_and_signatures(self) -> None:
         wrapper = (package.PROJECT_ROOT / "scripts/package_windows_conpty.ps1").read_text(
             encoding="utf-8"
