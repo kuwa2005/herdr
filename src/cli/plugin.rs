@@ -968,6 +968,21 @@ fn source_display(plugin: &InstalledPluginInfo) -> String {
     }
 }
 
+fn install_preview_privilege_warning(plugin: &InstalledPluginInfo) -> Option<&'static str> {
+    if plugin.build.is_empty()
+        && plugin.startup.is_empty()
+        && plugin.actions.is_empty()
+        && plugin.events.is_empty()
+        && plugin.panes.is_empty()
+    {
+        None
+    } else {
+        Some(
+            "build commands and the plugin's action, startup, event and pane commands run with your user privileges and can access files and the network. only install repositories you trust.",
+        )
+    }
+}
+
 fn print_install_preview(
     plugin: &InstalledPluginInfo,
     source: &PluginSourceInfo,
@@ -1023,6 +1038,9 @@ fn print_install_preview(
     }
     for pane in &plugin.panes {
         eprintln!("    pane {}: {}", pane.id, pane.command.join(" "));
+    }
+    if let Some(warning) = install_preview_privilege_warning(plugin) {
+        eprintln!("  warning: {warning}");
     }
     for warning in &plugin.warnings {
         eprintln!("  warning: {warning}");
@@ -1289,6 +1307,7 @@ fn scrub_herdr_runtime_env(command: &mut Command) {
             command.env_remove(key);
         }
     }
+    crate::plugin_command::remove_loader_env_vars(command);
 }
 
 fn build_platform_supported(
@@ -1388,6 +1407,79 @@ fn print_plugin_response(method: Method) -> std::io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::schema::{
+        PluginManifestAction, PluginManifestBuild, PluginManifestEventHook, PluginManifestStartup,
+    };
+
+    #[test]
+    fn plugin_install_preview_warns_when_actions_exist_without_build_commands() {
+        let mut plugin = github_plugin("examples.warn", "owner", "repo", None);
+        plugin.actions.push(PluginManifestAction {
+            id: "run".to_string(),
+            title: "Run".to_string(),
+            description: None,
+            contexts: vec![],
+            platforms: None,
+            command: vec!["true".to_string()],
+        });
+
+        assert_eq!(
+            install_preview_privilege_warning(&plugin),
+            Some(
+                "build commands and the plugin's action, startup, event and pane commands run with your user privileges and can access files and the network. only install repositories you trust."
+            )
+        );
+    }
+
+    #[test]
+    fn plugin_install_preview_warns_for_startup_or_event_commands() {
+        let mut startup_plugin = github_plugin("examples.startup", "owner", "repo", None);
+        startup_plugin.startup.push(PluginManifestStartup {
+            platforms: None,
+            command: vec!["true".to_string()],
+        });
+        assert!(install_preview_privilege_warning(&startup_plugin).is_some());
+
+        let mut event_plugin = github_plugin("examples.event", "owner", "repo", None);
+        event_plugin.events.push(PluginManifestEventHook {
+            on: "pane.created".to_string(),
+            platforms: None,
+            command: vec!["true".to_string()],
+        });
+        assert!(install_preview_privilege_warning(&event_plugin).is_some());
+    }
+
+    #[test]
+    fn plugin_install_preview_warns_for_pane_only_plugins() {
+        let mut plugin = github_plugin("examples.pane", "owner", "repo", None);
+        plugin.panes.push(crate::api::schema::PluginManifestPane {
+            id: "view".to_string(),
+            title: "View".to_string(),
+            description: None,
+            platforms: None,
+            placement: Default::default(),
+            width: None,
+            height: None,
+            command: vec!["true".to_string()],
+        });
+        assert!(install_preview_privilege_warning(&plugin).is_some());
+    }
+
+    #[test]
+    fn plugin_install_preview_warns_when_only_build_commands_exist() {
+        let mut plugin = github_plugin("examples.build", "owner", "repo", None);
+        plugin.build.push(PluginManifestBuild {
+            platforms: None,
+            command: vec!["true".to_string()],
+        });
+        assert!(install_preview_privilege_warning(&plugin).is_some());
+    }
+
+    #[test]
+    fn plugin_install_preview_omits_privilege_warning_without_commands() {
+        let plugin = github_plugin("examples.empty", "owner", "repo", None);
+        assert_eq!(install_preview_privilege_warning(&plugin), None);
+    }
 
     #[test]
     fn machine_plugin_connection_errors_never_use_local_offline_state() {

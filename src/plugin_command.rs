@@ -9,6 +9,28 @@ pub(crate) fn command_for_argv_in_dir(program: &str, args: &[String], cwd: &Path
     command
 }
 
+/// Drop dynamic-loader variables so a plugin child cannot inherit `LD_*` / `DYLD_*`.
+pub(crate) fn remove_loader_env_vars(command: &mut Command) {
+    let mut keys = std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| is_loader_env_var(key))
+        .collect::<Vec<_>>();
+    keys.extend(
+        command
+            .get_envs()
+            .filter(|(key, _)| is_loader_env_var(key))
+            .map(|(key, _)| key.to_os_string()),
+    );
+    for key in keys {
+        command.env_remove(key);
+    }
+}
+
+fn is_loader_env_var(key: &OsStr) -> bool {
+    let name = key.to_string_lossy();
+    name.starts_with("LD_") || name.starts_with("DYLD_")
+}
+
 pub(crate) fn program_for_cwd(program: &str, cwd: &Path) -> PathBuf {
     let path = Path::new(program);
     let has_separator = program.contains('/') || (cfg!(windows) && program.contains('\\'));
@@ -138,6 +160,40 @@ fn is_windows_batch_extension(extension: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_remove_loader_env_vars_clears_loader_keys_and_keeps_others() {
+        let mut command = Command::new("true");
+        command.env("LD_PRELOAD", "/tmp/evil.so");
+        command.env("LD_LIBRARY_PATH", "/tmp/lib");
+        command.env("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib");
+        command.env("PATH", "/usr/bin");
+        command.env("HERDR_PLUGIN_ID", "example.plugin");
+
+        remove_loader_env_vars(&mut command);
+
+        let envs = command.get_envs().collect::<Vec<_>>();
+        for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"] {
+            assert!(
+                envs.iter()
+                    .any(|(name, value)| *name == OsStr::new(key) && value.is_none()),
+                "{key} should be removed: {envs:?}"
+            );
+        }
+        assert!(
+            envs.iter().any(|(name, value)| {
+                *name == OsStr::new("PATH") && *value == Some(OsStr::new("/usr/bin"))
+            }),
+            "PATH should be kept: {envs:?}"
+        );
+        assert!(
+            envs.iter().any(|(name, value)| {
+                *name == OsStr::new("HERDR_PLUGIN_ID")
+                    && *value == Some(OsStr::new("example.plugin"))
+            }),
+            "HERDR_PLUGIN_ID should be kept: {envs:?}"
+        );
+    }
 
     #[test]
     fn resolves_explicit_relative_program_against_working_directory() {
