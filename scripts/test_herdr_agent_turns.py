@@ -6462,6 +6462,10 @@ class TurnForumTests(unittest.TestCase):
         self.assertFalse(needs(phase="discussion", **{**base, "unread": 2, "closed": True}))
         self.assertTrue(needs(phase="discussion", **{**base, "posts_left": 0, "unread_questions": 1}))
         self.assertFalse(needs(phase="closing", **{**base, "unread": 1, "unread_questions": 1}))
+        # ... or a rebuttal addressed to it by name.
+        self.assertTrue(needs(phase="discussion", **{**base, "closed": True, "unread_rebuttals": 1}))
+        self.assertTrue(needs(phase="discussion", **{**base, "posts_left": 0, "unread_rebuttals": 1}))
+        self.assertFalse(needs(phase="closing", **{**base, "closed": True, "unread_rebuttals": 1}))
 
     def test_member_spec_roles_and_low_quota_wakes(self) -> None:
         self.assertEqual(
@@ -6653,7 +6657,7 @@ class TurnForumTests(unittest.TestCase):
         fact = {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"}
         self.assertEqual(self._take(forum, "a", fact), 1)
         self.assertEqual(self._take(forum, "a", fact, {"KIND": "pass", "body": ""}, wake="w002"), 1)
-        self.assertIn("以後は pass・close と、あなた宛ての質問への answer だけ", forum.rejections[-1]["reason"])
+        self.assertIn("あなた宛ての質問への answer、あなた宛ての rebuttal への応答", forum.rejections[-1]["reason"])
         self.assertEqual(self._take(forum, "b", fact, fact, fact), 3)
         self.assertEqual(self._take(forum, "b", fact, wake="w002"), 0)
         self.assertIn("全員宛て（*）の上限（3）", forum.rejections[-1]["reason"])
@@ -7034,6 +7038,145 @@ class TurnForumTests(unittest.TestCase):
         forum.total_posts = forum.counted_total()
         self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q2"}, wake="w003")
         self.assertIn("全体の発言数の上限", forum.rejections[-1]["reason"])
+
+    # -- named rebuttals to closed / exhausted members (issue #18) ---------
+    def test_closed_member_is_woken_by_a_named_rebuttal_only(self) -> None:
+        forum = self._discussion("a", "b", "c", a={"max_posts": 8})
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"},
+                   {"KIND": "close", "body": ""})
+        forum.members["a"].cursor = len(forum.posts)
+        self.assertTrue(forum.members["a"].closed)
+        self._take(forum, "b", {"TO": "*", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R*"})
+        self.assertFalse(forum.can_work("a"))  # a rebuttal to * does not wake a closed member
+        self._take(forum, "c", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})
+        slot = forum.slot("a", idle=True)
+        self.assertTrue(slot.needs_work)
+        self.assertEqual(slot.priority, 2)
+        # Woken and read: nothing left to do.
+        forum.members["a"].cursor = len(forum.posts)
+        self.assertFalse(forum.can_work("a"))
+        # The wake limit still applies.
+        self._take(forum, "c", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R2"}, wake="w002")
+        forum.members["a"].wakes = forum.members["a"].max_wakes
+        self.assertFalse(forum.can_work("a"))
+
+    def test_member_out_of_posts_may_reply_to_rebuttals_addressed_to_it(self) -> None:
+        forum = self._discussion("a", "b", "c", a={"max_posts": 1})
+        fact = {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"}
+        self.assertEqual(self._take(forum, "a", fact), 1)  # #1; a is now out of posts
+        forum.members["a"].cursor = 1
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})  # #2
+        self.assertTrue(forum.can_work("a"))
+        total = forum.counted_total()
+        self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "rebuttal", "IN_REPLY_TO": "2", "body": "RR"},
+                                    wake="w002"), 1)  # #3
+        self.assertEqual(forum.members["a"].posts, 1)  # not counted for a ...
+        self.assertEqual(forum.counted_total(), total + 1)  # ... but counted in the total
+        board = (forum.run_dir / "board.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(json.loads(board[-1])["over_member_limit"])
+        self.assertEqual(forum.members["a"].rebuttal_replies, [2])
+        # A second reply to the same rebuttal, and replies to posts that are not
+        # rebuttals addressed to a, are refused.
+        self._take(forum, "c", {"TO": "*", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R*"})  # #4
+        for block in (
+            {"TO": "b", "KIND": "agree", "IN_REPLY_TO": "2", "body": "again"},
+            {"TO": "c", "KIND": "answer", "IN_REPLY_TO": "4", "body": "to a * rebuttal"},
+            {"TO": "b", "KIND": "question", "body": "Q"},
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(self._take(forum, "a", block, wake="w003"), 0)
+                self.assertEqual(forum.rejections[-1]["code"], "member-posts")
+        # Up to the cap, one per rebuttal; then refused and no longer woken.
+        for i in range(turns.FORUM_REBUTTAL_REPLIES_OVER_LIMIT - 1):
+            self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "3", "body": f"R{i}"},
+                       wake=f"w1{i}")
+            seq = len(forum.posts)
+            self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "agree", "IN_REPLY_TO": str(seq),
+                                                     "body": "ok"}, wake=f"w2{i}"), 1)
+        self.assertEqual(forum.rebuttal_replies_left(forum.members["a"]), 0)
+        self._take(forum, "c", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "3", "body": "more"}, wake="w030")
+        seq = len(forum.posts)
+        forum.members["a"].cursor = seq - 1
+        self.assertFalse(forum.can_work("a"))
+        self.assertEqual(self._take(forum, "a", {"TO": "c", "KIND": "rebuttal", "IN_REPLY_TO": str(seq),
+                                                 "body": "no"}, wake="w031"), 0)
+        self.assertIn("残り 0 通", forum.rejections[-1]["reason"])
+        self.assertEqual(forum.members["a"].posts, 1)
+
+    def test_closed_member_out_of_posts_is_woken_by_a_named_rebuttal(self) -> None:
+        forum = self._discussion("a", "b", a={"max_posts": 1})
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"},
+                   {"KIND": "close", "body": ""})
+        forum.members["a"].cursor = len(forum.posts)
+        self.assertTrue(forum.members["a"].closed)
+        self.assertFalse(forum.can_work("a"))
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})  # #3
+        self.assertTrue(forum.can_work("a"))
+        self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "answer", "IN_REPLY_TO": "3", "body": "A"},
+                                    wake="w002"), 1)
+        self.assertEqual(forum.members["a"].posts, 1)
+
+    def test_rebuttal_exception_is_for_rebuttals_addressed_to_the_member(self) -> None:
+        forum = self._discussion("a", "b", "c", a={"max_posts": 1})
+        self._take(forum, "c", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"})  # #1
+        self._take(forum, "b", {"TO": "c", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R to c"})  # #2
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F2"})  # #3; a out of posts
+        for kind in ("rebuttal", "agree", "answer"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": kind, "IN_REPLY_TO": "2",
+                                                         "body": "x"}, wake=f"w-{kind}"), 0)
+                self.assertEqual(forum.rejections[-1]["code"], "member-posts")
+
+    def test_reply_within_posts_uses_up_the_exception_for_that_rebuttal(self) -> None:
+        forum = self._discussion("a", "b", a={"max_posts": 2})
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"})  # #1
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})  # #2
+        self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "agree", "IN_REPLY_TO": "2", "body": "ok"},
+                                    wake="w002"), 1)  # within its posts; now out of posts
+        self.assertEqual(forum.members["a"].posts, 2)
+        self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "rebuttal", "IN_REPLY_TO": "2",
+                                                 "body": "again"}, wake="w003"), 0)
+        self.assertEqual(forum.rejections[-1]["code"], "member-posts")
+        self.assertEqual(forum.members["a"].rebuttal_replies, [])
+
+    def test_named_rebuttal_after_the_exceptions_are_used_up_is_listed_undelivered(self) -> None:
+        forum = self._discussion("a", "b", a={"max_posts": 1})
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"})  # #1
+        for i in range(turns.FORUM_REBUTTAL_REPLIES_OVER_LIMIT):
+            self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": f"R{i}"},
+                       wake=f"wb{i}")
+            seq = len(forum.posts)
+            self.assertEqual(self._take(forum, "a", {"TO": "b", "KIND": "answer", "IN_REPLY_TO": str(seq),
+                                                     "body": "A"}, wake=f"wa{i}"), 1)
+            forum.members["a"].cursor = len(forum.posts)
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "last"},
+                   {"KIND": "close", "body": ""}, wake="wb9")
+        last = len(forum.posts) - 1
+        forum.members["b"].cursor = len(forum.posts)
+        self.assertFalse(forum.can_work("a"))
+        self.assertEqual(forum.end_reason(), "all-closed")
+        forum.outcome = forum.end_reason()
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        section = result.split("## 本人に届かなかった名指しの反論", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(f"#{last}（b）→ a", section)
+
+    def test_unread_named_rebuttal_keeps_the_forum_from_ending_all_closed(self) -> None:
+        forum = self._discussion("a", "b")
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"})
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"},
+                   {"KIND": "close", "body": ""})
+        forum.members["b"].cursor = len(forum.posts)
+        forum.members["a"].closed = True
+        self.assertEqual(forum.end_reason(), "")
+        forum.members["a"].cursor = len(forum.posts)
+        self.assertEqual(forum.end_reason(), "all-closed")
+
+    def test_note_mentions_the_rebuttal_exception(self) -> None:
+        forum = self._discussion("a", "b")
+        text = forum.note_text(forum.members["a"], "w001", len(forum.posts), Path("o.md"), "n")
+        self.assertIn("自分宛て（名指し）の rebuttal", text)
+        self.assertIn(f"残り {turns.FORUM_REBUTTAL_REPLIES_OVER_LIMIT} 通", text)
 
     # -- review fixes (pane-39) -------------------------------------------
     def test_open_does_not_use_the_broadcast_quota(self) -> None:

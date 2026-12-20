@@ -10560,6 +10560,12 @@ FORUM_MAX_CONSECUTIVE_WAKES = 2
 FORUM_MAX_CONSECUTIVE_QUESTIONS = 3
 FORUM_MAX_OPEN_QUESTIONS = 2
 FORUM_STALLS_TO_ABSENT = 2
+# Replies a member out of posts may still send to rebuttals addressed to it by
+# name (one per rebuttal). Bounds two exhausted members rebutting each other;
+# 3 covers the most named rebuttals one exhausted member got in the 30-topic
+# trial (f04: 3). Once a member has used them up, later named rebuttals to it
+# are not delivered and stay in RESULT.md's undelivered list for the moderator.
+FORUM_REBUTTAL_REPLIES_OVER_LIMIT = 3
 FORUM_GONE_AFTER_ERRORS = 3
 FORUM_KINDS = ("open", "question", "answer", "rebuttal", "agree", "fact", "pass", "close")
 FORUM_COUNTED_KINDS = frozenset({"open", "question", "answer", "rebuttal", "agree", "fact"})
@@ -10658,6 +10664,8 @@ class ForumMember:
     recent: list[tuple[str, str]] = field(default_factory=list)
     busy_since: float | None = None
     status_errors: int = 0
+    # Seqs of named rebuttals answered past the member's own post limit.
+    rebuttal_replies: list[int] = field(default_factory=list)
 
     def reachable(self) -> bool:
         return self.state in {"active", "stalled"}
@@ -10704,18 +10712,21 @@ def forum_member_needs_work(
     posts_left: int,
     unread: int,
     unread_questions: int,
+    unread_rebuttals: int = 0,
 ) -> bool:
     """Whether a member has something to do (pure).
 
     Round 0: until its open/pass is accepted. Later: unread posts, except
     that a member who closed or used up its posts is woken only for a
-    question addressed to it. Nothing new is handed out while closing.
+    question or a rebuttal addressed to it by name (the caller counts only
+    rebuttals the member can still reply to). Nothing new is handed out
+    while closing.
     """
     if phase == FORUM_PHASE_OPENING:
         return not opened
     if phase != FORUM_PHASE_DISCUSSION:
         return False
-    if unread_questions > 0:
+    if unread_questions > 0 or unread_rebuttals > 0:
         return True
     if closed or posts_left <= 0:
         return False
@@ -11082,6 +11093,7 @@ class ForumRun:
                         "star_posts": m.star_posts,
                         "opened": m.opened,
                         "closed": m.closed,
+                        "rebuttal_replies_over_limit": list(m.rebuttal_replies),
                     }
                     for m in self.members.values()
                 ],
@@ -11157,6 +11169,9 @@ class ForumRun:
         member = self.members[name]
         unread = [p for p in self.unread_for(name) if p.kind in FORUM_COUNTED_KINDS]
         questions = sum(1 for p in unread if p.kind == "question" and p.to == name)
+        rebuttals = sum(1 for p in unread if p.kind == "rebuttal" and p.to == name)
+        if member.posts >= member.max_posts and self.rebuttal_replies_left(member) <= 0:
+            rebuttals = 0  # it could not reply: waking it would only spend a wake
         needs = forum_member_needs_work(
             phase=self.phase,
             opened=member.opened,
@@ -11164,6 +11179,7 @@ class ForumRun:
             posts_left=member.max_posts - member.posts,
             unread=len(unread),
             unread_questions=questions,
+            unread_rebuttals=rebuttals,
         )
         return ForumSlot(
             name=name,
@@ -11172,8 +11188,35 @@ class ForumRun:
             in_flight=name in self.threads,
             wakes_left=member.wakes_left(),
             needs_work=needs,
-            priority=2 if questions else 1,
+            priority=2 if questions or rebuttals else 1,
         )
+
+    @staticmethod
+    def rebuttal_replies_left(member: ForumMember) -> int:
+        return max(FORUM_REBUTTAL_REPLIES_OVER_LIMIT - len(member.rebuttal_replies), 0)
+
+    def over_limit_reply(self, member: ForumMember, kind: str, reply_to: int | None) -> str:
+        """Why a post past the member's own limit is still accepted ('' = it is not)."""
+        target = self.posts[reply_to - 1] if reply_to else None
+        if target is None or target.to != member.name:
+            return ""
+        # A member out of posts may still answer a question put to it ...
+        if kind == "answer" and target.kind == "question":
+            return "question"
+        # ... and reply once to each rebuttal addressed to it, up to a cap. A
+        # reply sent within its posts counts as that one reply.
+        if (
+            kind in FORUM_REPLY_KINDS
+            and target.kind == "rebuttal"
+            and target.seq not in member.rebuttal_replies
+            and self.rebuttal_replies_left(member) > 0
+            and not any(
+                p.sender == member.name and p.reply_to == target.seq and p.kind in FORUM_REPLY_KINDS
+                for p in self.posts
+            )
+        ):
+            return "rebuttal"
+        return ""
 
     def can_work(self, name: str) -> bool:
         s = self.slot(name, idle=True)
@@ -11286,21 +11329,17 @@ class ForumRun:
             return "本文がありません", None, {"code": "empty"}
         if len(body) > self.max_chars:
             return f"本文が {self.max_chars} 文字を超えています", None, {"code": "too-long"}
-        over_limit = False
+        over_limit = ""
         if kind in FORUM_COUNTED_KINDS:
             if member.posts >= member.max_posts:
-                target = self.posts[reply_to - 1] if reply_to else None
-                # A member out of posts may still answer a question put to it.
-                over_limit = (
-                    kind == "answer"
-                    and target is not None
-                    and target.kind == "question"
-                    and target.to == member.name
-                )
+                over_limit = self.over_limit_reply(member, kind, reply_to)
                 if not over_limit:
                     return (
                         f"あなたの発言数の上限（{member.max_posts}）に達しています。"
-                        "以後は pass・close と、あなた宛ての質問への answer だけ受理します",
+                        "以後に受理するのは pass・close、あなた宛ての質問への answer、"
+                        "あなた宛ての rebuttal への応答（rebuttal・agree・answer。1 つの rebuttal に 1 通、"
+                        f"合わせて {FORUM_REBUTTAL_REPLIES_OVER_LIMIT} 通まで。"
+                        f"残り {self.rebuttal_replies_left(member)} 通）だけです",
                         None,
                         {"code": "member-posts"},
                     )
@@ -11362,9 +11401,11 @@ class ForumRun:
         with (self.run_dir / "transcript.md").open("a", encoding="utf-8") as fh:
             fh.write("#" + text + "\n")
         if post.kind in FORUM_COUNTED_KINDS:
-            # Over-limit answers count toward the total, not the member's posts.
+            # Over-limit replies count toward the total, not the member's posts.
             if not fields.get("over_limit"):
                 member.posts += 1
+            elif fields["over_limit"] == "rebuttal" and post.reply_to is not None:
+                member.rebuttal_replies.append(post.reply_to)
             member.recent.append((post.kind, post.to))
             if post.to == FORUM_BROADCAST and post.kind != "open":
                 member.star_posts += 1
@@ -11500,6 +11541,10 @@ class ForumRun:
             "（open・question・answer・rebuttal・agree・fact が数える。pass・close は数えない）",
             "- 個人の発言上限の後も、自分宛ての question への answer は受理される"
             "（全体の上限・起床の上限・終了条件は別に効く）",
+            "- 個人の発言上限の後も、自分宛て（名指し）の rebuttal に IN_REPLY_TO で応じる"
+            "rebuttal・agree・answer は、1 つの rebuttal に 1 通、合わせて "
+            f"{FORUM_REBUTTAL_REPLIES_OVER_LIMIT} 通まで受理される"
+            f"（残り {self.rebuttal_replies_left(member)} 通。全体の上限・起床の上限・終了条件は別に効く）",
             f"- あなたの起床: {member.wakes}/{member.max_wakes}",
             f"- あなたの全員宛て（*）: {member.star_posts}/{self.star_per_member}",
             f"- 全体の発言: {self.counted_total()}/{self.total_posts}",
