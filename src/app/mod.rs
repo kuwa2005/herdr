@@ -2733,6 +2733,49 @@ mod tests {
     }
 
     #[test]
+    fn default_pane_label_names_a_new_single_pane_tab_only() {
+        let (mut app, _first, _second) = labeled_two_pane_app("boss", "worker");
+        app.state.workspaces.push(Workspace::test_new("single"));
+        let mut split = Workspace::test_new("split");
+        split.test_split(ratatui::layout::Direction::Horizontal);
+        app.state.workspaces.push(split);
+        let mut renamed = Workspace::test_new("renamed");
+        renamed.tabs[0].set_custom_name("mine".into());
+        app.state.workspaces.push(renamed);
+        app.state.ensure_test_terminals();
+
+        assert!(app.assign_default_pane_labels());
+        let tab_name = |app: &App, ws: usize| app.state.workspaces[ws].tabs[0].custom_name.clone();
+        assert_eq!(
+            tab_name(&app, 0),
+            None,
+            "already labeled panes leave the tab alone"
+        );
+        assert_eq!(tab_name(&app, 1).as_deref(), Some("pane-1"));
+        assert_eq!(
+            tab_name(&app, 2),
+            None,
+            "a split tab is not named after one pane"
+        );
+        assert_eq!(tab_name(&app, 3).as_deref(), Some("mine"));
+
+        // Only the initial value: a later pane rename does not follow.
+        let pane = app.state.workspaces[1].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[1]
+            .pane_state(pane)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_manual_label("other".into());
+        assert!(!app.assign_default_pane_labels());
+        assert_eq!(tab_name(&app, 1).as_deref(), Some("pane-1"));
+    }
+
+    #[test]
     fn pane_id_parser_falls_back_to_a_unique_pane_label() {
         let (app, first, second) = labeled_two_pane_app("boss", "worker");
 

@@ -143,12 +143,19 @@ impl App {
     /// Give every tab pane without a manual label a default one
     /// (`pane-1`, `pane-2`, …), unique across the server, so any pane can be
     /// addressed by name. Returns true when a label was assigned.
+    ///
+    /// A pane that is the only pane of an auto-named tab (a newly opened tab
+    /// or workspace) also names its tab after the label, so the number shows
+    /// even though an unsplit pane draws no pane header. The tab name is only
+    /// an initial value: later renames of either are independent.
     pub(crate) fn assign_default_pane_labels(&mut self) -> bool {
         let mut unlabeled = Vec::new();
         let mut used = std::collections::HashSet::new();
-        for ws in &self.state.workspaces {
-            for tab in &ws.tabs {
-                for pane_id in tab.layout.pane_ids() {
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                let pane_ids = tab.layout.pane_ids();
+                let names_tab = pane_ids.len() == 1 && tab.is_auto_named();
+                for pane_id in pane_ids {
                     let Some(terminal_id) = tab.terminal_id(pane_id) else {
                         continue;
                     };
@@ -159,7 +166,8 @@ impl App {
                         Some(label) => {
                             used.insert(label.to_string());
                         }
-                        None => unlabeled.push(terminal_id.clone()),
+                        None => unlabeled
+                            .push((terminal_id.clone(), names_tab.then_some((ws_idx, tab_idx)))),
                     }
                 }
             }
@@ -168,7 +176,7 @@ impl App {
             return false;
         }
         let mut next = 1usize;
-        for terminal_id in unlabeled {
+        for (terminal_id, tab_to_name) in unlabeled {
             let label = loop {
                 let candidate = format!("{DEFAULT_PANE_LABEL_PREFIX}{next}");
                 next += 1;
@@ -178,7 +186,17 @@ impl App {
             };
             if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                 used.insert(label.clone());
-                terminal.set_manual_label(label);
+                terminal.set_manual_label(label.clone());
+                if let Some((ws_idx, tab_idx)) = tab_to_name {
+                    if let Some(tab) = self
+                        .state
+                        .workspaces
+                        .get_mut(ws_idx)
+                        .and_then(|ws| ws.tabs.get_mut(tab_idx))
+                    {
+                        tab.set_custom_name(label);
+                    }
+                }
             }
         }
         self.state.mark_session_dirty();
