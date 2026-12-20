@@ -6701,10 +6701,54 @@ class TurnForumTests(unittest.TestCase):
         forum.write_result()
         result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
         self.assertIn("#1（a） [fact] F1 ← 同意: c", result)
-        self.assertIn("#1（a） に #2（b） が反論（未解決）", result)
+        self.assertIn("#1（a） に #2（b） が反論（形式上の解消記録なし）", result)
+        self.assertIn("当事者それぞれの最後の投稿: a #1, b #2", result)
         self.assertIn("F1（未確認） ※異論: #2", result)
         self.assertIn("空欄。進行役が書く", result)
         self.assertIn("進行役が書く", (forum.run_dir / "draft.md").read_text(encoding="utf-8"))
+
+    def test_note_remaining_mentions_over_limit_answer(self) -> None:
+        forum = self._discussion("a", "b")
+        note = forum.note_text(forum.members["a"], "w001", 0, forum.run_dir / "o.md", "n")
+        remaining = note.split("## 残り", 1)[1].split("##", 1)[0]
+        self.assertIn(
+            "個人の発言上限の後も、自分宛ての question への answer は受理される"
+            "（全体の上限・起床の上限・終了条件は別に効く）",
+            remaining,
+        )
+        self.assertNotIn("必ず回答できる", remaining)
+
+    def test_result_formal_disputes_last_posts_and_close_pass_agrees(self) -> None:
+        forum = self._discussion("a", "b", "c")
+        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "A"})
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R"})
+        self._take(forum, "a", {"KIND": "close", "body": "議論を終える"})
+        self._take(forum, "c", {"TO": "a", "KIND": "agree", "IN_REPLY_TO": "3", "body": "受け取る"})
+        self._take(forum, "b", {"TO": "a", "KIND": "agree", "IN_REPLY_TO": "1", "body": "別件に同意"})
+        self._take(forum, "b", {"KIND": "pass", "body": "保留"}, wake="w002")
+        self._take(forum, "c", {"TO": "b", "KIND": "agree", "IN_REPLY_TO": "6", "body": "保留を受け取る"}, wake="w003")
+        # 本文で受け入れても、rebuttal 自体への agree が無ければ形式判定は残す。
+        self._take(forum, "a", {"TO": "b", "KIND": "fact", "SOURCE": "s", "body": "受け入れる"}, wake="w004")
+        forum.outcome = "quiet"
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        agreements = result.split("## 合意点", 1)[1].split("##", 1)[0]
+        close_pass = result.split("## 終了・保留への応答", 1)[1].split("##", 1)[0]
+        disputes = result.split("## 形式上の解消記録が無い rebuttal", 1)[1].split("##", 1)[0]
+        self.assertNotIn("[close]", agreements)
+        self.assertNotIn("[pass]", agreements)
+        self.assertIn("#1（a） [fact]", agreements)
+        self.assertIn("#3（a） [close]", close_pass)
+        self.assertIn("同意: c", close_pass)
+        self.assertIn("#6（b） [pass]", close_pass)
+        self.assertIn("同意: c", close_pass)
+        self.assertIn("反論された側がその rebuttal に agree したときだけ解消とみなす形式判定", disputes)
+        self.assertIn("撤回や受け入れを本文で書いた投稿は、進行役が読んで判断する", disputes)
+        self.assertIn("#1（a） に #2（b） が反論（形式上の解消記録なし）", disputes)
+        # 当事者 a の最後は #8、b の最後は #6。混ぜた末尾2件（#6, #8）ではない。
+        self.assertIn("当事者それぞれの最後の投稿: a #8, b #6", disputes)
+        self.assertNotIn("双方の最後の投稿", disputes)
+        self.assertNotIn("#6, #8", disputes)
 
     # -- the loop ----------------------------------------------------------
     def test_full_forum_round_zero_then_addressed_discussion(self) -> None:
