@@ -67,10 +67,25 @@ pub fn unregister_spawned_herdr_pid(pid: Option<u32>) {
     }
 }
 
+/// Creates `path` (and any missing parents) as 0700 regardless of the umask.
+/// Herdr refuses an overridden socket directory that group or others can
+/// write, so test runtime directories must not inherit a 0002 umask.
+pub fn create_private_dir(path: &Path) {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|err| panic!("chmod {}: {err}", path.display()));
+}
+
 pub fn register_runtime_dir(path: &Path) {
     ensure_cleanup_hooks();
 
-    let _ = fs::create_dir_all(path);
+    create_private_dir(path);
     let _ = fs::write(
         path.join(RUNTIME_OWNER_MARKER),
         std::process::id().to_string(),

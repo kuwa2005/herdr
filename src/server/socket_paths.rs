@@ -57,10 +57,12 @@ pub(crate) fn derive_client_socket_from_api_socket(api_socket_path: &Path) -> Pa
     parent.join(format!("{stem}-client.sock"))
 }
 
-/// Prepares a socket path for binding: creates parent directories,
+/// Prepares a socket path for binding: checks an overridden socket's parent
+/// directory, creates parent directories,
 /// removes stale socket files where no server is listening, and rejects live
 /// sockets that are already in use.
 pub(crate) fn prepare_socket_path(path: &Path) -> io::Result<()> {
+    crate::ipc::ensure_server_socket_parent(path)?;
     crate::ipc::prepare_socket_path(path, |path| {
         format!(
             "herdr server is already running (socket busy at {})",
@@ -116,6 +118,44 @@ mod tests {
         assert_eq!(derived, PathBuf::from("/tmp/custom-api-client.sock"));
     }
 
+    fn create_private_dir(dir: &Path) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .unwrap();
+    }
+
+    #[test]
+    fn prepare_socket_path_refuses_overridden_parent_writable_by_others() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = PathBuf::from(format!("/tmp/hw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let result = prepare_socket_path(&dir.join("herdr.sock"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o777);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_socket_path_creates_missing_overridden_parent_private() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = PathBuf::from(format!("/tmp/hc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        prepare_socket_path(&dir.join("herdr.sock")).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn prepare_socket_path_removes_stale_socket() {
         let dir = PathBuf::from(format!(
@@ -126,7 +166,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let _ = fs::create_dir_all(&dir);
+        create_private_dir(&dir);
         let socket_path = dir.join("stale.sock");
 
         {
@@ -158,7 +198,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let _ = fs::create_dir_all(&dir);
+        create_private_dir(&dir);
         let socket_path = dir.join("live.sock");
 
         let _listener = UnixListener::bind(&socket_path).expect("bind");

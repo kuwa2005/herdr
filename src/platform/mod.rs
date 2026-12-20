@@ -533,7 +533,105 @@ mod remote_bridge_tests;
 mod unix_common;
 
 #[cfg(unix)]
+pub(crate) use unix_common::{
+    authorize_local_peer_fd, authorize_local_stream_peer, create_private_dir_all,
+    ensure_private_data_dir, ensure_private_socket_parent,
+};
+#[cfg(unix)]
 pub(crate) use unix_common::{local_user_id, open_owned_regular_file, owned_by_local_user};
+
+/// Decides whether a local socket peer may talk to the server: only a peer
+/// running as the server's effective uid is admitted, and a peer whose uid
+/// could not be read is refused.
+pub(crate) fn check_local_peer_uid(
+    peer_uid: Result<u32, &std::io::Error>,
+    server_uid: u32,
+) -> std::io::Result<()> {
+    match peer_uid {
+        Ok(peer_uid) if peer_uid == server_uid => Ok(()),
+        Ok(peer_uid) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("local socket peer uid {peer_uid} differs from server uid {server_uid}"),
+        )),
+        Err(err) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("local socket peer uid unavailable: {err}"),
+        )),
+    }
+}
+
+/// Explains why a directory with this owner and mode must not hold a server
+/// socket, or returns `None` when it is safe: owned by the server's uid, and
+/// either not writable by group/other or protected by the sticky bit.
+pub(crate) fn socket_parent_problem(
+    owner_uid: u32,
+    mode: u32,
+    server_uid: u32,
+) -> Option<&'static str> {
+    if owner_uid != server_uid {
+        return Some("it is owned by another user");
+    }
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Some("group or others can write to it and the sticky bit is not set");
+    }
+    None
+}
+
+/// What to do with an existing session data directory that holds the server
+/// sockets.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DataDirAction {
+    /// Already private enough.
+    Keep,
+    /// Owned by the server but writable by group/other without the sticky
+    /// bit: herdr owns this directory, so it is tightened to 0700.
+    Tighten,
+    /// Owned by another user: refused like an overridden socket parent.
+    Refuse(&'static str),
+}
+
+/// Decides how to treat the existing session data directory. Unlike an
+/// overridden socket parent, a directory the server owns is tightened instead
+/// of refused, so installs created under umask 0002 keep working.
+pub(crate) fn data_dir_action(owner_uid: u32, mode: u32, server_uid: u32) -> DataDirAction {
+    if owner_uid != server_uid {
+        return DataDirAction::Refuse("it is owned by another user");
+    }
+    match socket_parent_problem(owner_uid, mode, server_uid) {
+        None => DataDirAction::Keep,
+        Some(_) => DataDirAction::Tighten,
+    }
+}
+
+/// Windows named pipes are protected by their security descriptor instead.
+#[cfg(not(unix))]
+pub(crate) fn authorize_local_stream_peer(
+    _stream: &crate::ipc::LocalStream,
+    _listener: &str,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Windows keeps its existing data directory behavior.
+#[cfg(not(unix))]
+pub(crate) fn create_private_dir_all(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Windows keeps its existing data directory behavior.
+#[cfg(not(unix))]
+pub(crate) fn ensure_private_data_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Windows keeps its existing socket directory behavior.
+#[cfg(not(unix))]
+pub(crate) fn ensure_private_socket_parent(parent: &std::path::Path) -> std::io::Result<()> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)
+}
 
 #[cfg(not(unix))]
 pub(crate) fn local_user_id() -> u32 {
@@ -820,6 +918,68 @@ fn child_exit_classification_only_checkpoints_interruptions() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_peer_with_server_uid_is_admitted() {
+        assert!(check_local_peer_uid(Ok(1000), 1000).is_ok());
+    }
+
+    #[test]
+    fn local_peer_with_another_uid_is_refused() {
+        let err = check_local_peer_uid(Ok(1001), 1000).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn local_peer_without_uid_is_refused() {
+        let lookup = std::io::Error::from(std::io::ErrorKind::Unsupported);
+        let err = check_local_peer_uid(Err(&lookup), 1000).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn socket_parent_owned_by_server_and_private_is_safe() {
+        assert_eq!(socket_parent_problem(1000, 0o40700, 1000), None);
+        assert_eq!(socket_parent_problem(1000, 0o40755, 1000), None);
+    }
+
+    #[test]
+    fn socket_parent_owned_by_another_user_is_refused() {
+        assert!(socket_parent_problem(0, 0o40700, 1000).is_some());
+        assert!(socket_parent_problem(0, 0o41777, 1000).is_some());
+    }
+
+    #[test]
+    fn socket_parent_writable_by_others_needs_sticky_bit() {
+        assert!(socket_parent_problem(1000, 0o40777, 1000).is_some());
+        assert!(socket_parent_problem(1000, 0o40770, 1000).is_some());
+        assert!(socket_parent_problem(1000, 0o40702, 1000).is_some());
+        assert!(socket_parent_problem(1000, 0o40775, 1000).is_some());
+        assert_eq!(socket_parent_problem(1000, 0o41777, 1000), None);
+        assert_eq!(socket_parent_problem(1000, 0o41770, 1000), None);
+    }
+
+    #[test]
+    fn data_dir_owned_by_server_is_tightened_when_writable_by_others() {
+        assert_eq!(data_dir_action(1000, 0o40700, 1000), DataDirAction::Keep);
+        assert_eq!(data_dir_action(1000, 0o40755, 1000), DataDirAction::Keep);
+        assert_eq!(data_dir_action(1000, 0o41770, 1000), DataDirAction::Keep);
+        assert_eq!(data_dir_action(1000, 0o40775, 1000), DataDirAction::Tighten);
+        assert_eq!(data_dir_action(1000, 0o40777, 1000), DataDirAction::Tighten);
+        assert_eq!(data_dir_action(1000, 0o40702, 1000), DataDirAction::Tighten);
+    }
+
+    #[test]
+    fn data_dir_owned_by_another_user_is_refused() {
+        assert!(matches!(
+            data_dir_action(0, 0o40700, 1000),
+            DataDirAction::Refuse(_)
+        ));
+        assert!(matches!(
+            data_dir_action(0, 0o40775, 1000),
+            DataDirAction::Refuse(_)
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

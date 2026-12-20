@@ -121,6 +121,23 @@ pub(crate) fn bind_local_listener(path: &Path) -> io::Result<LocalListener> {
     }
 }
 
+/// Checks the parent directory of a server socket. A missing parent is created
+/// private. For the session data directory (the default location, including
+/// `sessions/<name>`), an existing directory owned by the server but writable
+/// by group/other without the sticky bit is tightened to 0700. For any other
+/// parent (for example through `HERDR_SOCKET_PATH`) such a directory is
+/// refused and never chmodded. A parent owned by another user is refused in
+/// both cases.
+pub(crate) fn ensure_server_socket_parent(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent == crate::session::data_dir() {
+        return crate::platform::ensure_private_data_dir(parent);
+    }
+    crate::platform::ensure_private_socket_parent(parent)
+}
+
 pub(crate) fn prepare_socket_path(
     path: &Path,
     busy_message: impl FnOnce(&Path) -> String,

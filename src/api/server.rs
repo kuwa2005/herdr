@@ -125,6 +125,9 @@ fn start_server_inner(
             &listener_running,
             ACCEPT_ERROR_BACKOFF,
             |stream| {
+                if crate::platform::authorize_local_stream_peer(&stream, "api").is_err() {
+                    return;
+                }
                 let api_tx = api_tx.clone();
                 let event_hub = event_hub.clone();
                 let capabilities = capabilities.clone();
@@ -293,6 +296,7 @@ fn retired_pane_graphics_method_error(line: &str, id: &str) -> Option<ErrorRespo
 }
 
 fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
+    crate::ipc::ensure_server_socket_parent(path)?;
     crate::ipc::prepare_socket_path(path, |path| {
         format!(
             "herdr is already running (socket busy at {})",
@@ -1197,7 +1201,7 @@ mod tests {
     fn api_accept_thread_spawn_failure_removes_bound_socket() {
         let _guard = env_lock().lock().unwrap();
         let dir = unique_test_path("api-accept-spawn-failure");
-        fs::create_dir_all(&dir).unwrap();
+        crate::platform::create_private_dir_all(&dir).unwrap();
         let path = dir.join("herdr.sock");
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &path);
         let (api_tx, _api_rx) = mpsc::unbounded_channel();

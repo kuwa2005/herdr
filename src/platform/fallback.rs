@@ -18,6 +18,16 @@ pub(super) fn socket_peer_pid(_fd: std::os::fd::RawFd) -> Option<u32> {
     None
 }
 
+/// Peer credentials are not implemented here, so local socket peers are
+/// rejected rather than trusted.
+#[cfg(unix)]
+pub(super) fn socket_peer_uid(_fd: std::os::fd::RawFd) -> std::io::Result<u32> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "peer credentials are not supported on this platform",
+    ))
+}
+
 #[cfg(unix)]
 pub(super) fn process_name_and_parent(_pid: u32) -> Option<(String, u32)> {
     None

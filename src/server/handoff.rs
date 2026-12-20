@@ -341,7 +341,18 @@ fn accept_with_timeout(
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match listener.accept() {
-            Ok(accepted) => return Ok(accepted),
+            Ok(accepted) => {
+                use std::os::fd::AsFd as _;
+                if crate::platform::authorize_local_peer_fd(accepted.0.as_fd(), "handoff").is_ok() {
+                    return Ok(accepted);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for handoff import connection",
+                    ));
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
                     return Err(io::Error::new(
