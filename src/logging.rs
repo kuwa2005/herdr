@@ -86,6 +86,48 @@ pub(crate) fn api_request_started(request_id: &str, method: &'static str, change
     }
 }
 
+/// Records where an input request (agent prompt, pane text, pane keys) went.
+/// Never logs the text itself: only its length, so credentials typed into a
+/// pane do not reach the server log.
+pub(crate) fn api_input_target(
+    request_id: &str,
+    method: &'static str,
+    target: &str,
+    pane_id: Option<&str>,
+    text_chars: usize,
+    stage: &'static str,
+) {
+    tracing::info!(
+        event = "api.input.target",
+        subsystem = "api",
+        outcome = stage,
+        request_id,
+        method,
+        target,
+        pane_id = pane_id.unwrap_or("-"),
+        text_chars,
+        "api input routed"
+    );
+}
+
+/// Records how a routed input request finished (after `api_input_target`).
+pub(crate) fn api_input_completed(
+    request_id: &str,
+    method: &'static str,
+    pane_id: &str,
+    stage: &'static str,
+) {
+    tracing::info!(
+        event = "api.input.completed",
+        subsystem = "api",
+        outcome = stage,
+        request_id,
+        method,
+        pane_id,
+        "api input finished"
+    );
+}
+
 pub(crate) fn api_request_completed(
     request_id: &str,
     method: &'static str,

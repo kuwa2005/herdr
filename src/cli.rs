@@ -782,6 +782,33 @@ pub(super) fn send_request(request: &Request) -> std::io::Result<serde_json::Val
         .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
 }
 
+/// Sends a request only if the running server advertises `capability`.
+/// Used for request fields that older servers would silently ignore.
+pub(super) fn send_request_requiring(
+    request: &Request,
+    capability: &'static str,
+    supported: fn(&crate::api::schema::ServerCapabilities) -> bool,
+) -> std::io::Result<serde_json::Value> {
+    let client = target::api_client()?;
+    ensure_server_protocol_compatible(&client, &request.id)?;
+    let status = target::server_status(&client)
+        .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))?;
+    if !status.capabilities.as_ref().is_some_and(supported) {
+        return Ok(serde_json::json!({
+            "id": request.id,
+            "error": {
+                "code": "capability_unavailable",
+                "message": format!(
+                    "the running server does not support {capability}; restart it with a newer herdr. Nothing was sent"
+                ),
+            },
+        }));
+    }
+    client
+        .request_value(request)
+        .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
+}
+
 pub(super) fn send_request_unchecked(request: &Request) -> std::io::Result<serde_json::Value> {
     let client = target::api_client()?;
     client

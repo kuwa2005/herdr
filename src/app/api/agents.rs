@@ -87,9 +87,19 @@ impl App {
         let crate::api::schema::Method::AgentPrompt(params) = request.method else {
             return false;
         };
+        let request_id = request.id.clone();
+        let text_chars = params.text.chars().count();
         let validated = match self.validate_agent_prompt(request.id, &params) {
             Ok(validated) => validated,
             Err(response) => {
+                crate::logging::api_input_target(
+                    &request_id,
+                    "agent.prompt",
+                    &params.target,
+                    None,
+                    text_chars,
+                    "rejected",
+                );
                 let _ = respond_to.send(response);
                 return true;
             }
@@ -106,14 +116,26 @@ impl App {
             let Ok((id, agent, completion)) = handoff_rx.recv() else {
                 return;
             };
-            let response = match completion.recv() {
-                Ok(Ok(())) => encode_success(id, ResponseResult::AgentPrompted { agent }),
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
-                    encode_error(id, "timeout", err.to_string())
-                }
-                Ok(Err(err)) => encode_error(id, "agent_prompt_failed", err.to_string()),
-                Err(_) => encode_error(id, "agent_prompt_failed", "pty actor closed"),
+            let pane_id = agent.pane_id.clone();
+            let (stage, response) = match completion.recv() {
+                Ok(Ok(())) => (
+                    "completed",
+                    encode_success(id.clone(), ResponseResult::AgentPrompted { agent }),
+                ),
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => (
+                    "timeout",
+                    encode_error(id.clone(), "timeout", err.to_string()),
+                ),
+                Ok(Err(err)) => (
+                    "failed",
+                    encode_error(id.clone(), "agent_prompt_failed", err.to_string()),
+                ),
+                Err(_) => (
+                    "failed",
+                    encode_error(id.clone(), "agent_prompt_failed", "pty actor closed"),
+                ),
             };
+            crate::logging::api_input_completed(&id, "agent.prompt", &pane_id, stage);
             let _ = waiter_respond_to.send(response);
         });
         if let Err(err) = spawned {
@@ -128,6 +150,14 @@ impl App {
         match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
                 let (_, agent, _) = &submission;
+                crate::logging::api_input_target(
+                    &request_id,
+                    "agent.prompt",
+                    &params.target,
+                    Some(agent.pane_id.as_str()),
+                    text_chars,
+                    "submitted",
+                );
                 crate::session_journal::record_instruction(
                     self.state.session_journal,
                     &params.target,
@@ -137,6 +167,14 @@ impl App {
                 let _ = handoff_tx.send(submission);
             }
             Err(response) => {
+                crate::logging::api_input_target(
+                    &request_id,
+                    "agent.prompt",
+                    &params.target,
+                    None,
+                    text_chars,
+                    "submit_failed",
+                );
                 let _ = respond_to.send(response);
             }
         }
@@ -179,6 +217,27 @@ impl App {
                 format!(
                     "agent {} is blocked and requires interactive input",
                     params.target
+                ),
+            ));
+        }
+        if params.require_idle && terminal.state != crate::detect::AgentState::Idle {
+            let status = super::super::api_helpers::pane_agent_status(terminal.state, true);
+            crate::logging::api_input_target(
+                &id,
+                "agent.prompt",
+                &params.target,
+                self.public_pane_id(resolved.ws_idx, resolved.pane_id)
+                    .as_deref(),
+                params.text.chars().count(),
+                "rejected_not_idle",
+            );
+            return Err(encode_error(
+                id,
+                "agent_not_idle",
+                format!(
+                    "agent {} is {} (require_idle accepts only idle or done)",
+                    params.target,
+                    status_name(status)
                 ),
             ));
         }
@@ -457,6 +516,16 @@ fn agent_not_found(id: String, target: &str) -> String {
     )
 }
 
+fn status_name(status: crate::api::schema::AgentStatus) -> &'static str {
+    match status {
+        crate::api::schema::AgentStatus::Idle => "idle",
+        crate::api::schema::AgentStatus::Done => "done",
+        crate::api::schema::AgentStatus::Working => "working",
+        crate::api::schema::AgentStatus::Blocked => "blocked",
+        crate::api::schema::AgentStatus::Unknown => "unknown",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +597,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                require_idle: false,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -628,6 +698,7 @@ mod tests {
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
+                require_idle: false,
             },
         );
         assert!(response_rx.try_recv().is_err());
@@ -657,6 +728,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                require_idle: false,
             },
         );
         let raw: SuccessResponse = serde_json::from_str(&raw).unwrap();
@@ -672,6 +744,7 @@ mod tests {
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
+                require_idle: false,
             },
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&rejected).unwrap();
@@ -700,6 +773,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
+                require_idle: false,
             },
         );
 
@@ -734,6 +808,7 @@ mod tests {
                     target: target.into(),
                     text: text.into(),
                     wait: None,
+                    require_idle: false,
                 },
             );
 
@@ -745,6 +820,91 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    fn require_idle_prompt(target: &str) -> AgentPromptParams {
+        AgentPromptParams {
+            target: target.into(),
+            text: "question".into(),
+            wait: None,
+            require_idle: true,
+        }
+    }
+
+    fn app_with_agent_in_state(
+        state: AgentState,
+    ) -> (App, tokio::sync::mpsc::Receiver<bytes::Bytes>) {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::OpenCode), state);
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        (app, rx)
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_require_idle_rejects_working_and_unknown_without_writing() {
+        for state in [AgentState::Working, AgentState::Unknown] {
+            let (mut app, mut rx) = app_with_agent_in_state(state);
+            let response =
+                run_deferred_agent_prompt(&mut app, "req", require_idle_prompt("reviewer"));
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                error.error.code, "agent_not_idle",
+                "state {state:?}: {response}"
+            );
+            assert!(
+                tokio::time::timeout(
+                    AGENT_PROMPT_SUBMIT_DELAY + Duration::from_millis(100),
+                    rx.recv()
+                )
+                .await
+                .is_err(),
+                "require_idle prompt wrote input to a {state:?} agent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_require_idle_keeps_blocked_error() {
+        let (mut app, _rx) = app_with_agent_in_state(AgentState::Blocked);
+        let response = run_deferred_agent_prompt(&mut app, "req", require_idle_prompt("reviewer"));
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "agent_blocked");
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_require_idle_accepts_idle_agent() {
+        let (mut app, _rx) = app_with_agent_in_state(AgentState::Idle);
+        let response_rx =
+            start_deferred_agent_prompt(&mut app, "req", require_idle_prompt("reviewer"));
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("agent prompt responds after submission");
+        assert!(
+            serde_json::from_str::<SuccessResponse>(&response).is_ok(),
+            "idle agent must accept a require_idle prompt: {response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_without_require_idle_still_reaches_working_agent() {
+        let (mut app, _rx) = app_with_agent_in_state(AgentState::Working);
+        let mut params = require_idle_prompt("reviewer");
+        params.require_idle = false;
+        let response_rx = start_deferred_agent_prompt(&mut app, "req", params);
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("agent prompt responds after submission");
+        assert!(
+            serde_json::from_str::<SuccessResponse>(&response).is_ok(),
+            "{response}"
+        );
     }
 
     #[tokio::test]
@@ -767,6 +927,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
+                require_idle: false,
             },
         );
 
@@ -807,6 +968,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                require_idle: false,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -886,6 +1048,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                require_idle: false,
             },
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();

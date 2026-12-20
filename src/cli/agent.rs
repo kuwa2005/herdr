@@ -593,10 +593,18 @@ fn agent_rename(params: AgentRenameParams) -> std::io::Result<i32> {
 }
 
 fn agent_prompt(params: AgentPromptParams) -> std::io::Result<i32> {
-    let response = super::send_request(&Request {
+    let require_idle = params.require_idle;
+    let request = Request {
         id: "cli:agent:prompt".into(),
         method: Method::AgentPrompt(params),
-    })?;
+    };
+    let response = if require_idle {
+        super::send_request_requiring(&request, "agent_prompt_require_idle", |caps| {
+            caps.agent_prompt_require_idle
+        })?
+    } else {
+        super::send_request(&request)?
+    };
     super::print_response(&response)
 }
 

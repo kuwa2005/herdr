@@ -1920,9 +1920,18 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        let text_chars = params.text.chars().count();
         if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
+        crate::logging::api_input_target(
+            &id,
+            "pane.send_text",
+            &params.pane_id,
+            self.public_pane_id(ws_idx, pane_id).as_deref(),
+            text_chars,
+            "sent",
+        );
 
         encode_success(id, ResponseResult::Ok {})
     }
@@ -1952,6 +1961,14 @@ impl App {
         if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
+        crate::logging::api_input_target(
+            &id,
+            "pane.send_input",
+            &params.pane_id,
+            self.public_pane_id(ws_idx, pane_id).as_deref(),
+            params.text.chars().count(),
+            "sent",
+        );
 
         encode_success(id, ResponseResult::Ok {})
     }
@@ -2052,6 +2069,14 @@ impl App {
                 return encode_error(id, "pane_send_failed", err.to_string());
             }
         }
+        crate::logging::api_input_target(
+            &id,
+            "pane.send_keys",
+            &params.pane_id,
+            self.public_pane_id(ws_idx, pane_id).as_deref(),
+            params.keys.len(),
+            "sent",
+        );
 
         encode_success(id, ResponseResult::Ok {})
     }

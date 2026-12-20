@@ -55,4 +55,8 @@ pub struct ServerCapabilities {
     /// Supports connection-scoped `server.ssh_agent.register` on the local JSON API.
     #[serde(default)]
     pub ssh_agent_registration: bool,
+    /// Supports `require_idle` on `agent.prompt`. Clients must not send the
+    /// field to servers without this capability: older servers ignore it.
+    #[serde(default)]
+    pub agent_prompt_require_idle: bool,
 }
