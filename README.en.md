@@ -29,6 +29,20 @@ https://github.com/user-attachments/assets/043ec09f-4bdd-41d5-aee0-8fda6b83e267
 
 This repository ([`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)) is a **Japanese-oriented fork** of [herdrdev/herdr](https://github.com/herdrdev/herdr). Useful upstream updates may be merged when needed. Internal workflow: [`FORK.md`](./FORK.md).
 
+### only in this fork
+
+features for running several agents as a team, not available upstream (details in [`FORK_FEATURES.md`](./FORK_FEATURES.md), Japanese):
+
+- **call panes by number** — unnamed panes get server-unique names `pane-1`, `pane-2`, …; people and agents can target `herdr agent prompt pane-38 "…"` without looking up ids like `w3F:p2`.
+- **team mode** — a leader and up to 3 members work through steps; the leader writes `plan.json`, members write `reply.md`, so conclusions never scroll off screen. automatic rework on `VERDICT: REVISE`, `ASK` for owner decisions, resume, and a status board.
+- **leader hub** — the leader assigns roles from an org chart each step to up to 7 reports; writers run one at a time, readers in parallel.
+- **pane-to-pane dialog** — two agents talk on a topic for a set number of round trips, with a transcript.
+- **prompt and completion journal** — prompts sent with `herdr agent prompt` and each agent's finished output are kept in `herdrlog.md`.
+- **auto-yes for confirmations** — answers yes to agents stuck at a confirmation (off by default; dangerous operations such as `rm -rf` are never auto-approved).
+- **self-improvement loop** — director / coder / reviewer repeat improvements for a set number of turns.
+
+### from upstream
+
 - **detach without stopping work** — herdr keeps terminals running in a background server when you close the client or lose your SSH connection. after a server or machine restart, herdr restores the saved layout and can resume supported agent sessions; the original processes do not survive. [session state →](https://herdr.dev/docs/session-state/)
 - **several machines, one window** — keep local work and saved ssh machines together, with a combined agent list and independent reconnects. [remote machines →](https://herdr.dev/docs/connecting-machines/)
 - **never hunt for the stuck one** — every pane is marked working, blocked, or idle. when an agent stops and needs an answer, herdr says so.

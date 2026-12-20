@@ -125,6 +125,8 @@ herdr integration install codex
 
 The Codex hook reports session identity through the same local socket API used by other integrations. Codex state comes from Herdr's screen manifest detection.
 
+Newer Codex releases can run hooks in a shared app-server daemon that does not inherit the pane's `HERDR_*` environment, or holds a stale copy from another pane. The hook trusts `HERDR_PANE_ID` only when it runs inside that pane's Codex process. Otherwise it asks the local Herdr servers for their panes and reports only when exactly one Codex pane matches: one running `codex resume` for this session, or one whose Codex process runs in the session's directory, started at most ten minutes before the session, is working when the session starts, and holds no newer session. When in doubt it reports nothing, so such a session may not be restored. Known limitation: a Codex session started outside Herdr in the same directory, within ten minutes after the pane's Codex started and while the pane is working, can still be attributed to that pane. The hook reads processes from `/proc` on Linux and from `ps` elsewhere. For reliable reports, start Codex with `--no-daemon`: its hooks then run inside the pane's Codex.
+
 Herdr uses `~/.codex` by default, or `CODEX_HOME` when set. The Codex config directory must already exist. Install writes `herdr-agent-state.sh`, updates `hooks.json`, and ensures `[features] hooks = true` in `config.toml`. It also removes the deprecated top-level `codex_hooks` flag when present. Uninstall removes Herdr entries from `hooks.json` and deletes the hook script, but leaves `config.toml` unchanged.
 
 ## GitHub Copilot CLI

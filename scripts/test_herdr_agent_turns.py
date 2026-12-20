@@ -5073,6 +5073,255 @@ class TeamStage0Tests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             turns.parse_team_member_spec("pane-3")
 
+    # -- brief files -------------------------------------------------------
+    def _brief(self, name="brief.md", token="Tok3nAbc12", body="# 役割\n使命: 点検する\n"):
+        path = Path(self._tmp.name) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{body}\nBRIEF_TOKEN: {token}\n" if token else body, encoding="utf-8")
+        return path
+
+    def test_team_file_resolves_brief_file_relative_to_the_team_file(self) -> None:
+        brief = self._brief("teams/briefs/impl.md")
+        team = Path(self._tmp.name) / "teams" / "team.toml"
+        team.write_text(
+            '[[member]]\npane = "pane-1"\nrole = "leader"\n'
+            '[[member]]\npane = "pane-2"\nrole = "impl"\nbrief_file = "briefs/impl.md"\n'
+            '[[member]]\npane = "pane-3"\nrole = "qa"\nmode = "read"\n',
+            encoding="utf-8",
+        )
+        other = Path(self._tmp.name) / "elsewhere"
+        other.mkdir()
+        cwd = os.getcwd()
+        try:
+            os.chdir(other)
+            _, raw = turns.load_team_file(team)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(raw[1]["brief_file"], str(brief.resolve()))
+        self.assertNotIn("brief_file", raw[2])
+        members = turns.build_team(raw)
+        self.assertEqual(members[1].brief_file, str(brief.resolve()))
+        self.assertEqual(members[2].brief_file, "")
+
+    def test_build_team_rejects_unusable_brief_files(self) -> None:
+        cases = {
+            "missing": str(Path(self._tmp.name) / "nope.md"),
+            "no token": str(self._brief("none.md", token=None)),
+            "short token": str(self._brief("short.md", token="abc")),
+            "two tokens": str(self._brief("two.md", body="BRIEF_TOKEN: Other12345\n")),
+            "fenced only": str(self._brief(
+                "fenced.md", token=None, body="```\nBRIEF_TOKEN: Tok3nAbc12\n```\n",
+            )),
+            "relative": "brief.md",
+        }
+        for label, brief in cases.items():
+            with self.subTest(label), self.assertRaises(RuntimeError):
+                turns.build_team([
+                    {"pane": "p1", "role": "leader"},
+                    {"pane": "p2", "role": "impl", "brief_file": brief},
+                ])
+        big = Path(self._tmp.name) / "big.md"
+        big.write_text("BRIEF_TOKEN: Tok3nAbc12\n" + "x" * turns.TEAM_BRIEF_MAX_BYTES, encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "larger than"):
+            turns.build_team([
+                {"pane": "p1", "role": "leader"},
+                {"pane": "p2", "role": "impl", "brief_file": str(big)},
+            ])
+        leader = turns.build_team([
+            {"pane": "p1", "role": "leader", "brief_file": str(self._brief())},
+            {"pane": "p2", "role": "impl"},
+        ])[0]
+        self.assertEqual(leader.brief_file, str(self._brief()))
+        self.assertEqual(turns.read_team_brief_token(str(self._brief())), "Tok3nAbc12")
+
+    def test_team_task_prompt_points_to_brief_without_embedding_it(self) -> None:
+        brief = self._brief(body="# 役割\nSECRET-BRIEF-BODY\n")
+        members = turns.build_team([
+            {"pane": "p1", "role": "leader"},
+            {"pane": "p2", "role": "impl", "brief_file": str(brief)},
+            {"pane": "p3", "role": "qa", "mode": "read"},
+        ])
+        task = turns.TeamTask(id="t1", role="impl", instructions="直す", step=1, nonce="n1")
+        prompt = turns.team_task_prompt(
+            member=members[1], task=task, goal="g", reply_path=Path("/r/reply.md"), workdir_note="",
+        )
+        self.assertIn(str(brief), prompt)
+        self.assertIn("BRIEF_ACK:", prompt)
+        self.assertNotIn("SECRET-BRIEF-BODY", prompt)
+        self.assertNotIn("Tok3nAbc12", prompt)
+        plain = turns.team_task_prompt(
+            member=members[2], task=task, goal="g", reply_path=Path("/r/reply.md"), workdir_note="",
+        )
+        self.assertNotIn("BRIEF_ACK", plain)
+
+    def test_parse_team_brief_ack_ignores_fenced_and_inline_values(self) -> None:
+        self.assertEqual(turns.parse_team_brief_ack("BRIEF_ACK: abc123XYZ"), {"abc123XYZ"})
+        self.assertEqual(turns.parse_team_brief_ack("  brief_ack：abc123XYZ  "), {"abc123XYZ"})
+        self.assertEqual(turns.parse_team_brief_ack("```\nBRIEF_ACK: x\n```\nok"), set())
+        self.assertEqual(turns.parse_team_brief_ack("see BRIEF_ACK: x here"), set())
+
+    def _brief_run(self, replies, *, steps=3, plans=None, **kwargs):
+        """*replies* entries: text after the nonce, an exception, or RAW:<whole reply>."""
+        brief = self._brief()
+        calls = []
+
+        def reply(role, nonce, prompt):
+            if role != "impl":
+                return f"{nonce}\nok\nREPLY_END\n"
+            calls.append(prompt)
+            item = replies[len(calls) - 1]
+            if isinstance(item, BaseException):
+                raise item
+            if item.startswith("RAW:"):
+                return item[4:]
+            return f"{nonce}\n{item}\nREPLY_END\n"
+
+        result = self._run(
+            plans or [self._plan("CONTINUE", [{"id": "t1", "to": "impl", "instructions": "直す"}]),
+                      self._plan("DONE")],
+            reply, briefs={"impl": brief}, steps=steps, **kwargs,
+        )
+        return result, calls
+
+    def test_brief_ack_reask_with_broken_reply_keeps_the_first_reply_and_warns(self) -> None:
+        (outcome, run, saved, status_md, *_), calls = self._brief_run(
+            ["最初の結果", "RAW:nonce を書き忘れた\n"]
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(calls), 2)
+        task = saved["tasks"][0]
+        self.assertEqual(task["state"], "done")
+        self.assertEqual(task["result"], "最初の結果")
+        self.assertIn("BRIEF_ACK", task["warning"])
+
+    def test_brief_ack_reask_timeout_keeps_the_first_reply_and_warns(self) -> None:
+        with mock.patch.object(turns, "interrupt_agent_if_busy") as interrupt:
+            (outcome, run, saved, status_md, *_), calls = self._brief_run(
+                ["最初の結果", TimeoutError("timed out")]
+            )
+        self.assertEqual(outcome, "done")
+        task = saved["tasks"][0]
+        self.assertEqual(task["state"], "done")
+        self.assertEqual(task["result"], "最初の結果")
+        self.assertIn("BRIEF_ACK", task["warning"])
+        log = (run.run_dir / "team.log").read_text(encoding="utf-8")
+        self.assertIn("event=brief-ack-reask-failed", log)
+        self.assertIn("event=brief-ack-mismatch", log)
+
+    def test_resume_rechecks_brief_files(self) -> None:
+        (outcome, run, *_), _ = self._brief_run(
+            ["BRIEF_ACK: Tok3nAbc12"], steps=1,
+            plans=[self._plan("CONTINUE", [{"id": "t1", "to": "impl", "instructions": "直す"}])],
+        )
+        self.assertEqual(outcome, "step-limit")
+        resumed = turns.TeamRun.from_saved(
+            herdr="h", run_dir=run.run_dir, extra_steps=1, owner_reply=None,
+        )
+        self.assertEqual(resumed.workers["impl"].brief_file, str(self._brief()))
+        self._brief(token=None)
+        with self.assertRaisesRegex(RuntimeError, "BRIEF_TOKEN"):
+            turns.TeamRun.from_saved(herdr="h", run_dir=run.run_dir, extra_steps=1, owner_reply=None)
+        Path(self._brief()).unlink()
+        with self.assertRaisesRegex(RuntimeError, "does not exist"):
+            turns.TeamRun.from_saved(herdr="h", run_dir=run.run_dir, extra_steps=1, owner_reply=None)
+
+    def _leader_plan(self, status, ack=None, tasks=()):
+        def make(step, nonce):
+            plan = self._plan(status, tasks)(step, nonce)
+            if ack is not None:
+                plan["brief_ack"] = ack
+            return plan
+        return make
+
+    def test_leader_prompt_points_to_brief_and_asks_for_brief_ack(self) -> None:
+        brief = self._brief("leader.md", body="# 進行役\nLEADER-BODY\n")
+        outcome, run, saved, status_md, prompts, *_ = self._run(
+            [self._leader_plan("DONE", "Tok3nAbc12")], lambda *a: None, leader_brief=brief,
+        )
+        self.assertEqual(outcome, "done")
+        leader_prompts = [t for p, t in prompts if p == "p1"]
+        self.assertEqual(len(leader_prompts), 1)
+        self.assertIn(str(brief), leader_prompts[0])
+        self.assertIn('"brief_ack"', leader_prompts[0])
+        self.assertNotIn("LEADER-BODY", leader_prompts[0])
+        self.assertNotIn("Tok3nAbc12", leader_prompts[0])
+        self.assertNotIn("warning", saved["plans"][0])
+        plain = turns.team_leader_prompt(
+            goal="g", members=run.members, step=1, steps=1, plan_path=Path("/p/plan.json"),
+            nonce="n", results_text="",
+        )
+        self.assertNotIn("brief_ack", plain)
+
+    def test_leader_brief_ack_is_reasked_once(self) -> None:
+        brief = self._brief("leader.md")
+        outcome, run, saved, status_md, prompts, *_ = self._run(
+            [self._leader_plan("DONE"), self._leader_plan("DONE", "Tok3nAbc12")],
+            lambda *a: None, leader_brief=brief,
+        )
+        self.assertEqual(outcome, "done")
+        leader_prompts = [t for p, t in prompts if p == "p1"]
+        self.assertEqual(len(leader_prompts), 2)
+        self.assertIn("正しい brief_ack がありません", leader_prompts[1])
+        self.assertNotIn("warning", saved["plans"][-1])
+        self.assertNotIn("## 警告", status_md)
+
+    def test_leader_brief_ack_still_wrong_warns_and_keeps_a_valid_plan(self) -> None:
+        brief = self._brief("leader.md")
+        outcome, run, saved, status_md, prompts, *_ = self._run(
+            [self._leader_plan("DONE", "wrongtoken"), lambda step, nonce: "not json"],
+            lambda *a: None, leader_brief=brief,
+        )
+        self.assertEqual(outcome, "done")
+        self.assertIn("brief_ack", saved["plans"][-1]["warning"])
+        self.assertIn("リーダー step 1（attempt 1）", status_md)
+        log = (run.run_dir / "team.log").read_text(encoding="utf-8")
+        self.assertIn("event=brief-ack-mismatch role=leader", log)
+
+    def test_validate_team_plan_rejects_non_string_brief_ack(self) -> None:
+        text = json.dumps({
+            "schema_version": 2, "nonce": "n1", "status": "DONE", "summary": "", "brief_ack": 1,
+        })
+        plan, errors = turns.validate_team_plan(text, nonce="n1", workers={}, used_ids=set())
+        self.assertIsNone(plan)
+        self.assertIn("brief_ack must be a string", errors)
+
+    def test_brief_ack_match_needs_no_reask(self) -> None:
+        (outcome, run, saved, status_md, *_), calls = self._brief_run(["BRIEF_ACK: Tok3nAbc12\n結果"])
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(saved["tasks"][0]["state"], "done")
+        self.assertNotIn("warning", saved["tasks"][0])
+        self.assertNotIn("## 警告", status_md)
+        self.assertIn(str(self._brief()), calls[0])
+        self.assertEqual(saved["members"][1]["brief_file"], str(self._brief()))
+
+    def test_brief_ack_mismatch_is_reasked_once(self) -> None:
+        (outcome, run, saved, status_md, *_), calls = self._brief_run(
+            ["結果だけ", "BRIEF_ACK: Tok3nAbc12\n結果"]
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("BRIEF_ACK がありません", calls[1])
+        self.assertEqual(saved["tasks"][0]["result"], "BRIEF_ACK: Tok3nAbc12\n結果")
+        self.assertNotIn("warning", saved["tasks"][0])
+        log = (run.run_dir / "team.log").read_text(encoding="utf-8")
+        self.assertIn("event=brief-ack-reask", log)
+        self.assertNotIn("event=brief-ack-mismatch", log)
+
+    def test_brief_ack_still_wrong_after_reask_warns_and_continues(self) -> None:
+        (outcome, run, saved, status_md, *_), calls = self._brief_run(
+            ["BRIEF_ACK: wrongtoken", "BRIEF_ACK: stillwrong"]
+        )
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(calls), 2)
+        task = saved["tasks"][0]
+        self.assertEqual(task["state"], "done")
+        self.assertIn("BRIEF_ACK", task["warning"])
+        self.assertIn("## 警告", status_md)
+        self.assertIn("t1（attempt 1）", status_md)
+        log = (run.run_dir / "team.log").read_text(encoding="utf-8")
+        self.assertIn("event=brief-ack-mismatch", log)
+
     # -- replies and plans --------------------------------------------------
     def test_parse_team_reply(self) -> None:
         self.assertEqual(turns.parse_team_reply("", "n1"), ("missing", ""))
@@ -5188,15 +5437,21 @@ class TeamStage0Tests(unittest.TestCase):
 
     # -- end to end ---------------------------------------------------------
     def _run(self, leader_plans, worker_reply, *, roles=(("impl", "write"), ("qa", "read")),
-             before_step=None, steps=3, resume_args=None, before_resume=None):
+             before_step=None, steps=3, resume_args=None, before_resume=None, briefs=None,
+             leader_brief=None):
         """Drive TeamRun with fake agents.
 
         *leader_plans* is a list of callables(step, nonce) -> dict|str written
         as plan.json; *worker_reply(role, nonce, text) -> str|None*.
         """
         members = turns.build_team(
-            [{"pane": "p1", "role": "leader"}]
-            + [{"pane": f"p{i + 2}", "role": r, "mode": m} for i, (r, m) in enumerate(roles)]
+            [{"pane": "p1", "role": "leader",
+              **({"brief_file": str(leader_brief)} if leader_brief else {})}]
+            + [
+                {"pane": f"p{i + 2}", "role": r, "mode": m,
+                 **({"brief_file": str(briefs[r])} if briefs and r in briefs else {})}
+                for i, (r, m) in enumerate(roles)
+            ]
         )
         for m in members:
             m.pane, m.name = m.pane_ref, m.pane_ref

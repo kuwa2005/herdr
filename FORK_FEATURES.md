@@ -352,6 +352,31 @@ REASON: テスト X がまだ失敗する。Y を直すこと。
 
 `REVISE` のときは、`depends_on` のうち `kind: "implement"` の task を REASON 付きでやり直させ、同じチェックをもう一度実行します。`depends_on` に implement がない場合（kind を省略した場合など）は、依存先のうち**書き込み役の task** が差し戻し対象です。どちらもないときは差し戻さずにエラーにします。自動差し戻しは **review / verify の task ごとに 2 回まで**です。それでも承認されなければ、つながっている task を止めて、次の step のリーダー計画（または ASK）に回します。
 
+### 役割の説明ファイル（brief_file）
+
+チームの定義ファイル（`turn-team start --team team.toml`）では、メンバーごとに役割の説明ファイルを指定できます。長い役割の説明を、毎回のプロンプトに埋め込まずに渡すための仕組みです。
+
+```toml
+goal = "研修資料を受講者の立場で点検する"
+
+[[member]]
+pane = "pane-1"
+role = "leader"
+
+[[member]]
+pane = "pane-2"
+role = "clerk"
+mode = "read"
+instructions = "受講者の立場で資料に反応する"   # 使命の 1 行要約（リーダーのメンバー一覧にも出ます）
+brief_file = "briefs/clerk.md"                  # team.toml のあるフォルダからの相対パス
+```
+
+- 説明ファイルは UTF-8 の Markdown で、256 KiB まで。どこかの行に単独で `BRIEF_TOKEN: <英数字 8〜32 文字>` を 1 つだけ書きます（コードフェンスの中の行は数えません）。トークンは、説明ファイルを作るたびに乱数で作り直してください。
+- そのメンバーへの task のプロンプトには、説明ファイルの**パスだけ**が入り、本文とトークンは入りません。メンバーは最初にそのファイルを読み、返信の本文に `BRIEF_ACK: <BRIEF_TOKEN の値>` を 1 行で書きます。
+- リーダー（`role = "leader"`）にも指定できます。リーダーへの計画の依頼にはパスだけが入り、リーダーは `plan.json` に `"brief_ack": "<BRIEF_TOKEN の値>"` を書きます（schema_version 1・2 のどちらでも使える任意の項目。文字列以外は計画のエラー）。
+- 進行役は `BRIEF_ACK`（リーダーは `brief_ack`）を照合します。無い・一致しないときは **1 回だけ**書き直しを頼みます。書き直しが時間内に終わらない、または形式が崩れたときは、最初の有効な返信（計画）を使います。それでも一致しなければそのまま進め、警告を `tasks.json`（task または plan の `warning`）・`status.md`（「警告」）・`team.log`（`event=brief-ack-mismatch`）に残します。
+- 説明ファイルが無い、読めない、256 KiB を超える、`BRIEF_TOKEN` が無い・複数あるときは、開始（と再開）の時点でエラーになります。CLI の `--member` では指定できないので、チームの定義ファイルを使ってください。
+
 ### 再開
 
 再開できる outcome は `step-limit` / `asking` / `stopped` / `stopped-by-leader` / `failed` / `plan-invalid` です。step は**再開を含めて合計 20 まで**で、追加 step 数は残りの枠の中で指定します（既定 3）。
@@ -548,6 +573,7 @@ REPLY_END
 - 右クリックの「ターン開始...」は従来どおり `boss` という名前のペインにだけ出る。
 - 前景でリーダー自身を待ち続けるとデッドロックしやすい。`/turn-run` と `--from-here` は daemon 前提。
 - upstream への機能 Issue / 実装 PR は出さない（フォーク所有者運用。詳細は `FORK.md` / `AGENTS.md`）。
+- **Codex のセッション復元（共有デーモン）の既知の制約**: Codex が共有の app-server デーモンでフックを動かすと、フックはペインの `HERDR_*` を持たない（または別ペインの古い値を持つ）ため、作業フォルダ・プロセスの起動時刻・作業中かどうかで会話とペインを照合し、確信が持てないときは報告しない。ただし、同じフォルダで、ペインの Codex の起動から 10 分以内に Herdr の外で始めた会話を、そのときペインが作業中なら取り違えうる。確実にするには Codex を `codex --no-daemon` で起動する（フックがペインの Codex の中で動き、そのペインにだけ報告する）。照合は Linux では `/proc`、macOS・BSD では `ps` を使う（macOS の実機では未検証）。
 
 ---
 
