@@ -86,26 +86,45 @@ pub(crate) fn api_request_started(request_id: &str, method: &'static str, change
     }
 }
 
-/// Records where an input request (agent prompt, pane text, pane keys) went.
-/// Never logs the text itself: only its length, so credentials typed into a
-/// pane do not reach the server log.
-pub(crate) fn api_input_target(
-    request_id: &str,
-    method: &'static str,
-    target: &str,
-    pane_id: Option<&str>,
-    text_chars: usize,
-    stage: &'static str,
-) {
+/// Where an input request (agent prompt, pane text, pane keys) went.
+/// Never carries the text itself: only its length, so credentials typed into
+/// a pane do not reach the server log.
+pub(crate) struct InputRoute<'a> {
+    pub request_id: &'a str,
+    pub method: &'static str,
+    /// The target string the client passed (pane id, name or label).
+    pub input_target: &'a str,
+    /// The resolved public pane id, when the target resolved.
+    pub pane_id: Option<&'a str>,
+    pub text_chars: usize,
+    pub key_count: usize,
+    /// `queued`, `sent`, `rejected` or `submit_failed`.
+    pub stage: &'static str,
+    /// The error code returned to the client, for rejected requests.
+    pub error_code: Option<&'a str>,
+}
+
+/// Longest target string kept in the log. A target longer than this is
+/// most likely prompt text passed in the wrong argument position.
+const INPUT_TARGET_LOG_MAX_CHARS: usize = 64;
+
+pub(crate) fn api_input_target(route: &InputRoute<'_>) {
+    let input_target: String = if route.input_target.chars().count() > INPUT_TARGET_LOG_MAX_CHARS {
+        format!("<{} chars, not logged>", route.input_target.chars().count())
+    } else {
+        route.input_target.to_string()
+    };
     tracing::info!(
         event = "api.input.target",
         subsystem = "api",
-        outcome = stage,
-        request_id,
-        method,
-        target,
-        pane_id = pane_id.unwrap_or("-"),
-        text_chars,
+        outcome = route.stage,
+        request_id = route.request_id,
+        method = route.method,
+        input_target = input_target.as_str(),
+        pane_id = route.pane_id.unwrap_or("-"),
+        text_chars = route.text_chars,
+        key_count = route.key_count,
+        error_code = route.error_code.unwrap_or("-"),
         "api input routed"
     );
 }

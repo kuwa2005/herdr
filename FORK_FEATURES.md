@@ -560,8 +560,8 @@ herdr agent prompt reviewer "…" --require-idle
 
 | event | 出るとき | 主な欄 |
 | --- | --- | --- |
-| `api.input.target` | `agent.prompt` の受理・拒否・送信失敗、`pane.send_text`・`pane.send_input`（`pane run`）・`pane.send_keys` の送信 | `request_id`、`method`、`target`（渡された宛先の文字）、`pane_id`（解決後。分からなければ `-`）、`text_chars`（文字数。キーは個数）、`outcome`（`submitted`・`rejected`・`rejected_not_idle`・`submit_failed`・`sent`） |
-| `api.input.completed` | `agent.prompt` の送信が終わったとき | `request_id`、`pane_id`、`outcome`（`completed`・`timeout`・`failed`） |
+| `api.input.target` | `agent.prompt`、`pane.send_text`・`pane.send_input`（`pane run`）・`pane.send_keys` の要求1件につき1行。断ったときも出ます | `request_id`、`method`、`input_target`（渡された宛先の文字。64文字を超えるものは本文の書き間違いとみなして書かない）、`pane_id`（解決後。分からなければ `-`）、`text_chars`（文字数）、`key_count`（キーの数）、`outcome`（`queued`＝送信の列に入れた・`sent`・`rejected`・`submit_failed`）、`error_code`（断ったときのエラーコード。`agent_not_idle` など） |
+| `api.input.completed` | `agent.prompt` の送信が終わったとき | `request_id`、`pane_id`、`outcome`（`completed`＝文字と Enter を書き終えた・`timeout`＝入力の前に時間切れ・`failed`） |
 
 - 送った本文はログに書きません（認証情報がログに残らないように）。本文の記録は、これまでどおりセッションの記録（`[session] journal`）の設定に従います。
 - `completed` は「文字と Enter を書き終えた」ことで、相手が回答を書き終えたことではありません。

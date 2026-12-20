@@ -207,7 +207,7 @@ cli_params! {
         /// Servers that support this advertise `agent_prompt_require_idle`.
         #[serde(default, skip_serializing_if = "super::is_false")]
         pub require_idle: bool => Field::new(false).input(crate::cli::projection::boolean("require-idle", true)
-            .help("Refuse unless the agent is idle or done (working, blocked and unknown are rejected before typing)")),
+            .help("Refuse unless the agent is idle or done just before typing (working, blocked and unknown are rejected; a state change after the check is not prevented)")),
     }
 }
 

@@ -1053,6 +1053,16 @@ fn error_response_json(id: String, code: &str, message: String) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+
+    #[test]
+    fn default_capabilities_advertise_agent_prompt_require_idle() {
+        assert!(
+            super::default_capabilities()
+                .unwrap()
+                .agent_prompt_require_idle
+        );
+    }
+
     use super::*;
     use interprocess::local_socket::traits::Listener as _;
     use std::collections::HashMap;

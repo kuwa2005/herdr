@@ -121,6 +121,25 @@ fn agent_start_and_prompt_requests_round_trip() {
     };
     let prompt_json = serde_json::to_value(&prompt).unwrap();
     assert_eq!(prompt_json["method"], "agent.prompt");
+    assert!(
+        prompt_json["params"].get("require_idle").is_none(),
+        "require_idle=false must not be sent, so older servers see the same request"
+    );
+    let idle_only = Request {
+        id: "prompt-idle".into(),
+        method: Method::AgentPrompt(AgentPromptParams {
+            target: "reviewer".into(),
+            text: "review this".into(),
+            wait: None,
+            require_idle: true,
+        }),
+    };
+    let idle_only_json = serde_json::to_value(&idle_only).unwrap();
+    assert_eq!(idle_only_json["params"]["require_idle"], true);
+    assert_eq!(
+        serde_json::from_value::<Request>(idle_only_json).unwrap(),
+        idle_only
+    );
     assert_eq!(
         serde_json::from_value::<Request>(prompt_json).unwrap(),
         prompt

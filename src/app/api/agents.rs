@@ -92,14 +92,21 @@ impl App {
         let validated = match self.validate_agent_prompt(request.id, &params) {
             Ok(validated) => validated,
             Err(response) => {
-                crate::logging::api_input_target(
-                    &request_id,
-                    "agent.prompt",
-                    &params.target,
-                    None,
+                let pane_id = self
+                    .resolve_agent_target(&params.target)
+                    .ok()
+                    .and_then(|resolved| self.public_pane_id(resolved.ws_idx, resolved.pane_id));
+                let code = error_code_of(&response);
+                crate::logging::api_input_target(&crate::logging::InputRoute {
+                    request_id: &request_id,
+                    method: "agent.prompt",
+                    input_target: &params.target,
+                    pane_id: pane_id.as_deref(),
                     text_chars,
-                    "rejected",
-                );
+                    key_count: 0,
+                    stage: "rejected",
+                    error_code: code.as_deref(),
+                });
                 let _ = respond_to.send(response);
                 return true;
             }
@@ -147,17 +154,20 @@ impl App {
             ));
             return true;
         }
+        let validated_pane_id = validated.agent.pane_id.clone();
         match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
                 let (_, agent, _) = &submission;
-                crate::logging::api_input_target(
-                    &request_id,
-                    "agent.prompt",
-                    &params.target,
-                    Some(agent.pane_id.as_str()),
+                crate::logging::api_input_target(&crate::logging::InputRoute {
+                    request_id: &request_id,
+                    method: "agent.prompt",
+                    input_target: &params.target,
+                    pane_id: Some(agent.pane_id.as_str()),
                     text_chars,
-                    "submitted",
-                );
+                    key_count: 0,
+                    stage: "queued",
+                    error_code: None,
+                });
                 crate::session_journal::record_instruction(
                     self.state.session_journal,
                     &params.target,
@@ -167,14 +177,17 @@ impl App {
                 let _ = handoff_tx.send(submission);
             }
             Err(response) => {
-                crate::logging::api_input_target(
-                    &request_id,
-                    "agent.prompt",
-                    &params.target,
-                    None,
+                let code = error_code_of(&response);
+                crate::logging::api_input_target(&crate::logging::InputRoute {
+                    request_id: &request_id,
+                    method: "agent.prompt",
+                    input_target: &params.target,
+                    pane_id: Some(validated_pane_id.as_str()),
                     text_chars,
-                    "submit_failed",
-                );
+                    key_count: 0,
+                    stage: "submit_failed",
+                    error_code: code.as_deref(),
+                });
                 let _ = respond_to.send(response);
             }
         }
@@ -222,15 +235,6 @@ impl App {
         }
         if params.require_idle && terminal.state != crate::detect::AgentState::Idle {
             let status = super::super::api_helpers::pane_agent_status(terminal.state, true);
-            crate::logging::api_input_target(
-                &id,
-                "agent.prompt",
-                &params.target,
-                self.public_pane_id(resolved.ws_idx, resolved.pane_id)
-                    .as_deref(),
-                params.text.chars().count(),
-                "rejected_not_idle",
-            );
             return Err(encode_error(
                 id,
                 "agent_not_idle",
@@ -514,6 +518,13 @@ fn agent_not_found(id: String, target: &str) -> String {
         "agent_not_found",
         format!("agent target {target} not found"),
     )
+}
+
+/// The `error.code` of an encoded error response, for the input log.
+pub(super) fn error_code_of(response: &str) -> Option<String> {
+    serde_json::from_str::<crate::api::schema::ErrorResponse>(response)
+        .ok()
+        .map(|error| error.error.code)
 }
 
 fn status_name(status: crate::api::schema::AgentStatus) -> &'static str {
@@ -868,6 +879,99 @@ mod tests {
                 "require_idle prompt wrote input to a {state:?} agent"
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn input_log_lines(run: impl FnOnce()) -> Vec<String> {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        logs.lines()
+            .filter(|line| line.contains("api.input"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rejected_require_idle_prompt_logs_one_line_with_pane_and_without_text() {
+        let (mut app, _rx) = app_with_agent_in_state(AgentState::Working);
+        let mut params = require_idle_prompt("reviewer");
+        params.text = "secret-prompt-text".into();
+        let lines = input_log_lines(|| {
+            run_deferred_agent_prompt(&mut app, "req-log", params);
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("outcome=\"rejected\""), "{line}");
+        assert!(line.contains("error_code=\"agent_not_idle\""), "{line}");
+        assert!(
+            line.contains("pane_id=\"w"),
+            "resolved pane id missing: {line}"
+        );
+        assert!(line.contains("text_chars=18"), "{line}");
+        assert!(
+            !line.contains("secret-prompt-text"),
+            "prompt text leaked: {line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_logs_resolved_pane_without_text() {
+        let (mut app, _rx) = app_with_agent_in_state(AgentState::Idle);
+        let mut params = require_idle_prompt("reviewer");
+        params.text = "secret-prompt-text".into();
+        let lines = input_log_lines(|| {
+            let _ = start_deferred_agent_prompt(&mut app, "req-log", params);
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("outcome=\"queued\"") && line.contains("pane_id=\"w")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("secret-prompt-text")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn long_input_target_is_not_logged() {
+        let long_target = "x".repeat(200);
+        let lines = input_log_lines(|| {
+            crate::logging::api_input_target(&crate::logging::InputRoute {
+                request_id: "r",
+                method: "agent.prompt",
+                input_target: &long_target,
+                pane_id: None,
+                text_chars: 0,
+                key_count: 0,
+                stage: "rejected",
+                error_code: Some("agent_not_found"),
+            });
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains(&long_target), "{}", lines[0]);
+        assert!(lines[0].contains("200 chars"), "{}", lines[0]);
     }
 
     #[tokio::test]
