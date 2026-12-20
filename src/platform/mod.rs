@@ -534,7 +534,8 @@ mod unix_common;
 
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    authorize_local_peer_fd, authorize_local_stream_peer, ensure_private_socket_parent,
+    authorize_local_peer_fd, authorize_local_stream_peer, create_private_dir_all,
+    ensure_private_data_dir, ensure_private_socket_parent,
 };
 #[cfg(unix)]
 pub(crate) use unix_common::{local_user_id, open_owned_regular_file, owned_by_local_user};
@@ -576,6 +577,32 @@ pub(crate) fn socket_parent_problem(
     None
 }
 
+/// What to do with an existing session data directory that holds the server
+/// sockets.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DataDirAction {
+    /// Already private enough.
+    Keep,
+    /// Owned by the server but writable by group/other without the sticky
+    /// bit: herdr owns this directory, so it is tightened to 0700.
+    Tighten,
+    /// Owned by another user: refused like an overridden socket parent.
+    Refuse(&'static str),
+}
+
+/// Decides how to treat the existing session data directory. Unlike an
+/// overridden socket parent, a directory the server owns is tightened instead
+/// of refused, so installs created under umask 0002 keep working.
+pub(crate) fn data_dir_action(owner_uid: u32, mode: u32, server_uid: u32) -> DataDirAction {
+    if owner_uid != server_uid {
+        return DataDirAction::Refuse("it is owned by another user");
+    }
+    match socket_parent_problem(owner_uid, mode, server_uid) {
+        None => DataDirAction::Keep,
+        Some(_) => DataDirAction::Tighten,
+    }
+}
+
 /// Windows named pipes are protected by their security descriptor instead.
 #[cfg(not(unix))]
 pub(crate) fn authorize_local_stream_peer(
@@ -583,6 +610,18 @@ pub(crate) fn authorize_local_stream_peer(
     _listener: &str,
 ) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Windows keeps its existing data directory behavior.
+#[cfg(not(unix))]
+pub(crate) fn create_private_dir_all(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Windows keeps its existing data directory behavior.
+#[cfg(not(unix))]
+pub(crate) fn ensure_private_data_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// Windows keeps its existing socket directory behavior.
@@ -915,8 +954,31 @@ mod tests {
         assert!(socket_parent_problem(1000, 0o40777, 1000).is_some());
         assert!(socket_parent_problem(1000, 0o40770, 1000).is_some());
         assert!(socket_parent_problem(1000, 0o40702, 1000).is_some());
+        assert!(socket_parent_problem(1000, 0o40775, 1000).is_some());
         assert_eq!(socket_parent_problem(1000, 0o41777, 1000), None);
         assert_eq!(socket_parent_problem(1000, 0o41770, 1000), None);
+    }
+
+    #[test]
+    fn data_dir_owned_by_server_is_tightened_when_writable_by_others() {
+        assert_eq!(data_dir_action(1000, 0o40700, 1000), DataDirAction::Keep);
+        assert_eq!(data_dir_action(1000, 0o40755, 1000), DataDirAction::Keep);
+        assert_eq!(data_dir_action(1000, 0o41770, 1000), DataDirAction::Keep);
+        assert_eq!(data_dir_action(1000, 0o40775, 1000), DataDirAction::Tighten);
+        assert_eq!(data_dir_action(1000, 0o40777, 1000), DataDirAction::Tighten);
+        assert_eq!(data_dir_action(1000, 0o40702, 1000), DataDirAction::Tighten);
+    }
+
+    #[test]
+    fn data_dir_owned_by_another_user_is_refused() {
+        assert!(matches!(
+            data_dir_action(0, 0o40700, 1000),
+            DataDirAction::Refuse(_)
+        ));
+        assert!(matches!(
+            data_dir_action(0, 0o40775, 1000),
+            DataDirAction::Refuse(_)
+        ));
     }
 
     #[cfg(target_os = "linux")]

@@ -443,17 +443,63 @@ pub(crate) fn authorize_local_stream_peer(
     authorize_local_peer_fd(socket.as_fd(), listener)
 }
 
+fn socket_directory_refusal(dir: &Path, problem: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "refusing socket directory {}: {problem}; run `chmod 700 {}` if you own it, or choose a directory only you can write",
+            dir.display(),
+            dir.display()
+        ),
+    )
+}
+
+/// Creates `dir` and any missing parents with mode 0700. Existing directories
+/// are left as they are.
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+/// Prepares the session data directory, the default home of the server
+/// sockets. A missing directory is created 0700. An existing one owned by the
+/// server's effective uid that group/other can write without the sticky bit is
+/// tightened to 0700, since herdr owns it; one owned by another user is
+/// refused.
+pub(crate) fn ensure_private_data_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    create_private_dir_all(dir)?;
+    let metadata = std::fs::metadata(dir)?;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let server_uid = unsafe { libc::geteuid() };
+    match super::data_dir_action(metadata.uid(), metadata.mode(), server_uid) {
+        super::DataDirAction::Keep => Ok(()),
+        super::DataDirAction::Tighten => {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            tracing::info!(
+                dir = %dir.display(),
+                previous_mode = format!("{:o}", metadata.mode() & 0o7777),
+                "restricted session data directory to 0700 because group or others could write to it"
+            );
+            Ok(())
+        }
+        super::DataDirAction::Refuse(problem) => Err(socket_directory_refusal(dir, problem)),
+    }
+}
+
 /// Creates a missing socket parent as 0700 and refuses an existing parent that
 /// another user owns or that others can write without the sticky bit. The
 /// directory's permissions are never changed.
 pub(crate) fn ensure_private_socket_parent(parent: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    use std::os::unix::fs::MetadataExt as _;
 
     if !parent.as_os_str().is_empty() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        create_private_dir_all(parent)?;
     }
     let checked = if parent.as_os_str().is_empty() {
         Path::new(".")
@@ -465,14 +511,7 @@ pub(crate) fn ensure_private_socket_parent(parent: &Path) -> std::io::Result<()>
     let server_uid = unsafe { libc::geteuid() };
     match super::socket_parent_problem(metadata.uid(), metadata.mode(), server_uid) {
         None => Ok(()),
-        Some(problem) => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing socket directory {}: {problem}; run `chmod 700 {}` if you own it, or choose a directory only you can write",
-                checked.display(),
-                checked.display()
-            ),
-        )),
+        Some(problem) => Err(socket_directory_refusal(checked, problem)),
     }
 }
 
@@ -1112,6 +1151,37 @@ mod local_peer_tests {
         ensure_private_socket_parent(&sticky).unwrap();
 
         ensure_private_socket_parent(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_data_dir_is_created_private() {
+        let dir = scratch_dir("data-create");
+        let data = dir.join("sessions").join("work");
+        ensure_private_data_dir(&data).unwrap();
+        assert_eq!(std::fs::metadata(&data).unwrap().mode() & 0o7777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_data_dir_writable_by_group_is_tightened() {
+        let dir = scratch_dir("data-tighten");
+        let data = dir.join("herdr");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o775)).unwrap();
+        ensure_private_data_dir(&data).unwrap();
+        assert_eq!(std::fs::metadata(&data).unwrap().mode() & 0o7777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_private_enough_data_dir_is_left_alone() {
+        let dir = scratch_dir("data-keep");
+        let data = dir.join("herdr");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_data_dir(&data).unwrap();
+        assert_eq!(std::fs::metadata(&data).unwrap().mode() & 0o7777, 0o755);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

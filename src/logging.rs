@@ -444,7 +444,9 @@ impl RotatingFileMakeWriter {
         max_bytes: u64,
         retained_files: usize,
     ) -> io::Result<Self> {
-        fs::create_dir_all(&dir)?;
+        // The log directory is the session data directory, which also holds
+        // the server sockets, so a fresh one is created private.
+        crate::platform::create_private_dir_all(&dir)?;
         let path = dir.join(file_name);
         let mut state = RotatingFileState {
             path,

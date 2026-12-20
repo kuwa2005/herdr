@@ -1201,7 +1201,7 @@ mod tests {
     fn api_accept_thread_spawn_failure_removes_bound_socket() {
         let _guard = env_lock().lock().unwrap();
         let dir = unique_test_path("api-accept-spawn-failure");
-        fs::create_dir_all(&dir).unwrap();
+        crate::platform::create_private_dir_all(&dir).unwrap();
         let path = dir.join("herdr.sock");
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &path);
         let (api_tx, _api_rx) = mpsc::unbounded_channel();
