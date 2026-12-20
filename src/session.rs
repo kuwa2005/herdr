@@ -12,6 +12,10 @@ pub const DEFAULT_SESSION_NAME: &str = "default";
 
 const MAX_SESSION_NAME_LEN: usize = 64;
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const RESTART_MARKER_NAME: &str = "herdr-restart-requested";
+/// How long after `herdr restart` asks for a restart a stopping server is
+/// treated as restarting (attached screens reconnect instead of exiting).
+const RESTART_MARKER_TTL: Duration = Duration::from_secs(60);
 const STOP_WAIT_POLL: Duration = Duration::from_millis(25);
 const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 
@@ -236,6 +240,38 @@ pub fn session_info(name: Option<&str>) -> SessionInfo {
 
 pub fn parse_target_name(name: &str) -> Result<Option<String>, String> {
     normalize_name(name)
+}
+
+fn restart_marker_path() -> PathBuf {
+    active_api_socket_path().with_file_name(RESTART_MARKER_NAME)
+}
+
+/// Record that `herdr restart` is about to stop the active server.
+pub(crate) fn mark_restart_requested() -> std::io::Result<()> {
+    let path = restart_marker_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, unix_seconds_now().to_string())
+}
+
+/// True when `herdr restart` asked for a restart of the active server recently.
+pub(crate) fn restart_recently_requested() -> bool {
+    std::fs::read_to_string(restart_marker_path())
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .is_some_and(|requested| restart_marker_is_fresh(requested, unix_seconds_now()))
+}
+
+fn restart_marker_is_fresh(requested: u64, now: u64) -> bool {
+    requested <= now && now - requested <= RESTART_MARKER_TTL.as_secs()
+}
+
+fn unix_seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn stop_session(name: Option<&str>) -> Result<SessionInfo, String> {
@@ -509,6 +545,21 @@ mod tests {
 
     fn env_lock() -> &'static Mutex<()> {
         crate::config::test_config_env_lock()
+    }
+
+    #[test]
+    fn restart_marker_is_fresh_only_within_its_window() {
+        assert!(restart_marker_is_fresh(100, 100));
+        assert!(restart_marker_is_fresh(
+            100,
+            100 + RESTART_MARKER_TTL.as_secs()
+        ));
+        assert!(!restart_marker_is_fresh(
+            100,
+            101 + RESTART_MARKER_TTL.as_secs()
+        ));
+        // A marker from the future (clock moved back) is not trusted.
+        assert!(!restart_marker_is_fresh(200, 100));
     }
 
     #[cfg(windows)]

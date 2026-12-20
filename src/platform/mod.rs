@@ -414,6 +414,21 @@ pub fn detach_server_daemon_command(command: &mut std::process::Command) {
     }
 }
 
+/// Replace this process with a fresh run of the same command line, so a
+/// client reattaches from a clean state. Returns only when that failed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn reexec_current_process() -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+
+    let exe = match launch_executable() {
+        Ok(exe) => exe,
+        Err(err) => return err,
+    };
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec()
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn current_process_is_detached_server_daemon() -> bool {
     unsafe { libc::getsid(0) == libc::getpid() }

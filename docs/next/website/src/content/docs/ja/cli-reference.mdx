@@ -119,6 +119,7 @@ compinit
 ## サーバー
 
 ```bash
+herdr restart
 herdr server
 herdr server stop
 herdr server reload-config
@@ -126,6 +127,8 @@ herdr server agent-manifests [--json]
 herdr server update-agent-manifests [--json]
 herdr server reload-agent-manifests
 ```
+
+`herdr restart` はローカルサーバーを止めて、新しいサーバーを起動します。ペインは保存済みのレイアウトで起動し直し、連携を入れたエージェントは会話を再開します。接続中のローカルの画面は自動でつなぎ直します。ペインの中で実行した場合も、再起動はバックグラウンドで続きます。
 
 `herdr server` はヘッドレスサーバーを明示的に起動します。監視下やサービス的な構成で使ってください。`reload-config` はペインを再起動せずにリロード可能な設定を適用します。`agent-manifests` は、アクティブなエージェント検出マニフェストのソース、キャッシュされたリモートバージョン、直近のリモート更新結果を表示します。`update-agent-manifests` はリモートマニフェストの更新を即座に取得し、実行中のサーバーにリロードして、更新後のマニフェスト状態を表示します。生のステータスレスポンスが欲しいときは `--json` を渡してください。`reload-agent-manifests` は、ローカルオーバーライドの編集後にエージェント検出マニフェストを実行中のサーバーにリロードします。
 

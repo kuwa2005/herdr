@@ -91,6 +91,7 @@ pub fn print_root_help(
     writeln!(out, "       herdr update [--handoff]")?;
     writeln!(out, "       herdr channel set <stable|preview>")?;
     writeln!(out, "       herdr machine <subcommand> ...")?;
+    writeln!(out, "       herdr restart")?;
     writeln!(out, "       herdr server stop")?;
     writeln!(out, "       herdr server reload-config")?;
     writeln!(out, "       herdr api <subcommand> ...")?;
@@ -115,6 +116,10 @@ pub fn print_root_help(
         ),
         ("herdr update", "Download and install the latest version"),
         ("herdr completion zsh", "Generate shell completions for zsh"),
+        (
+            "herdr restart",
+            "Restart the local server and reconnect attached screens",
+        ),
         (
             "herdr server stop",
             "Stop the running server via the API socket",
@@ -352,6 +357,7 @@ fn ja(english: &str) -> Option<&'static str> {
         "Release pane agent lifecycle authority" => "ペインのエージェントライフサイクル権限を解放",
         "Reload config in the running server" => "実行中サーバーの設定を再読込",
         "Reload config.toml in the running server" => "実行中サーバーで config.toml を再読込",
+        "Restart the local server and reconnect attached screens" => "ローカルサーバーを再起動し、接続中の画面をつなぎ直す",
         "Reload local agent detection manifest overrides" => "ローカルのエージェント検出マニフェスト上書きを再読込",
         "Remove a saved SSH machine" => "保存済み SSH マシンを削除",
         "Remove a worktree checkout" => "worktree チェックアウトを削除",
@@ -534,6 +540,7 @@ fn zh_cn(english: &str) -> Option<&'static str> {
         "Release pane agent lifecycle authority" => "释放窗格智能体生命周期权限",
         "Reload config in the running server" => "在运行中的服务器中重新加载配置",
         "Reload config.toml in the running server" => "在运行中的服务器中重新加载 config.toml",
+        "Restart the local server and reconnect attached screens" => "重启本地服务器并重新连接已附加的界面",
         "Reload local agent detection manifest overrides" => "重新加载本地智能体检测清单覆盖",
         "Remove a saved SSH machine" => "删除已保存的 SSH 机器",
         "Remove a worktree checkout" => "删除 worktree 检出",

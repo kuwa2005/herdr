@@ -1629,6 +1629,22 @@ pub fn detach_server_daemon_command(command: &mut std::process::Command) {
     command.creation_flags(DETACHED_PROCESS);
 }
 
+/// Run the same command line again in this console and exit with its code
+/// (Windows has no exec). Returns only when it could not be started.
+pub(crate) fn reexec_current_process() -> std::io::Error {
+    let exe = match super::launch_executable() {
+        Ok(exe) => exe,
+        Err(err) => return err,
+    };
+    match std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .status()
+    {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(err) => err,
+    }
+}
+
 pub fn current_process_is_detached_server_daemon() -> bool {
     if !unsafe { GetConsoleWindow() }.is_null() {
         return false;

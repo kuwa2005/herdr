@@ -123,6 +123,7 @@ compinit
 ## Server
 
 ```bash
+herdr restart
 herdr server
 herdr server stop
 herdr server reload-config
@@ -130,6 +131,8 @@ herdr server agent-manifests [--json]
 herdr server update-agent-manifests [--json]
 herdr server reload-agent-manifests
 ```
+
+`herdr restart` stops the local server and starts a fresh one. Panes restart from the saved layout, and agents with an installed integration resume their sessions. Attached local screens reconnect on their own; run it inside a pane and the restart continues in the background.
 
 `herdr server` runs the headless server explicitly. Use it for supervised or service-style setups. `reload-config` applies reloadable settings without restarting panes. `agent-manifests` shows the active agent detection manifest sources, cached remote versions, and last remote update results. `update-agent-manifests` fetches remote manifest updates immediately, reloads them into the running server, and prints the updated manifest status; pass `--json` for the raw status response. `reload-agent-manifests` reloads agent detection manifests into the running server after local override edits.
 

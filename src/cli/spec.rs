@@ -42,6 +42,7 @@ fn command_en() -> Command {
         .subcommand(completion::command())
         .subcommand(update_command())
         .subcommand(status_command())
+        .subcommand(restart_command())
         .subcommand(config_command())
         .subcommand(channel_command())
         .subcommand(machine::command())
@@ -127,6 +128,10 @@ fn update_command() -> Command {
     Command::new("update")
         .about("Download and install the latest version")
         .arg(flag("handoff").help("Try live handoff after installing"))
+}
+
+fn restart_command() -> Command {
+    Command::new("restart").about("Restart the local server and reconnect attached screens")
 }
 
 fn status_command() -> Command {
