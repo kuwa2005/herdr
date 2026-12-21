@@ -4242,13 +4242,32 @@ class LeaderHubOrgAndScheduleTests(unittest.TestCase):
 class AgentSafetyTests(unittest.TestCase):
     def test_prepare_agent_skips_esc_while_working_or_blocked(self) -> None:
         for status, expect_esc in [("working", False), ("blocked", False), ("idle", True)]:
-            with mock.patch.object(turns, "agent_focus"), mock.patch.object(
+            with mock.patch.object(
                 turns, "agent_status", return_value=status
             ), mock.patch.object(turns, "agent_send_keys") as keys, mock.patch.object(
                 turns.time, "sleep"
             ):
                 turns.prepare_agent("herdr", "a")
             self.assertEqual(keys.called, expect_esc, status)
+
+    def test_prepare_agent_never_moves_the_users_view(self) -> None:
+        # agent/pane/tab/workspace focus would switch the user's screen to the
+        # target's workspace while they work elsewhere.
+        sent: list[list[str]] = []
+
+        def fake_json(herdr, args, env=None):
+            sent.append(list(args))
+            if args[:2] == ["agent", "get"]:
+                return {"result": {"agent": {"agent_status": "idle"}}}
+            return {}
+
+        for clear_input in (True, False):
+            with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                    mock.patch.object(turns.time, "sleep"):
+                turns.prepare_agent("herdr", "w2:p1", clear_input=clear_input)
+        self.assertIn(["agent", "send-keys", "w2:p1", "esc"], sent)
+        self.assertFalse(any("focus" in args for args in sent), sent)
+        self.assertFalse(hasattr(turns, "agent_focus"))
 
     def test_auto_yes_refuses_dangerous_and_sends_no_esc(self) -> None:
         danger = "Do you want to proceed?\n  rm -rf build/\n❯ 1. Yes\n  2. No\n"
@@ -7677,7 +7696,7 @@ class TurnForumTests(unittest.TestCase):
             return "idle"
 
         def fake_json(herdr, args, env=None):
-            if args[:2] in (["agent", "focus"], ["agent", "send-keys"]):
+            if args[:2] == ["agent", "send-keys"]:
                 return {}
             if args[:2] == ["agent", "prompt"]:
                 pane, text = args[2], args[3]
