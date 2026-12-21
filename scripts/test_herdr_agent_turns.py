@@ -6932,6 +6932,32 @@ class TurnForumTests(unittest.TestCase):
         self.assertIn("#4（b）→ a（← #1）: a の停止理由は close", unseen)
         self.assertNotIn("#2（c）", unseen)
 
+    def test_result_json_matches_result_md_without_bodies(self) -> None:
+        forum = self._discussion("a", "b", "c", c={"max_posts": 1})
+        self._take(forum, "a", {"TO": "b", "KIND": "question", "body": "本文Q-秘密"})
+        self._take(forum, "c", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "本文R"})
+        self._take(forum, "a", {"KIND": "close", "body": ""}, wake="w003")
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R2"}, wake="w004")
+        self._take(forum, "b", {"TO": "*", "KIND": "question", "body": "全員に聞く"}, wake="w005")
+        forum.members["a"].cursor = 2
+        forum.write_result()
+        md = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertTrue(md.startswith("<!-- herdr-turns/forum-result version=1 -->\n# 協議の結果"))
+        self.assertIn("result.json", md)
+        data = json.loads((forum.run_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["format"], data["version"]), ("herdr-turns/forum-result", 1))
+        legacy = forum.result_data()
+        self.assertEqual(len(data["disputes"]), len(legacy["disputes"]))
+        self.assertEqual(len(data["unanswered"]), len(legacy["unanswered"]))
+        self.assertEqual([u["seq"] for u in data["unseen_rebuttals"]], [4])
+        self.assertEqual(data["unseen_rebuttals"][0]["stop_reason"], "close")
+        self.assertEqual(len(data["unseen_rebuttals"]), len(forum.unseen_rebuttals()))
+        self.assertEqual([r["code"] for r in data["rejections"]], ["star-question"])
+        self.assertEqual({m["name"]: m["stop_reason"] for m in data["members"]}["c"], "発言の上限")
+        text = json.dumps(data, ensure_ascii=False)
+        for body in ("本文Q-秘密", "本文R", "全員に聞く", "の役割"):
+            self.assertNotIn(body, text)
+
     def test_block_rules(self) -> None:
         forum = self._discussion("a", "b", "c")
         self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q"})
