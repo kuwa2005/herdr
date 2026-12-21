@@ -282,6 +282,7 @@ struct ServerCapabilitiesJson {
     health_check: bool,
     ssh_agent_registration: bool,
     agent_prompt_require_idle: bool,
+    agent_input_queue: bool,
 }
 
 #[derive(Serialize)]
@@ -329,6 +330,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                     health_check: capabilities.health_check,
                     ssh_agent_registration: capabilities.ssh_agent_registration,
                     agent_prompt_require_idle: capabilities.agent_prompt_require_idle,
+                    agent_input_queue: capabilities.agent_input_queue,
                 }),
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
             endpoint_compatible: capabilities.as_ref().and_then(|capabilities| {
@@ -439,6 +441,21 @@ mod tests {
         let value = serde_json::to_value(server_status_json(&server)).unwrap();
         assert_eq!(value["capabilities"]["ssh_agent_registration"], false);
         assert_eq!(value["capabilities"]["agent_prompt_require_idle"], false);
+        assert_eq!(value["capabilities"]["agent_input_queue"], false);
+    }
+
+    #[test]
+    fn status_reports_the_agent_input_queue_capability_when_offered() {
+        let mut server = running_server(Some("test"), None);
+        if let ServerRuntimeStatus::Running {
+            capabilities: Some(capabilities),
+            ..
+        } = &mut server
+        {
+            capabilities.agent_input_queue = true;
+        }
+        let value = serde_json::to_value(server_status_json(&server)).unwrap();
+        assert_eq!(value["capabilities"]["agent_input_queue"], true);
     }
 
     #[test]
