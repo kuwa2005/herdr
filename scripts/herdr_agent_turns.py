@@ -5345,6 +5345,43 @@ def read_text(path: Path) -> str | None:
         return None
 
 
+class HerdrCommandError(RuntimeError):
+    """A herdr CLI command exited non-zero; keeps its output for classification."""
+
+    def __init__(self, message: str, *, returncode: int, stdout: str, stderr: str) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def herdr_command_error_code(exc: BaseException) -> str | None:
+    """The ``error.code`` the herdr CLI printed, or None.
+
+    Only the command's own output is read (never the message, which quotes the
+    command line and so the prompt text).
+    """
+    if not isinstance(exc, HerdrCommandError):
+        return None
+    for text in (exc.stderr, exc.stdout):
+        text = (text or "").strip()
+        if not text:
+            continue
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            error = payload.get("error") if isinstance(payload, dict) else None
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, str) and code:
+                return code
+    return None
+
+
 def herdr_run(
     herdr: str,
     args: list[str],
@@ -5371,9 +5408,12 @@ def herdr_run(
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(
+        raise HerdrCommandError(
             f"`{' '.join(cmd)}` exited {proc.returncode}"
-            + (f": {err}" if err else "")
+            + (f": {err}" if err else ""),
+            returncode=proc.returncode,
+            stdout=proc.stdout or "",
+            stderr=proc.stderr or "",
         )
     stdout = (proc.stdout or "").strip()
     if not stdout:
@@ -11062,6 +11102,8 @@ class ForumRun:
         with self.lock:
             data = {
                 "schema": 1,
+                # When this file was written: not when the forum last moved.
+                "saved_at": team_record_timestamp(),
                 "topic": self.topic,
                 "started": self.started,
                 "finished": self.finished,
@@ -11981,10 +12023,21 @@ def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
         return None
     rest = argv[1:]
     action = "start"
-    if rest and rest[0] in {"start", "stop"}:
+    if rest and rest[0] in {"start", "stop", "status"}:
         action, rest = rest[0], rest[1:]
     if action == "stop":
         return {"action": "stop"}
+    if action == "status":
+        status_parser = argparse.ArgumentParser(prog="herdr-turns turn-forum status", allow_abbrev=False)
+        status_parser.add_argument("--run-dir", type=Path, help="協議の記録フォルダ（省略時はこのペインが加わっている協議）")
+        status_parser.add_argument("--json", action="store_true", help="結果を JSON で出す")
+        try:
+            status_ns = status_parser.parse_args(rest)
+        except SystemExit as exc:
+            if exc.code == 0:
+                return {"action": "help"}
+            raise RuntimeError("turn-forum status: invalid arguments") from exc
+        return {"action": "status", "run_dir": status_ns.run_dir, "json": bool(status_ns.json)}
     parser = argparse.ArgumentParser(prog="herdr-turns turn-forum start", allow_abbrev=False)
     parser.add_argument("--member", action="append", default=[])
     parser.add_argument("--role", action="append", default=[])
@@ -12117,6 +12170,10 @@ def resolve_forum_members(
 def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
     if opts.get("action") == "stop":
         return run_turn_forum_stop(herdr=herdr)
+    if opts.get("action") == "help":
+        return 0
+    if opts.get("action") == "status":
+        return run_turn_forum_status(opts)
     env: dict[str, str | None] | None = None
 
     def fail(message: str, code: int = 2) -> int:
@@ -12262,6 +12319,178 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
     return 0 if outcome != "failed" else 1
 
 
+# turn-forum status: read-only view of forum.json plus the runner registry.
+# It never reads board.jsonl, posts or roles, and never claims "running":
+# the record can only say "unfinished", and a live pid is only a runner-like
+# process (its identity with this forum is not proven).
+FORUM_STATUS_FINISHED = "finished"
+FORUM_STATUS_UNFINISHED_RUNNER_SEEN = "unfinished_runner_seen"
+FORUM_STATUS_UNFINISHED_NO_RUNNER = "unfinished_no_runner"
+FORUM_STATUS_TITLES = {
+    FORUM_STATUS_FINISHED: "最終記録で終了",
+    FORUM_STATUS_UNFINISHED_RUNNER_SEEN: "最終記録では未終了・ランナーらしきプロセスあり（この協議のものかは未確認）",
+    FORUM_STATUS_UNFINISHED_NO_RUNNER: "最終記録では未終了・ランナーを確認できない（落ちた可能性。稼働中とは言えない）",
+}
+
+
+def _forum_status_age_seconds(saved_at: Any, now: datetime | None = None) -> float | None:
+    if not isinstance(saved_at, str) or not saved_at:
+        return None
+    try:
+        when = datetime.fromisoformat(saved_at)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    current = now or datetime.now(timezone.utc)
+    return max(0.0, (current - when).total_seconds())
+
+
+def _forum_status_runner_pid(run_dir: Path, panes: list[str]) -> int | None:
+    """A live runner pid registered for *run_dir* by one of *panes*, else None."""
+    try:
+        target = run_dir.resolve()
+    except OSError:
+        return None
+    for pane_id in panes:
+        data = _read_runner_record("forums", pane_id)
+        if not data:
+            continue
+        recorded = data.get("run_dir")
+        if not isinstance(recorded, str):
+            continue
+        try:
+            if Path(recorded).resolve() != target:
+                continue
+        except OSError:
+            continue
+        pid = _dialog_record_pid(data)
+        if pid is not None and _pid_runs_turns_runner(pid):
+            return pid
+    return None
+
+
+def forum_status_summary(run_dir: Path, *, now: datetime | None = None) -> dict[str, Any]:
+    """Status of the forum recorded in *run_dir* (raises RuntimeError when unreadable)."""
+    path = run_dir / "forum.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as err:
+        raise RuntimeError(f"{path} がありません（協議の記録ではないか、まだ始まっていない）") from err
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as err:
+        raise RuntimeError(f"{path} を読めません: {err}") from err
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path} の形が想定と違います")
+    raw_members = data.get("members") if isinstance(data.get("members"), list) else []
+    members = []
+    panes: list[str] = []
+    for item in raw_members:
+        if not isinstance(item, dict):
+            continue
+        pane = item.get("pane")
+        if isinstance(pane, str) and pane:
+            panes.append(pane)
+        members.append(
+            {
+                key: item.get(key)
+                for key in ("name", "pane", "label", "state", "posts", "max_posts", "wakes", "max_wakes", "stalls", "closed")
+            }
+        )
+    moderator = data.get("moderator")
+    if isinstance(moderator, str) and moderator:
+        panes.append(moderator)
+    finished = data.get("finished")
+    runner_pid = None
+    if finished:
+        status = FORUM_STATUS_FINISHED
+    else:
+        runner_pid = _forum_status_runner_pid(run_dir, panes)
+        status = FORUM_STATUS_UNFINISHED_RUNNER_SEEN if runner_pid is not None else FORUM_STATUS_UNFINISHED_NO_RUNNER
+    saved_at = data.get("saved_at") if isinstance(data.get("saved_at"), str) else None
+    age = _forum_status_age_seconds(saved_at, now)
+    limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
+    return {
+        "run_dir": str(run_dir),
+        "status": status,
+        "status_title": FORUM_STATUS_TITLES[status],
+        "phase": data.get("phase"),
+        "outcome": data.get("outcome"),
+        "outcome_title": FORUM_OUTCOME_TITLES.get(str(data.get("outcome")), None) if data.get("outcome") else None,
+        "started": data.get("started"),
+        "finished": finished,
+        "saved_at": saved_at,
+        "seconds_since_saved": None if age is None else round(age, 1),
+        "runner_pid": runner_pid,
+        "posts": data.get("posts"),
+        "total_posts": limits.get("total_posts"),
+        "board": data.get("board"),
+        "rejections": data.get("rejections"),
+        "members": members,
+    }
+
+
+def format_forum_status(summary: dict[str, Any]) -> str:
+    def show(value: Any) -> str:
+        return "不明" if value is None or value == "" else str(value)
+
+    lines = [f"協議の記録: {summary['run_dir']}", f"状態: {summary['status_title']}"]
+    if summary.get("runner_pid") is not None:
+        lines.append(f"ランナーらしきプロセス: pid {summary['runner_pid']}")
+    if summary.get("outcome"):
+        lines.append(f"終了理由: {summary['outcome']}（{show(summary.get('outcome_title'))}）")
+    lines.append(f"段階: {show(summary.get('phase'))}")
+    lines.append(f"開始: {show(summary.get('started'))} / 終了: {show(summary.get('finished'))}")
+    age = summary.get("seconds_since_saved")
+    if age is None:
+        lines.append("最終保存: 不明（記録に saved_at が無い）")
+    else:
+        lines.append(f"最終保存: {summary['saved_at']}（{age:.0f} 秒前。保存した時刻で、進んだ時刻ではない）")
+    lines.append(
+        f"発言: {show(summary.get('posts'))}/{show(summary.get('total_posts'))}"
+        f"（掲示板 {show(summary.get('board'))} 件、受理しなかった投稿 {show(summary.get('rejections'))} 件）"
+    )
+    lines.append("参加者:")
+    for m in summary.get("members") or []:
+        lines.append(
+            f"- {show(m.get('name'))}（{show(m.get('label') or m.get('pane'))}）"
+            f" 状態 {show(m.get('state'))}"
+            f" / 発言 {show(m.get('posts'))}/{show(m.get('max_posts'))}"
+            f" / 起床 {show(m.get('wakes'))}/{show(m.get('max_wakes'))}"
+            f" / 停滞 {show(m.get('stalls'))}"
+            f" / close {'済' if m.get('closed') else '-'}"
+        )
+    return "\n".join(lines)
+
+
+def run_turn_forum_status(opts: dict[str, Any]) -> int:
+    """Exit 0 when the record was read, 1 when there is none to read."""
+    run_dir = opts.get("run_dir")
+    if run_dir is None:
+        pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
+        if not pane_id:
+            print("turn-forum status: --run-dir か HERDR_PANE_ID が要ります", file=sys.stderr)
+            return 2
+        data = _read_runner_record("forums", pane_id)
+        recorded = (data or {}).get("run_dir")
+        if not isinstance(recorded, str) or not recorded:
+            print(
+                "turn-forum status: このペインに協議の登録が残っていません（終わった協議は --run-dir で指定する）",
+                file=sys.stderr,
+            )
+            return 1
+        run_dir = Path(recorded)
+    try:
+        summary = forum_status_summary(Path(run_dir))
+    except RuntimeError as err:
+        print(f"turn-forum status: {err}", file=sys.stderr)
+        return 1
+    if opts.get("json"):
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        print(format_forum_status(summary))
+    return 0
+
+
 def run_turn_forum_stop(*, herdr: str) -> int:
     """Stop the forum this pane (member or moderator) takes part in."""
     pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
@@ -12305,6 +12534,12 @@ ASK_EXIT_OK = 0
 ASK_EXIT_INCOMPLETE = 1
 ASK_EXIT_NOT_SENT = 2
 ASK_EXIT_DELIVERY_UNKNOWN = 3
+# herdr refused before typing anything (agent prompt --require-idle).
+ASK_REFUSED_BEFORE_INPUT = {
+    "agent_not_idle": "相手が idle / done でない",
+    "agent_blocked": "相手が確認待ち（blocked）",
+    "capability_unavailable": "稼働中の herdr サーバーが --require-idle に対応していない（新しい herdr でサーバーを起動し直す。それまでは旧環境の手順で問う）",
+}
 ASK_RESULT_NAMES = {
     ASK_EXIT_OK: "accepted",
     ASK_EXIT_INCOMPLETE: "incomplete",
@@ -12458,6 +12693,33 @@ def turn_ask_not_sendable_reason(pane: str, status: str) -> str:
     return f"ペイン {pane} の状態が {status}（送ってよい状態でないため中止。送っていない）"
 
 
+def _turn_ask_error_text(exc: BaseException) -> str:
+    """A failure text without the command line (which quotes the question)."""
+    if isinstance(exc, HerdrCommandError):
+        detail = (exc.stderr or exc.stdout or "").strip()
+        if len(detail) > 300:
+            detail = detail[:300] + "…"
+        return f"herdr agent prompt が終了コード {exc.returncode} で終わった" + (f": {detail}" if detail else "")
+    return type(exc).__name__
+
+
+def turn_ask_refusal(exc: BaseException) -> str | None:
+    """Why herdr refused before typing, or None when it may have typed."""
+    code = herdr_command_error_code(exc)
+    if code in ASK_REFUSED_BEFORE_INPUT:
+        return f"{code}: {ASK_REFUSED_BEFORE_INPUT[code]}"
+    if (
+        isinstance(exc, HerdrCommandError)
+        and code is None
+        and exc.returncode == 2
+        and "--require-idle" in exc.stderr
+        and "unexpected argument" in exc.stderr
+    ):
+        # An old herdr CLI rejects the flag while parsing: nothing reached a pane.
+        return "herdr の CLI が --require-idle を知らない（herdr を更新する。それまでは旧環境の手順で問う）"
+    return None
+
+
 def send_turn_ask_prompt(
     herdr: str,
     pane: str,
@@ -12478,18 +12740,24 @@ def send_turn_ask_prompt(
     prompt の起動自体に失敗したら TurnAskNotSent。呼んだ後の異常は
     TurnAskDeliveryUnknown。待ちの時間切れは呼び出し側が回答ファイルで判断する。
     """
+    was_called = bool(prompt_called[0]) if prompt_called is not None else False
     if prompt_called is not None:
         prompt_called[0] = True
     try:
-        herdr_run(herdr, ["agent", "prompt", pane, text], env=env, allow_empty=True)
+        herdr_run(herdr, ["agent", "prompt", pane, text, "--require-idle"], env=env, allow_empty=True)
     except FileNotFoundError as exc:
         if prompt_called is not None:
-            prompt_called[0] = False
+            prompt_called[0] = was_called
         raise TurnAskNotSent(f"herdr を起動できない: {exc}") from exc
     except OSError as exc:
         raise TurnAskDeliveryUnknown(f"prompt の呼び出しで異常: {exc}") from exc
     except RuntimeError as exc:
-        raise TurnAskDeliveryUnknown(f"prompt が失敗した: {exc}") from exc
+        refused = turn_ask_refusal(exc)
+        if refused is not None:
+            if prompt_called is not None:
+                prompt_called[0] = was_called
+            raise TurnAskNotSent(f"herdr が入力の前に断った（送っていない）: {refused}") from exc
+        raise TurnAskDeliveryUnknown(f"prompt が失敗した: {_turn_ask_error_text(exc)}") from exc
 
     def _status() -> str:
         status, _pane_id = turn_ask_pane_status(herdr, pane, env=env)
