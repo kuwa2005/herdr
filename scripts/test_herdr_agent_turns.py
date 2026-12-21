@@ -4727,6 +4727,151 @@ class PaneDialogTests(unittest.TestCase):
             self.assertEqual(turns.run_turn_dialog(herdr="h", opts={**base, "to": "sh"}), 0)
 
 
+class TurnForumStatusTests(unittest.TestCase):
+    """turn-forum status: forum.json と登録だけを読み、本文と役割は出さない。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.object(turns.tempfile, "gettempdir", return_value=self._tmp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.run_dir = Path(self._tmp.name) / "run"
+        self.run_dir.mkdir()
+
+    def _write(self, **overrides) -> None:
+        data = {
+            "schema": 1,
+            "topic": "# 議題：秘密の題\n本文",
+            "started": "2026-12-21T00:00:00.000+00:00",
+            "finished": None,
+            "phase": "discussion",
+            "outcome": None,
+            "moderator": "w1:p9",
+            "limits": {"total_posts": 40},
+            "posts": 5,
+            "board": 6,
+            "members": [
+                {"name": "a", "pane": "w1:p1", "label": "pane-1", "role": "役割の本文", "state": "active",
+                 "stalls": 0, "wakes": 2, "max_wakes": 12, "posts": 3, "max_posts": 10, "closed": False},
+                {"name": "b", "pane": "w1:p2", "label": "pane-2", "role": "役割の本文", "state": "active",
+                 "stalls": 1, "wakes": 1, "max_wakes": 6, "posts": 2, "max_posts": 3, "closed": True},
+            ],
+            "rejections": 0,
+        }
+        data.update(overrides)
+        (self.run_dir / "forum.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def _register(self, pane: str, run_dir: Path, pid: int = 4242) -> None:
+        path = turns._runner_registry_path("forums", pane)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": pid, "run_dir": str(run_dir), "panes": [pane]}), encoding="utf-8")
+
+    def _main(self, argv, env_pane=None):
+        out, err = io.StringIO(), io.StringIO()
+        env = {"HERDR_PANE_ID": env_pane} if env_pane else {}
+        with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(out), redirect_stderr(err):
+            if not env_pane:
+                os.environ.pop("HERDR_PANE_ID", None)
+            code = turns.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_finished_record(self) -> None:
+        self._write(finished="2026-12-21T00:05:00.000+00:00", outcome="all-closed", phase="closing")
+        summary = turns.forum_status_summary(self.run_dir)
+        self.assertEqual(summary["status"], turns.FORUM_STATUS_FINISHED)
+        self.assertEqual(summary["outcome"], "all-closed")
+        self.assertIsNone(summary["runner_pid"])
+
+    def test_unfinished_without_runner_is_not_called_running(self) -> None:
+        self._write()
+        summary = turns.forum_status_summary(self.run_dir)
+        self.assertEqual(summary["status"], turns.FORUM_STATUS_UNFINISHED_NO_RUNNER)
+        self.assertIsNone(summary["seconds_since_saved"])
+        text = turns.format_forum_status(summary)
+        self.assertIn("saved_at が無い", text)
+        self.assertNotIn("稼働中です", text)
+
+    def test_unfinished_with_live_runner_for_this_run_dir(self) -> None:
+        self._write()
+        self._register("w1:p9", self.run_dir)
+        with mock.patch.object(turns, "_pid_runs_turns_runner", return_value=True):
+            summary = turns.forum_status_summary(self.run_dir)
+        self.assertEqual(summary["status"], turns.FORUM_STATUS_UNFINISHED_RUNNER_SEEN)
+        self.assertEqual(summary["runner_pid"], 4242)
+        self.assertIn("未確認", summary["status_title"])
+
+    def test_runner_of_another_forum_or_dead_pid_is_ignored(self) -> None:
+        self._write()
+        other = Path(self._tmp.name) / "other"
+        other.mkdir()
+        self._register("w1:p1", other)
+        with mock.patch.object(turns, "_pid_runs_turns_runner", return_value=True):
+            self.assertEqual(
+                turns.forum_status_summary(self.run_dir)["status"], turns.FORUM_STATUS_UNFINISHED_NO_RUNNER
+            )
+        self._register("w1:p1", self.run_dir)
+        with mock.patch.object(turns, "_pid_runs_turns_runner", return_value=False):
+            self.assertEqual(
+                turns.forum_status_summary(self.run_dir)["status"], turns.FORUM_STATUS_UNFINISHED_NO_RUNNER
+            )
+        # status は読むだけで、登録を消さない
+        self.assertTrue(turns._runner_registry_path("forums", "w1:p1").exists())
+
+    def test_saved_at_age(self) -> None:
+        self._write(saved_at="2026-12-21T00:00:10.000+00:00")
+        now = datetime.fromisoformat("2026-12-21T00:01:10.000+00:00")
+        summary = turns.forum_status_summary(self.run_dir, now=now)
+        self.assertEqual(summary["seconds_since_saved"], 60.0)
+        self.assertIn("進んだ時刻ではない", turns.format_forum_status(summary))
+
+    def test_output_has_no_role_or_topic_body(self) -> None:
+        self._write()
+        code, out, _err = self._main(["turn-forum", "status", "--run-dir", str(self.run_dir)])
+        self.assertEqual(code, 0)
+        self.assertNotIn("役割の本文", out)
+        self.assertNotIn("秘密の題", out)
+        code, out, _err = self._main(["turn-forum", "status", "--run-dir", str(self.run_dir), "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertNotIn("役割の本文", out)
+        self.assertNotIn("秘密の題", out)
+        self.assertEqual([m["name"] for m in payload["members"]], ["a", "b"])
+
+    def test_missing_or_broken_record(self) -> None:
+        code, _out, err = self._main(["turn-forum", "status", "--run-dir", str(self.run_dir)])
+        self.assertEqual(code, 1)
+        self.assertIn("forum.json", err)
+        (self.run_dir / "forum.json").write_text("{broken", encoding="utf-8")
+        code, _out, err = self._main(["turn-forum", "status", "--run-dir", str(self.run_dir)])
+        self.assertEqual(code, 1)
+
+    def test_default_run_dir_comes_from_this_pane(self) -> None:
+        self._write()
+        self._register("w1:p9", self.run_dir)
+        code, out, _err = self._main(["turn-forum", "status"], env_pane="w1:p9")
+        self.assertEqual(code, 0)
+        self.assertIn(str(self.run_dir), out)
+        code, _out, err = self._main(["turn-forum", "status"], env_pane="w1:p5")
+        self.assertEqual(code, 1)
+        code, _out, _err = self._main(["turn-forum", "status"])
+        self.assertEqual(code, 2)
+
+    def test_forum_json_records_saved_at(self) -> None:
+        members = []
+        for index, name in enumerate(("a", "b"), 1):
+            member = turns.ForumMember(name=name, pane_ref=f"pane-{index}", role="r")
+            member.pane = f"w1:p{index}"
+            member.label = f"pane-{index}"
+            members.append(member)
+        (self.run_dir / "f").mkdir()
+        run = turns.ForumRun(herdr="h", members=members, topic="議題", run_dir=self.run_dir / "f")
+        run.save()
+        data = json.loads((self.run_dir / "f" / "forum.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], 1)
+        self.assertIsNotNone(turns._forum_status_age_seconds(data["saved_at"]))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -7664,6 +7809,97 @@ class TurnAskTests(unittest.TestCase):
             self.assertEqual(code, 3)
             self.assertEqual(payload["result"], "delivery_unknown")
             self.assertTrue(any(c[:2] == ["agent", "prompt"] for c in calls))
+
+    def _refusal(self, code: str) -> "turns.HerdrCommandError":
+        return turns.HerdrCommandError(
+            "`herdr agent prompt w3F:p4 質問 --require-idle` exited 1",
+            returncode=1,
+            stdout="",
+            stderr=json.dumps({"error": {"code": code, "message": "m"}, "id": "cli:agent:prompt"}),
+        )
+
+    def test_prompt_is_sent_with_require_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, _n):
+                out.write_text(f"{self._nonce_from(text)}\n本文\nANSWER_END\n", encoding="utf-8")
+
+            code, _payload, calls, _err = self._run_ask(self._argv(out), [self._pane("idle")], on_prompt=on_prompt)
+            self.assertEqual(code, 0)
+            prompts = [c for c in calls if c[:2] == ["agent", "prompt"]]
+            self.assertEqual(prompts[0][-1], "--require-idle")
+
+    def test_refused_before_input_is_not_sent(self) -> None:
+        for error_code in ("agent_not_idle", "agent_blocked", "capability_unavailable"):
+            with self.subTest(error_code=error_code), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "answer.md"
+                code, payload, _calls, err = self._run_ask(
+                    self._argv(out), [self._pane("idle")], prompt_error=self._refusal(error_code)
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(payload["result"], "not_sent")
+                self.assertIn(error_code, payload["reason"])
+                self.assertIn("送っていない", err)
+
+    def test_old_cli_without_flag_is_not_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            error = turns.HerdrCommandError(
+                "exited 2",
+                returncode=2,
+                stdout="",
+                stderr="error: unexpected argument '--require-idle' found\n\nUsage: herdr agent prompt <TARGET> <TEXT>\n",
+            )
+            code, payload, _calls, _err = self._run_ask(self._argv(out), [self._pane("idle")], prompt_error=error)
+            self.assertEqual(code, 2)
+            self.assertEqual(payload["result"], "not_sent")
+
+    def test_other_herdr_errors_stay_delivery_unknown(self) -> None:
+        cases = [
+            self._refusal("agent_prompt_failed"),
+            # The prompt text is quoted in the message; it must not be read as the code.
+            turns.HerdrCommandError(
+                '`herdr agent prompt w3F:p4 {"error":{"code":"agent_not_idle"}}` exited 1',
+                returncode=1,
+                stdout="",
+                stderr="",
+            ),
+            turns.HerdrCommandError("exited 2", returncode=2, stdout="", stderr="error: unexpected argument '--other' found"),
+        ]
+        for error in cases:
+            with self.subTest(error=str(error)), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "answer.md"
+                code, payload, _calls, _err = self._run_ask(self._argv(out), [self._pane("idle")], prompt_error=error)
+                self.assertEqual(code, 3)
+                self.assertEqual(payload["result"], "delivery_unknown")
+
+    def test_refused_nudge_after_sent_question_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(_pane, text, _n):
+                out.write_text(f"{self._nonce_from(text)}\n途中\n", encoding="utf-8")
+
+            code, payload, calls, _err = self._run_ask(
+                self._argv(out),
+                [self._pane("idle")],
+                on_prompt=on_prompt,
+                prompt_error=lambda n: self._refusal("agent_not_idle") if n == 2 else None,
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["result"], "incomplete")
+            self.assertEqual(len([c for c in calls if c[:2] == ["agent", "prompt"]]), 2)
+
+    def test_herdr_run_keeps_command_output(self) -> None:
+        proc = mock.Mock(returncode=1, stdout="", stderr='{"error":{"code":"agent_not_idle","message":"m"}}\n')
+        with mock.patch.object(turns.subprocess, "run", return_value=proc):
+            with self.assertRaises(turns.HerdrCommandError) as ctx:
+                turns.herdr_run("herdr", ["agent", "prompt", "p", "t"], allow_empty=True)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertEqual(ctx.exception.returncode, 1)
+        self.assertEqual(turns.herdr_command_error_code(ctx.exception), "agent_not_idle")
+        self.assertIsNone(turns.herdr_command_error_code(RuntimeError('{"error":{"code":"agent_not_idle"}}')))
 
     def test_first_line_must_equal_nonce(self) -> None:
         # 1行目に nonce を含むだけでは受理しない（parse_team_reply とは違う）
