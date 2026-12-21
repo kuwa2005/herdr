@@ -10,7 +10,7 @@ use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
 
-const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
+pub(super) const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 
 // Codex's Windows input reader does not surface bracketed paste. It detects the prompt as a
 // "paste burst" and, while that burst is buffered, rewrites a following Enter into a newline
@@ -1199,6 +1199,76 @@ mod tests {
             lines.iter().all(|line| !line.contains("secret-key-name")),
             "{lines:?}"
         );
+    }
+
+    fn recv_within(rx: &mut tokio::sync::mpsc::Receiver<Bytes>, limit: Duration) -> Option<Bytes> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if let Ok(bytes) = rx.try_recv() {
+                if bytes.is_empty() {
+                    continue; // the test channel writes the (empty) text part too
+                }
+                return Some(bytes);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn pane_send_keys_right_after_send_text_waits_for_the_text_to_settle() {
+        let (mut app, mut rx) = app_with_agent_in_state(AgentState::Idle);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let target = app.public_pane_id(0, pane_id).unwrap();
+        let started = std::time::Instant::now();
+        let text = app.handle_pane_send_text(
+            "req-text".into(),
+            crate::api::schema::PaneSendTextParams {
+                pane_id: target.clone(),
+                text: "line one\nline two".into(),
+            },
+        );
+        assert!(
+            serde_json::from_str::<SuccessResponse>(&text).is_ok(),
+            "{text}"
+        );
+        let keys = app.handle_pane_send_keys(
+            "req-enter".into(),
+            crate::api::schema::PaneSendKeysParams {
+                pane_id: target.clone(),
+                keys: vec!["Enter".into()],
+            },
+        );
+        assert!(
+            serde_json::from_str::<SuccessResponse>(&keys).is_ok(),
+            "{keys}"
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"line one\nline two")
+        );
+        // Enter is not written in the same burst as the text.
+        assert!(rx.try_recv().map_or(true, |bytes| bytes.is_empty()));
+        let enter = recv_within(&mut rx, Duration::from_secs(2)).expect("deferred Enter");
+        assert_eq!(enter, Bytes::from_static(b"\r"));
+        assert!(started.elapsed() >= AGENT_PROMPT_SUBMIT_DELAY - Duration::from_millis(20));
+
+        // Keys with no recent text go out at once.
+        std::thread::sleep(AGENT_PROMPT_SUBMIT_DELAY);
+        let again = app.handle_pane_send_keys(
+            "req-enter-2".into(),
+            crate::api::schema::PaneSendKeysParams {
+                pane_id: target,
+                keys: vec!["Enter".into()],
+            },
+        );
+        assert!(
+            serde_json::from_str::<SuccessResponse>(&again).is_ok(),
+            "{again}"
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
     }
 
     #[tokio::test]
