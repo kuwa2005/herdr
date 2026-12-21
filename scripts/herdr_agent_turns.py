@@ -10740,7 +10740,10 @@ FORUM_REJECT_LABELS = {
 }
 
 # RESULT.md (first line, an HTML comment) and result.json carry this format
-# and version. Bump the version when a reader-visible section or key changes.
+# and version. Bump the version when a reader could break or misread: a
+# RESULT.md heading or list-line shape changes, or a result.json key is
+# removed, renamed or changes meaning. Adding a new result.json key, or a new
+# RESULT.md section, keeps the version.
 FORUM_RESULT_FORMAT = "herdr-turns/forum-result"
 FORUM_RESULT_VERSION = 1
 FORUM_OUTCOME_TITLES = {
@@ -12043,7 +12046,13 @@ class ForumRun:
                     }
                 )
         unanswered = [
-            {"seq": q.seq, "sender": q.sender, "to": q.to}
+            {
+                "seq": q.seq,
+                "sender": q.sender,
+                "to": q.to,
+                # Runner wording only (absent, unreachable, wake limit), never post text.
+                "cannot_answer": (self.cannot_answer_reason(q.to) if q.to != FORUM_BROADCAST else "") or None,
+            }
             for q in self.posts
             if q.kind == "question" and not self.answered(q)
         ]

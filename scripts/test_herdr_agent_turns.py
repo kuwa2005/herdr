@@ -6947,8 +6947,15 @@ class TurnForumTests(unittest.TestCase):
         data = json.loads((forum.run_dir / "result.json").read_text(encoding="utf-8"))
         self.assertEqual((data["format"], data["version"]), ("herdr-turns/forum-result", 1))
         legacy = forum.result_data()
-        self.assertEqual(len(data["disputes"]), len(legacy["disputes"]))
-        self.assertEqual(len(data["unanswered"]), len(legacy["unanswered"]))
+
+        def seqs(lines):
+            return [int(re.match(r"#(\d+)（", line).group(1)) for line in lines]
+
+        self.assertEqual([d["target"] for d in data["disputes"]], seqs(legacy["disputes"]))
+        self.assertEqual([u["seq"] for u in data["unanswered"]], seqs(legacy["unanswered"]))
+        self.assertEqual([a["seq"] for a in data["agreements"]], seqs(legacy["agreements"]))
+        self.assertEqual([f["seq"] for f in data["facts"]], seqs(legacy["facts"]))
+        self.assertNotIn(forum.topic, json.dumps(data, ensure_ascii=False))
         self.assertEqual([u["seq"] for u in data["unseen_rebuttals"]], [4])
         self.assertEqual(data["unseen_rebuttals"][0]["stop_reason"], "close")
         self.assertEqual(len(data["unseen_rebuttals"]), len(forum.unseen_rebuttals()))
@@ -7046,6 +7053,12 @@ class TurnForumTests(unittest.TestCase):
         result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
         self.assertIn("sk-api-key", result)
         self.assertIn(str(forum.run_dir / "outbox" / "a" / "w001.md"), result)
+        data = json.loads((forum.run_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["secret_rejections"], [{"member": "a", "wake": "w001", "block": 1, "pattern": "sk-api-key"}]
+        )
+        self.assertNotIn(secret, json.dumps(data, ensure_ascii=False))
+        self.assertNotIn("鍵は", json.dumps(data, ensure_ascii=False))
         # The outbox keeps the value for the moderator to check; nothing deletes it.
         self.assertIn(secret, (forum.run_dir / "outbox" / "a" / "w001.md").read_text(encoding="utf-8"))
 
