@@ -5559,6 +5559,31 @@ class TargetBusyTimeout(TimeoutError):
     """The target stayed ``working``/``blocked``; nothing was sent to it."""
 
 
+class PromptNotSent(RuntimeError):
+    """herdr refused before typing and the caller does not allow a fallback."""
+
+
+PROMPT_REFUSED_BUSY_CODES = {"agent_not_idle", "agent_blocked"}
+
+
+def require_idle_unsupported(exc: BaseException) -> bool:
+    """True when the server or the CLI does not know ``--require-idle``.
+
+    Nothing reached the pane in either case.
+    """
+    if not isinstance(exc, HerdrCommandError):
+        return False
+    code = herdr_command_error_code(exc)
+    if code == "capability_unavailable":
+        return True
+    return (
+        code is None
+        and exc.returncode == 2
+        and "--require-idle" in exc.stderr
+        and "unexpected argument" in exc.stderr
+    )
+
+
 def wait_target_not_busy(
     herdr: str,
     target: str,
@@ -5611,6 +5636,7 @@ def prompt_and_wait(
     auto_yes: bool = True,
     busy_timeout_ms: int | None = None,
     on_blocked: Callable[[], None] | None = None,
+    strict_idle: bool = False,
 ) -> None:
     """Submit without --wait, then poll until working settles to idle/done.
 
@@ -5628,19 +5654,31 @@ def prompt_and_wait(
     (turn-forum). ``auto_yes=False`` never answers a permission dialog, even
     when ``/auto-yes`` is on. *on_blocked* is called each time the target
     enters ``blocked``.
+
+    An ``idle``/``done`` target is prompted with ``--require-idle``, so the
+    server refuses before typing when the agent turned busy after the check;
+    that refusal is waited out like any busy period. ``strict_idle=True``
+    (turn-forum) prompts only ``idle``/``done`` targets: ``unknown`` is waited
+    out until *busy_timeout_ms* (``TargetBusyTimeout``), and a server or CLI
+    without ``--require-idle`` raises ``PromptNotSent``. Otherwise an
+    ``unknown`` target, or a herdr without the flag, is prompted as before.
     """
     stop = _HUB_STOP if stop_event is None else stop_event
     busy_ms = timeout_ms if busy_timeout_ms is None else busy_timeout_ms
+    busy_deadline = time.monotonic() + (busy_ms / 1000.0)
     while True:
+        remaining_ms = max(0, int((busy_deadline - time.monotonic()) * 1000))
         wait_target_not_busy(
             herdr,
             target,
-            timeout_ms=busy_ms,
+            timeout_ms=remaining_ms,
             poll_seconds=poll_seconds,
             env=env,
             stop_event=stop,
             on_blocked=on_blocked,
         )
+        sent = False
+        last_status: str | None = None
         with _AGENT_SUBMIT_LOCK:
             if stop.is_set():
                 raise HubStopRequested(f"stop requested before prompting {target}")
@@ -5650,10 +5688,36 @@ def prompt_and_wait(
                 status = agent_status(herdr, target, env=env)
             except RuntimeError:
                 status = None
-            if status is not None and status not in {"working", "blocked"}:
+            last_status = status
+            if status in {"idle", "done"}:
+                prepare_agent(herdr, target, env=env)
+                try:
+                    herdr_json(herdr, ["agent", "prompt", target, text, "--require-idle"], env=env)
+                    sent = True
+                except HerdrCommandError as err:
+                    if herdr_command_error_code(err) in PROMPT_REFUSED_BUSY_CODES:
+                        last_status = herdr_command_error_code(err)
+                    elif require_idle_unsupported(err):
+                        if strict_idle:
+                            raise PromptNotSent(
+                                f"{target} not prompted: this herdr does not support --require-idle "
+                                "(restart the server with a newer herdr)"
+                            ) from err
+                        herdr_json(herdr, ["agent", "prompt", target, text], env=env)
+                        sent = True
+                    else:
+                        raise
+            elif status is not None and status not in {"working", "blocked"} and not strict_idle:
                 prepare_agent(herdr, target, env=env)
                 herdr_json(herdr, ["agent", "prompt", target, text], env=env)
-                break
+                sent = True
+        if sent:
+            break
+        if time.monotonic() >= busy_deadline:
+            raise TargetBusyTimeout(
+                f"{target} stayed {last_status or 'unreadable'} for {busy_ms} ms; not prompted"
+            )
+        time.sleep(poll_seconds)
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     saw_work = False
     idle_ticks = 0
@@ -11664,6 +11728,7 @@ class ForumRun:
             on_blocked=lambda: self.notify_blocked(member),
             poll_seconds=self.poll_seconds,
             env=self.env,
+            strict_idle=True,
         )
         try:
             prompt_and_wait(
@@ -11703,6 +11768,12 @@ class ForumRun:
                 member.wakes -= 1  # nothing was sent: keep the notices for next time
                 member.notices = list(notices or []) + member.notices
             self.stall(member, "送る前に作業中のまま待ち上限を超えた")
+        except PromptNotSent as err:
+            with self.lock:
+                member.wakes -= 1
+                member.notices = list(notices or []) + member.notices
+            self.log(f"member={name} wake={wake} event=not_sent error={_truncate_chars(str(err), 200)}")
+            self.stall(member, "herdr が --require-idle に対応していないため送らなかった")
         except TimeoutError:
             self.stall(member, "作業が待ち上限内に終わらなかった")
         except HubStopRequested:
@@ -12708,13 +12779,7 @@ def turn_ask_refusal(exc: BaseException) -> str | None:
     code = herdr_command_error_code(exc)
     if code in ASK_REFUSED_BEFORE_INPUT:
         return f"{code}: {ASK_REFUSED_BEFORE_INPUT[code]}"
-    if (
-        isinstance(exc, HerdrCommandError)
-        and code is None
-        and exc.returncode == 2
-        and "--require-idle" in exc.stderr
-        and "unexpected argument" in exc.stderr
-    ):
+    if code is None and require_idle_unsupported(exc):
         # An old herdr CLI rejects the flag while parsing: nothing reached a pane.
         return "herdr の CLI が --require-idle を知らない（herdr を更新する。それまでは旧環境の手順で問う）"
     return None

@@ -4573,6 +4573,81 @@ class HubStopAndSnapshotTests(unittest.TestCase):
         hj.assert_not_called()
         prep.assert_not_called()
 
+    @staticmethod
+    def _herdr_error(code=None, *, returncode=1, stderr=None):
+        if stderr is None:
+            stderr = json.dumps({"error": {"code": code, "message": "m"}})
+        return turns.HerdrCommandError("x", returncode=returncode, stdout="", stderr=stderr)
+
+    def _drive_prompt(self, statuses, responses, **kwargs):
+        """Run prompt_and_wait; ``responses`` are raised (exceptions) or returned per prompt."""
+        status_iter = iter(statuses)
+        prompts: list[list[str]] = []
+        replies = iter(responses)
+
+        def fake_json(_herdr, args, **_k):
+            if args[:2] == ["agent", "prompt"]:
+                prompts.append(list(args))
+                reply = next(replies, {})
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+            return {}
+
+        last = statuses[-1]
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda *a, **k: next(status_iter, last)), \
+                mock.patch.object(turns.time, "sleep"):
+            turns.prompt_and_wait("herdr", "a", "x", poll_seconds=0, **kwargs)
+        return prompts
+
+    def test_prompt_and_wait_sends_idle_target_with_require_idle(self) -> None:
+        prompts = self._drive_prompt(["idle", "idle", "working", "idle"], [{}], timeout_ms=5000)
+        self.assertEqual(prompts, [["agent", "prompt", "a", "x", "--require-idle"]])
+
+    def test_prompt_and_wait_waits_out_a_server_refusal(self) -> None:
+        prompts = self._drive_prompt(
+            ["idle", "idle", "idle", "idle", "working", "idle"],
+            [self._herdr_error("agent_not_idle"), {}],
+            timeout_ms=5000,
+        )
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(all(p[-1] == "--require-idle" for p in prompts))
+
+    def test_prompt_and_wait_refused_until_busy_limit_is_busy_timeout(self) -> None:
+        with self.assertRaises(turns.TargetBusyTimeout):
+            self._drive_prompt(
+                ["idle"], [self._herdr_error("agent_blocked")], timeout_ms=5000, busy_timeout_ms=0
+            )
+
+    def test_prompt_and_wait_without_require_idle_support(self) -> None:
+        for error in (
+            self._herdr_error("capability_unavailable"),
+            self._herdr_error(returncode=2, stderr="error: unexpected argument '--require-idle' found"),
+        ):
+            with self.subTest(error=error.stderr):
+                prompts = self._drive_prompt(["idle", "idle", "working", "idle"], [error, {}], timeout_ms=5000)
+                self.assertEqual(prompts[-1], ["agent", "prompt", "a", "x"])
+                with self.assertRaises(turns.PromptNotSent):
+                    self._drive_prompt(["idle"], [error, {}], timeout_ms=5000, strict_idle=True)
+
+    def test_prompt_and_wait_other_errors_propagate(self) -> None:
+        with self.assertRaises(turns.HerdrCommandError):
+            self._drive_prompt(["idle"], [self._herdr_error("agent_prompt_failed")], timeout_ms=5000)
+
+    def test_prompt_and_wait_unknown_status(self) -> None:
+        prompts = self._drive_prompt(["unknown", "unknown", "working", "idle"], [{}], timeout_ms=5000)
+        self.assertEqual(prompts, [["agent", "prompt", "a", "x"]])
+        with mock.patch.object(turns, "herdr_json") as hj, \
+                mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "agent_status", return_value="unknown"), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(turns.TargetBusyTimeout):
+                turns.prompt_and_wait("herdr", "a", "x", timeout_ms=5000, busy_timeout_ms=0,
+                                      poll_seconds=0, strict_idle=True)
+        hj.assert_not_called()
+
     def test_reader_snapshot_includes_uncommitted_and_untracked(self) -> None:
         import shutil as _shutil
         import subprocess as _sp
@@ -6531,9 +6606,10 @@ class TurnForumTests(unittest.TestCase):
         lock = __import__("threading").Lock()
 
         def fake_prompt(herdr, pane, text, *, timeout_ms, busy_timeout_ms=None, stop_event=None,
-                        auto_yes=True, on_blocked=None, poll_seconds=1.0, env=None):
+                        auto_yes=True, on_blocked=None, poll_seconds=1.0, env=None, strict_idle=False):
             with lock:
-                prompts.append({"pane": pane, "text": text, "auto_yes": auto_yes, "stop": stop_event})
+                prompts.append({"pane": pane, "text": text, "auto_yes": auto_yes, "stop": stop_event,
+                                "strict_idle": strict_idle})
             meta = re.search(r"outbox=(\S+) nonce=(\S+)\]", text)
             note = re.search(r" note=(\S+) ", text)
             note_text = Path(note.group(1)).read_text(encoding="utf-8") if note else ""
@@ -6550,6 +6626,31 @@ class TurnForumTests(unittest.TestCase):
                 mock.patch.object(turns, "notify_herdr") as notify:
             outcome = forum.run()
         return forum, outcome, prompts, notify
+
+    def test_forum_prompts_are_strict_idle(self) -> None:
+        members = self._members("a", "b")
+
+        def responder(note, nonce):
+            return forum_reply(nonce, {"TO": "*", "KIND": "close", "body": "done"})
+
+        _forum, _outcome, prompts, _notify = self._run(members, {"a": responder, "b": responder})
+        self.assertTrue(prompts)
+        self.assertTrue(all(p["strict_idle"] for p in prompts))
+
+    def test_forum_not_sent_keeps_the_wake(self) -> None:
+        members = self._members("a", "b")
+        forum = self._forum(members)
+        member = forum.members["a"]
+        member.wakes = 1
+        note = Path(self._tmp.name) / "note.md"
+        outbox = Path(self._tmp.name) / "outbox.md"
+        with mock.patch.object(turns, "prompt_and_wait", side_effect=turns.PromptNotSent("old server")), \
+                mock.patch.object(turns, "notify_herdr"), \
+                mock.patch.object(forum, "stall") as stall:
+            forum.run_wake("a", "w1", None, note, outbox, "n", notices=["keep"])
+        self.assertEqual(member.wakes, 0)
+        self.assertIn("keep", member.notices)
+        self.assertIn("--require-idle", stall.call_args[0][1])
 
     @staticmethod
     def _opening(note: str) -> bool:
