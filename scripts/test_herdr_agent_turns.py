@@ -4913,6 +4913,8 @@ class TurnForumStatusTests(unittest.TestCase):
         self.assertIsNone(summary["seconds_since_saved"])
         text = turns.format_forum_status(summary)
         self.assertIn("saved_at が無い", text)
+        self._write(outcome="running")
+        self.assertNotIn("終了理由", turns.format_forum_status(turns.forum_status_summary(self.run_dir)))
         self.assertNotIn("稼働中です", text)
 
     def test_unfinished_with_live_runner_for_this_run_dir(self) -> None:

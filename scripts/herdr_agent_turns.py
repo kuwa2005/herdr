@@ -12529,7 +12529,7 @@ def format_forum_status(summary: dict[str, Any]) -> str:
     lines = [f"協議の記録: {summary['run_dir']}", f"状態: {summary['status_title']}"]
     if summary.get("runner_pid") is not None:
         lines.append(f"ランナーらしきプロセス: pid {summary['runner_pid']}")
-    if summary.get("outcome"):
+    if summary.get("finished") and summary.get("outcome"):
         lines.append(f"終了理由: {summary['outcome']}（{show(summary.get('outcome_title'))}）")
     lines.append(f"段階: {show(summary.get('phase'))}")
     lines.append(f"開始: {show(summary.get('started'))} / 終了: {show(summary.get('finished'))}")
