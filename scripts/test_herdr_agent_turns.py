@@ -7851,8 +7851,10 @@ class TurnAskTests(unittest.TestCase):
                 return {"result": {"panes": current_panes()}}
             raise AssertionError(args)
 
-        def fake_run(herdr, args, env=None, allow_empty=False):
+        def fake_run(herdr, args, env=None, allow_empty=False, **_kw):
             calls.append(list(args))
+            if args[:2] == ["agent", "wait"]:
+                return None
             if args[:2] == ["agent", "prompt"]:
                 phase["prompts"] += 1
                 err = prompt_error(phase["prompts"]) if callable(prompt_error) else prompt_error
@@ -8304,6 +8306,29 @@ class TurnAskTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(payload["result"], "not_sent")
             self.assertFalse(any(c[:2] == ["agent", "prompt"] for c in calls))
+            # It stopped because the pane stayed busy, not on an unexpected error.
+            self.assertNotIn("turn-ask failed", payload.get("reason", ""))
+            self.assertIn("working", payload.get("reason", ""))
+            self.assertTrue(any(c[:2] == ["agent", "wait"] for c in calls))
+
+    def test_busy_pane_is_waited_on_then_asked(self) -> None:
+        states = iter(["working", "working"])
+
+        def panes():
+            return [self._pane(next(states, "idle"))]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+
+            def on_prompt(pane, text, n):
+                out.write_text(f"{self._nonce_from(text)}\n答え\nANSWER_END\n", encoding="utf-8")
+
+            code, payload, calls, _err = self._run_ask(self._argv(out), panes, on_prompt=on_prompt)
+        self.assertEqual(code, 0, payload)
+        waits = [c for c in calls if c[:2] == ["agent", "wait"]]
+        self.assertGreaterEqual(len(waits), 1)
+        first_prompt = next(i for i, c in enumerate(calls) if c[:2] == ["agent", "prompt"])
+        self.assertLess(calls.index(waits[-1]), first_prompt)
 
     def test_blocked_after_send_does_not_remind(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -8581,9 +8606,11 @@ class TurnAskManyTests(unittest.TestCase):
                 return {"result": {"panes": [dict(p) for p in panes]}}
             raise AssertionError(args)
 
-        def fake_run(_herdr, args, env=None, allow_empty=False):
+        def fake_run(_herdr, args, env=None, allow_empty=False, **_kw):
             if args[:2] == ["pane", "list"]:
                 return fake_json(_herdr, args)
+            if args[:2] == ["agent", "wait"]:
+                return None
             if args[:2] == ["agent", "prompt"]:
                 with lock:
                     prompts.append(list(args))
@@ -8779,6 +8806,8 @@ class TurnNotifyTests(unittest.TestCase):
         last = [statuses[-1]]
         prompt_iter = iter(prompt_results)
         calls: list[list[str]] = []
+        waited_timeouts: list[float | None] = []
+        self.waited_timeouts = waited_timeouts
 
         def current_status():
             try:
@@ -8796,9 +8825,10 @@ class TurnNotifyTests(unittest.TestCase):
                 return {"result": {"panes": [{"pane_id": pane_id, "label": "worker", "agent_status": status}]}}
             raise AssertionError(args)
 
-        def fake_run(_herdr, args, env=None, allow_empty=False):
+        def fake_run(_herdr, args, env=None, allow_empty=False, **_kw):
             calls.append(list(args))
             if args[:2] == ["agent", "wait"]:
+                waited_timeouts.append(_kw.get("timeout_s"))
                 if wait_error is not None:
                     raise wait_error
                 return {}
@@ -8935,6 +8965,76 @@ class TurnNotifyTests(unittest.TestCase):
         code, _payload, calls, _sleep, _err = self._run(["turn-notify", "-h"])
         self.assertEqual(code, 0)
         self.assertEqual(calls, [])
+
+    def test_blocked_refusal_also_waits_again(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"],
+            prompt_results=(self._err("agent_blocked"), None),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._prompts(calls)), 2)
+
+    def test_refusal_after_the_deadline_is_not_sent(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--wait-min", "0"],
+            prompt_results=(self._err("agent_not_idle"), None),
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+        self.assertEqual(len(self._prompts(calls)), 1)
+
+    def test_pane_gone_at_send_is_not_sent(self) -> None:
+        code, payload, _calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"],
+            prompt_results=(self._err("agent_not_found"),),
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+
+    def test_os_error_at_send_is_delivery_unknown(self) -> None:
+        code, payload, _calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"],
+            prompt_results=(OSError("broken pipe"),),
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(payload["result"], "delivery_unknown")
+
+    def test_missing_herdr_is_not_sent(self) -> None:
+        code, payload, _calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"],
+            prompt_results=(FileNotFoundError("herdr"),),
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+
+    def test_unknown_status_is_not_sent(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"], statuses=("working", "unknown")
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+        self.assertEqual(self._prompts(calls), [])
+
+    def test_wait_gets_a_client_side_time_limit(self) -> None:
+        self._run(["turn-notify", "--pane", "w1:p1", "--text", "hi"], statuses=("working", "idle"))
+        self.assertEqual(self.waited_timeouts, [30.0 + turns.ASK_EVENT_WAIT_GRACE_S])
+
+    def test_interrupt_after_prompt_reports_delivery_unknown(self) -> None:
+        code, payload, _calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"],
+            prompt_results=(KeyboardInterrupt(),),
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(payload["result"], "delivery_unknown")
+
+    def test_crlf_text_file_is_trimmed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "note.md"
+            note.write_bytes("line\r\n".encode("utf-8"))
+            _code, _payload, calls, _sleep, _err = self._run(
+                ["turn-notify", "--pane", "w1:p1", "--text-file", str(note)]
+            )
+        self.assertEqual(self._prompts(calls)[0][3], "line")
 
     def test_settle_wait_without_pane_id_just_sleeps(self) -> None:
         with mock.patch.object(turns, "herdr_run") as run, mock.patch.object(turns.time, "sleep") as sleep:

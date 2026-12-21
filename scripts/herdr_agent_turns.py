@@ -5388,6 +5388,7 @@ def herdr_run(
     *,
     env: dict[str, str | None] | None = None,
     allow_empty: bool = False,
+    timeout_s: float | None = None,
 ) -> dict[str, Any] | None:
     """Run a herdr CLI command.
 
@@ -5403,9 +5404,12 @@ def herdr_run(
                 run_env.pop(key, None)
             else:
                 run_env[key] = value
-    proc = subprocess.run(
-        cmd, capture_output=True, text=True, check=False, env=run_env
-    )
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, env=run_env, timeout=timeout_s
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"`{' '.join(cmd)}` did not return within {timeout_s} s") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise HerdrCommandError(
@@ -12754,6 +12758,9 @@ ASK_REFUSED_BEFORE_INPUT = {
     "agent_not_idle": "相手が idle / done でない",
     "agent_blocked": "相手が確認待ち（blocked）",
     "capability_unavailable": "稼働中の herdr サーバーが --require-idle に対応していない（新しい herdr でサーバーを起動し直す。それまでは旧環境の手順で問う）",
+    # The server resolves the target before writing anything (agents.rs).
+    "agent_not_found": "相手のペインが見つからない（閉じたか、ラベルが外れた）",
+    "agent_not_ready": "相手の端末の準備ができていない",
 }
 ASK_RESULT_NAMES = {
     ASK_EXIT_OK: "accepted",
@@ -12914,9 +12921,12 @@ def turn_ask_pane_status(
     return status, resolved
 
 
-# One server-side wait is capped so a status the wait cannot see (a label
-# moving to another pane, a pane closing) is still noticed by the re-check.
+# One server-side wait is capped so the caller's re-check still runs now and
+# then: a label can move to another pane (the wait follows the old pane id),
+# and the server might not answer. A closed pane ends the wait at once.
 ASK_EVENT_WAIT_CHUNK_S = 30.0
+# Extra time the herdr client gets past the wait's own --timeout.
+ASK_EVENT_WAIT_GRACE_S = 15.0
 
 
 def wait_agent_settle_event(
@@ -12952,6 +12962,7 @@ def wait_agent_settle_event(
             ],
             env=env,
             allow_empty=True,
+            timeout_s=timeout_ms / 1000 + ASK_EVENT_WAIT_GRACE_S,
         )
         return
     except (RuntimeError, OSError):
@@ -13365,8 +13376,12 @@ def notify_turn_pane(
                     f"prompt が失敗した（再送しない）: {_turn_ask_error_text(exc)}",
                     target,
                 )
+            if prompt_called is not None:
+                prompt_called[0] = False  # refused before typing: nothing was sent
             if herdr_command_error_code(exc) in NOTIFY_RETRY_REFUSALS and time.monotonic() < deadline:
                 # Status raced: the pane got busy between the check and the send.
+                # Pause once so a lasting mismatch cannot turn into a prompt loop.
+                time.sleep(min(poll_seconds, max(deadline - time.monotonic(), 0.0)))
                 continue
             return ASK_EXIT_NOT_SENT, f"herdr が入力の前に断った（送っていない）: {refused}", target
 
@@ -13401,9 +13416,12 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
         if not text.strip():
             return finish(ASK_EXIT_NOT_SENT, "text is empty")
         code, reason, resolved = notify_turn_pane(
-            herdr, pane, text.rstrip("\n"), wait_min * 60, prompt_called=called
+            herdr, pane, text.rstrip("\r\n"), wait_min * 60, prompt_called=called
         )
         return finish(code, reason, resolved)
+    except KeyboardInterrupt:
+        code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
+        return finish(code, "turn-notify interrupted")
     except Exception as exc:
         # Only an exception after a prompt call can mean the text reached the pane.
         code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
