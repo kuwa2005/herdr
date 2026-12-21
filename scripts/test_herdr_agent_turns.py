@@ -9213,6 +9213,11 @@ class TurnNotifyTests(unittest.TestCase):
                 except StopIteration:
                     pass
                 return {"result": {"items": [{"id": "q7", "pane_id": pane_id, "state": last_queue[0]}]}}
+            if args[:2] == ["agent", "dequeue"]:
+                if last_queue[0] != "queued":
+                    raise self._err("queue_item_not_queued")
+                last_queue[0] = "cancelled"
+                return {"result": {"item": {"id": "q7", "state": "cancelled"}}}
             raise AssertionError(args)
 
         def fake_run(_herdr, args, env=None, allow_empty=False, **_kw):
@@ -9289,6 +9294,23 @@ class TurnNotifyTests(unittest.TestCase):
             ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"], queue=True, queue_states=("failed",)
         )
         self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+
+    def test_wait_delivered_timeout_takes_the_item_back(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0.01"],
+            queue=True, queue_states=("queued",),
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        self.assertEqual(payload["queue_state"], "cancelled")
+        self.assertIn(["agent", "dequeue", "q7"], calls)
+
+    def test_wait_delivered_timeout_that_raced_a_delivery_reports_sent(self) -> None:
+        # The dequeue is refused because the item went out in the meantime.
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0"],
+            queue=True, queue_states=("delivered",),
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
 
     def test_server_refusal_of_enqueue_is_not_sent(self) -> None:
         code, payload, *_ = self._run(

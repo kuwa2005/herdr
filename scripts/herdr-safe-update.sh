@@ -147,6 +147,11 @@ say "panes:        ${panes_before:-?}"
 [[ "$handoff" == "true" ]] || die "the running server does not offer live_handoff; restart it by hand instead"
 [[ -n "$panes_before" ]] || die "cannot count the panes (herdr pane list failed)"
 [[ -n "$installed_version" ]] || die "cannot read the installed version ($HERDR --version)"
+if [[ -n "$running_version" && "$running_version" != "$installed_version" ]]; then
+  say "warning:      the running server ($running_version) is not the installed binary ($installed_version)."
+  say "              A rollback restores the installed binary, so the server would come back as"
+  say "              $installed_version, not $running_version."
+fi
 
 backup_name() {
   # <name>.<installed version>.bak, or with a time suffix when that exists.

@@ -5619,7 +5619,7 @@ def wait_target_not_busy(
 
 # Longest single server-side wait while a prompted agent is working (see
 # prompt_and_wait). Also how late a stop request can be noticed in that phase.
-POST_PROMPT_EVENT_CHUNK_S = 5.0
+POST_PROMPT_EVENT_CHUNK_S = 2.0
 
 
 def prompt_and_wait(
@@ -13637,7 +13637,24 @@ def notify_via_queue(
         return ASK_EXIT_NOT_SENT, f"キューで {state} になった（届いていない）", target, extra
     if state == "failed":
         return ASK_EXIT_DELIVERY_UNKNOWN, "キューからの入力が失敗した（再送しない）", target, extra
-    return ASK_EXIT_DELIVERY_UNKNOWN, f"--wait-min の間に届かなかった（キューに残っている: {queue_id}）", target, extra
+    # Timed out while still queued: take it back so it cannot arrive later.
+    try:
+        herdr_json(herdr, ["agent", "dequeue", queue_id], env=env)
+        extra["queue_state"] = "cancelled"
+        return ASK_EXIT_NOT_SENT, f"--wait-min の間に届かなかったので取り消した（{queue_id}）", target, extra
+    except RuntimeError:
+        pass
+    # It may have been typed in the meantime: report what the queue says now.
+    try:
+        listed = herdr_json(herdr, ["agent", "queue", "--id", queue_id], env=env)
+        items = (listed.get("result") or {}).get("items") or []
+        state = str(items[0].get("state")) if items else state
+    except RuntimeError:
+        pass
+    extra["queue_state"] = state
+    if state == "delivered":
+        return ASK_EXIT_OK, None, target, extra
+    return ASK_EXIT_DELIVERY_UNKNOWN, f"取り消せず、届いたかも分からない（再送しない: {queue_id}）", target, extra
 
 
 def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
