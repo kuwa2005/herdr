@@ -1942,8 +1942,12 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        let has_text = !params.text.is_empty();
         if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
             return encode_error(id, "pane_send_failed", err.to_string());
+        }
+        if has_text {
+            self.note_api_text_input(ws_idx, pane_id);
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -2113,6 +2117,21 @@ impl App {
             Ok(encoded_keys) => encoded_keys,
             Err(key) => return encode_error(id, "invalid_key", format!("unsupported key {key}")),
         };
+        if let Some(wait) = self.api_text_input_settle_wait(ws_idx, pane_id) {
+            // Text was written to this pane a moment ago (pane send-text, then
+            // send-keys Enter). pane.send_text writes raw text, and an agent
+            // TUI still reading it as a paste takes an Enter that arrives in
+            // the same burst as a newline, so the instruction is never sent.
+            // Defer the keys until the text settles, as agent.prompt does.
+            let keys: Vec<u8> = encoded_keys.into_iter().flatten().collect();
+            if let Err(err) =
+                runtime.queue_user_input_submission(Bytes::new(), Bytes::from(keys), wait, None)
+            {
+                return encode_error(id, "pane_send_failed", err.to_string());
+            }
+            self.forget_api_text_input(ws_idx, pane_id);
+            return encode_success(id, ResponseResult::Ok {});
+        }
         for bytes in encoded_keys.into_iter().filter(|bytes| !bytes.is_empty()) {
             if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
                 return encode_error(id, "pane_send_failed", err.to_string());
@@ -2150,6 +2169,38 @@ fn normalize_state_labels(
         })
         .filter_map(Result::transpose)
         .collect()
+}
+
+impl App {
+    /// Remember that raw API text was just written to this pane.
+    pub(super) fn note_api_text_input(&mut self, ws_idx: usize, pane_id: PaneId) {
+        if let Some(public) = self.public_pane_id(ws_idx, pane_id) {
+            let now = std::time::Instant::now();
+            let window = super::agents::AGENT_PROMPT_SUBMIT_DELAY;
+            self.recent_api_text_inputs
+                .retain(|_, at| now.duration_since(*at) < window);
+            self.recent_api_text_inputs.insert(public, now);
+        }
+    }
+
+    pub(super) fn forget_api_text_input(&mut self, ws_idx: usize, pane_id: PaneId) {
+        if let Some(public) = self.public_pane_id(ws_idx, pane_id) {
+            self.recent_api_text_inputs.remove(&public);
+        }
+    }
+
+    /// How long keys for this pane should still wait after recent API text.
+    pub(super) fn api_text_input_settle_wait(
+        &self,
+        ws_idx: usize,
+        pane_id: PaneId,
+    ) -> Option<std::time::Duration> {
+        let public = self.public_pane_id(ws_idx, pane_id)?;
+        let at = self.recent_api_text_inputs.get(&public)?;
+        super::agents::AGENT_PROMPT_SUBMIT_DELAY
+            .checked_sub(at.elapsed())
+            .filter(|wait| !wait.is_zero())
+    }
 }
 
 fn pane_not_found(id: String, pane_id: &str) -> String {
