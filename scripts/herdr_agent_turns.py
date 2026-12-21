@@ -5465,15 +5465,6 @@ def agent_status(
     return status
 
 
-def agent_focus(
-    herdr: str,
-    target: str,
-    *,
-    env: dict[str, str | None] | None = None,
-) -> None:
-    herdr_json(herdr, ["agent", "focus", target], env=env)
-
-
 def agent_send_keys(
     herdr: str,
     target: str,
@@ -5483,8 +5474,8 @@ def agent_send_keys(
     herdr_json(herdr, ["agent", "send-keys", target, *keys], env=env)
 
 
-# Serializes focus/Esc/submit across parallel hub workers so concurrent
-# threads do not steal focus from each other mid-submit. Waiting is not locked.
+# Serializes Esc/submit across parallel hub workers so concurrent threads do
+# not interleave keystrokes mid-submit. Waiting is not locked.
 _AGENT_SUBMIT_LOCK = threading.Lock()
 
 
@@ -5495,15 +5486,16 @@ def prepare_agent(
     env: dict[str, str | None] | None = None,
     clear_input: bool = True,
 ) -> None:
-    """Focus *target* and (when safe) press Esc to clear a stale input line.
+    """When safe, press Esc in *target* to clear a stale input line.
 
     Esc is skipped while the agent is ``working`` or ``blocked``: in agent
     TUIs Esc interrupts a running turn or rejects a permission dialog.
+
+    This never runs ``agent focus``: that moves every attached client's view
+    to the target's workspace and steals the user's screen. Keys and prompts
+    reach unfocused panes, and ``agent prompt`` itself sends the focus event
+    agents such as Copilot need before Enter.
     """
-    try:
-        agent_focus(herdr, target, env=env)
-    except RuntimeError:
-        pass
     if not clear_input:
         return
     try:
@@ -5517,10 +5509,6 @@ def prepare_agent(
     except RuntimeError:
         pass
     time.sleep(0.4)
-    try:
-        agent_focus(herdr, target, env=env)
-    except RuntimeError:
-        pass
 
 
 def interrupt_agent_if_busy(
