@@ -6,10 +6,20 @@
 //! Items for one pane go out in order, one turn at a time: after a delivery the
 //! next item waits until the agent has been seen working and is idle again, or
 //! until `SETTLE_WITHOUT_WORK` passes without any work (commands such as `/clear`
-//! never show a working state).
+//! never show a working state). While that gate is closed, `agent prompt
+//! --require-idle` from other senders is refused too (`agent_settling`).
 //!
-//! The queue lives in server memory. It does not survive a server restart or a
-//! live handoff; callers that must not lose a message check `agent.queue`.
+//! An item is bound to the terminal and agent kind it was queued for. If the
+//! pane's terminal or agent kind changes, the item fails (`agent_changed`);
+//! if the pane or agent stays gone for `GONE_GRACE`, it fails (`pane_gone` /
+//! `agent_gone`).
+//!
+//! The text is not echoed in responses or written to herdr's tracing log. Like
+//! `agent prompt`, a delivered text is recorded in the session journal when that
+//! is enabled. The queue lives in server memory: it does not survive a server
+//! restart or a live handoff. Item ids carry a per-server-start token, so an id
+//! from before a restart is reported as `queue_item_not_found` instead of being
+//! confused with a new item.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -31,11 +41,26 @@ const MAX_FINISHED: usize = 256;
 pub(crate) const SETTLE_WITHOUT_WORK: Duration = Duration::from_secs(20);
 /// Minimum spacing between queue pumps driven by the server loop.
 const PUMP_INTERVAL: Duration = Duration::from_millis(100);
+/// Longest accepted ttl (7 days).
+pub(crate) const MAX_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// How long a pane or agent may be missing before its items fail.
+pub(crate) const GONE_GRACE: Duration = Duration::from_secs(60);
+
+/// A token that differs between server starts, so ids never repeat across a restart.
+fn boot_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| format!("{:x}", unix_ms() ^ ((std::process::id() as u64) << 40)))
+}
 
 struct QueuedItem {
     info: QueuedInputInfo,
     text: String,
     deadline: Option<Instant>,
+    /// The terminal and agent kind the item was queued for.
+    terminal_id: Option<String>,
+    agent: Option<crate::detect::Agent>,
+    /// Since when the pane or its agent has been missing.
+    missing_since: Option<Instant>,
 }
 
 struct Inflight {
@@ -102,7 +127,16 @@ impl AgentInputQueue {
             .count()
     }
 
-    fn gate_open(&self, pane_id: &str, now: Instant) -> bool {
+    /// Items currently being typed (text sent, Enter pending).
+    pub(crate) fn inflight_count(&self) -> usize {
+        self.inflight.len()
+    }
+
+    pub(crate) fn queued_total(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub(crate) fn gate_open(&self, pane_id: &str, now: Instant) -> bool {
         if self.inflight.iter().any(|f| f.info.pane_id == pane_id) {
             return false;
         }
@@ -115,13 +149,14 @@ impl AgentInputQueue {
     }
 }
 
-fn waiting_reason_from_code(code: Option<&str>) -> &'static str {
+fn waiting_reason_from_code(code: Option<&str>) -> String {
     match code {
-        Some("agent_blocked") => "agent_blocked",
-        Some("agent_not_idle") => "agent_working",
-        Some("agent_user_drafting") => "user_drafting",
-        Some("agent_not_ready") => "agent_not_ready",
-        _ => "agent_not_found",
+        Some("agent_blocked") => "agent_blocked".into(),
+        Some("agent_not_idle") => "agent_working".into(),
+        Some("agent_user_drafting") => "user_drafting".into(),
+        Some("agent_settling") => "settling".into(),
+        Some(other) => other.into(),
+        None => "unknown".into(),
     }
 }
 
@@ -143,10 +178,9 @@ impl crate::app::App {
         let probe = Self::prompt_params(pane_id, " ");
         match self.validate_agent_prompt(String::new(), &probe) {
             Ok(_) => None,
-            Err(response) => Some(
-                waiting_reason_from_code(super::agents::error_code_of(&response).as_deref())
-                    .to_owned(),
-            ),
+            Err(response) => Some(waiting_reason_from_code(
+                super::agents::error_code_of(&response).as_deref(),
+            )),
         }
     }
 
@@ -202,6 +236,13 @@ impl crate::app::App {
                 format!("agent {} not found", params.target),
             );
         };
+        if params.ttl_secs.is_some_and(|secs| secs > MAX_TTL_SECS) {
+            return encode_error(
+                id,
+                "invalid_ttl",
+                format!("ttl is limited to {MAX_TTL_SECS} seconds"),
+            );
+        }
         if self.agent_queue.queued_count(&pane_id) >= MAX_QUEUED_PER_PANE {
             return encode_error(
                 id,
@@ -210,7 +251,9 @@ impl crate::app::App {
             );
         }
         self.agent_queue.next_id += 1;
-        let item_id = format!("q{}", self.agent_queue.next_id);
+        let item_id = format!("q-{}-{}", boot_token(), self.agent_queue.next_id);
+        let (terminal_id, agent) = self.queue_target_identity(&pane_id).unzip();
+        let agent = agent.flatten();
         let info = QueuedInputInfo {
             id: item_id.clone(),
             target: params.target.clone(),
@@ -238,7 +281,10 @@ impl crate::app::App {
             text: params.text,
             deadline: params
                 .ttl_secs
-                .map(|secs| Instant::now() + Duration::from_secs(secs)),
+                .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs))),
+            terminal_id,
+            agent,
+            missing_since: None,
         });
         // Deliver at once when the pane is ready, so an idle agent is not kept waiting.
         self.pump_agent_queue_now();
@@ -270,6 +316,67 @@ impl crate::app::App {
             .rev()
             .find(|i| i.id == item_id)
             .cloned()
+    }
+
+    /// The terminal id and known agent kind currently in `pane_id`.
+    fn queue_target_identity(
+        &self,
+        pane_id: &str,
+    ) -> Option<(String, Option<crate::detect::Agent>)> {
+        let (ws_idx, pane) = self.parse_pane_id(pane_id)?;
+        let terminal_id = self
+            .state
+            .workspaces
+            .get(ws_idx)?
+            .terminal_id(pane)?
+            .clone();
+        let agent = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .and_then(|terminal| terminal.effective_known_agent());
+        Some((terminal_id.to_string(), agent))
+    }
+
+    /// Fails items whose pane or agent changed or stayed gone.
+    fn check_queue_targets(&mut self, now: Instant) {
+        let mut kept = VecDeque::new();
+        for mut item in std::mem::take(&mut self.agent_queue.queued) {
+            let current = self.queue_target_identity(&item.info.pane_id);
+            let failure = match &current {
+                Some((terminal_id, _))
+                    if item
+                        .terminal_id
+                        .as_deref()
+                        .is_some_and(|t| t != terminal_id) =>
+                {
+                    Some("agent_changed")
+                }
+                Some((_, Some(agent))) if item.agent.is_some_and(|a| a != *agent) => {
+                    Some("agent_changed")
+                }
+                Some((_, now_agent)) if item.agent.is_none() || now_agent.is_some() => {
+                    item.missing_since = None;
+                    None
+                }
+                missing => {
+                    let since = *item.missing_since.get_or_insert(now);
+                    (now.duration_since(since) >= GONE_GRACE).then_some(if missing.is_none() {
+                        "pane_gone"
+                    } else {
+                        "agent_gone"
+                    })
+                }
+            };
+            match failure {
+                Some(code) => {
+                    self.agent_queue
+                        .finish(item.info, QueuedInputState::Failed, Some(code.into()));
+                }
+                None => kept.push_back(item),
+            }
+        }
+        self.agent_queue.queued = kept;
     }
 
     pub(super) fn handle_agent_queue(&mut self, id: String, params: AgentQueueParams) -> String {
@@ -352,7 +459,13 @@ impl crate::app::App {
     pub(crate) fn pump_agent_queue_now(&mut self) {
         let now = Instant::now();
         self.agent_queue.last_pump = Some(now);
+        self.settle_agent_queue_inflight();
+        self.deliver_agent_queue(now);
+    }
 
+    /// Records the outcome of submissions whose delayed Enter has gone out.
+    /// Never types anything (safe while a live handoff is starting).
+    pub(crate) fn settle_agent_queue_inflight(&mut self) {
         // 1. Settle finished submissions.
         let mut still = Vec::new();
         for inflight in std::mem::take(&mut self.agent_queue.inflight) {
@@ -385,7 +498,9 @@ impl crate::app::App {
             }
         }
         self.agent_queue.inflight = still;
+    }
 
+    fn deliver_agent_queue(&mut self, now: Instant) {
         // 2. Expire items past their ttl.
         let mut kept = VecDeque::new();
         for item in std::mem::take(&mut self.agent_queue.queued) {
@@ -398,7 +513,26 @@ impl crate::app::App {
         }
         self.agent_queue.queued = kept;
 
-        // 3. Deliver the first item of each pane whose agent is ready.
+        // 3. Fail items whose target changed or is gone; forget idle gates.
+        self.check_queue_targets(now);
+        let busy: std::collections::HashSet<String> = self
+            .agent_queue
+            .queued
+            .iter()
+            .map(|item| item.info.pane_id.clone())
+            .chain(
+                self.agent_queue
+                    .inflight
+                    .iter()
+                    .map(|f| f.info.pane_id.clone()),
+            )
+            .collect();
+        self.agent_queue.gates.retain(|pane, gate| {
+            busy.contains(pane)
+                || !(gate.saw_work || now.duration_since(gate.delivered_at) >= SETTLE_WITHOUT_WORK)
+        });
+
+        // 4. Deliver the first item of each pane whose agent is ready.
         let mut seen = std::collections::HashSet::new();
         let mut index = 0;
         while index < self.agent_queue.queued.len() {
@@ -719,6 +853,122 @@ mod tests {
             assert!(f.enqueue("x", None).get("result").is_some());
         }
         assert_eq!(f.enqueue("x", None)["error"]["code"], "queue_full");
+    }
+
+    #[tokio::test]
+    async fn huge_ttl_is_refused_instead_of_overflowing() {
+        let mut f = fixture(AgentState::Working);
+        let v = f.enqueue("x", Some(u64::MAX));
+        assert_eq!(v["error"]["code"], "invalid_ttl", "{v}");
+        let v = f.enqueue("x", Some(MAX_TTL_SECS));
+        assert_eq!(v["result"]["item"]["state"], "queued", "{v}");
+    }
+
+    #[tokio::test]
+    async fn ids_carry_a_per_start_token_and_never_repeat() {
+        let mut f = fixture(AgentState::Working);
+        let a = f.enqueue("a", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let b = f.enqueue("b", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("q-{}-", boot_token())), "{a}");
+        let v = f.call(Method::AgentQueue(AgentQueueParams {
+            target: None,
+            id: Some("q-0-1".into()),
+        }));
+        assert_eq!(
+            v["result"]["items"].as_array().unwrap().len(),
+            0,
+            "an old id matches nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_fails_when_another_agent_takes_the_pane() {
+        let mut f = fixture(AgentState::Working);
+        let id = f.enqueue("for opencode", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pane_id = f.app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = f.app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        f.app
+            .state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        f.app.pump_agent_queue_now();
+        let item = f.item(&id);
+        assert_eq!(item["state"], "failed", "{item}");
+        assert_eq!(item["error"], "agent_changed");
+        assert_eq!(f.written(), "", "nothing is typed into the new agent");
+    }
+
+    #[tokio::test]
+    async fn require_idle_prompts_wait_while_a_queued_turn_settles() {
+        let mut f = fixture(AgentState::Idle);
+        f.enqueue("queued first", None);
+        f.settle().await;
+        let probe = AgentPromptParams {
+            target: "reviewer".into(),
+            text: "direct".into(),
+            wait: None,
+            require_idle: true,
+        };
+        let refused = f
+            .app
+            .validate_agent_prompt("p".into(), &probe)
+            .err()
+            .expect("settling");
+        assert_eq!(
+            super::super::agents::error_code_of(&refused).as_deref(),
+            Some("agent_settling")
+        );
+        // Without any work, the gate opens after SETTLE_WITHOUT_WORK.
+        let pane = f.pane.clone();
+        f.app.agent_queue.gates.get_mut(&pane).unwrap().delivered_at =
+            Instant::now() - SETTLE_WITHOUT_WORK - Duration::from_millis(1);
+        assert!(f.app.validate_agent_prompt("p".into(), &probe).is_ok());
+        f.app.pump_agent_queue_now();
+        assert!(
+            f.app.agent_queue.gates.is_empty(),
+            "idle gates are forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_only_never_types() {
+        let mut f = fixture(AgentState::Idle);
+        f.app.agent_queue.queued.push_back(QueuedItem {
+            info: QueuedInputInfo {
+                id: "q-x-1".into(),
+                target: "reviewer".into(),
+                pane_id: f.pane.clone(),
+                state: QueuedInputState::Queued,
+                chars: 1,
+                position: None,
+                waiting_reason: None,
+                enqueued_unix_ms: 0,
+                finished_unix_ms: None,
+                error: None,
+            },
+            text: "z".into(),
+            deadline: None,
+            terminal_id: None,
+            agent: None,
+            missing_since: None,
+        });
+        f.app.settle_agent_queue_inflight();
+        assert_eq!(f.app.agent_queue.queued_total(), 1);
+        assert_eq!(f.written(), "");
     }
 
     #[tokio::test]

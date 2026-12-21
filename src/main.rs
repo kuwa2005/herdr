@@ -460,9 +460,10 @@ pane_history = false
 # scrollback_limit_bytes = 10000000
 # Allow `herdr pane move` (it can switch every attached client's view).
 # pane_move = false
-# Seconds after the last keystroke during which unsent typed input in a pane
-# holds back queued agent input and `agent prompt --require-idle`.
-# draft_timeout_secs = 180
+# Unsent typed input in a pane holds back queued agent input and
+# `agent prompt --require-idle` until Enter. 0 = never lapse; N = lapse N
+# seconds after the last keystroke (queued input is then typed after it).
+# draft_timeout_secs = 0
 "##;
 
 // Bundled at build time so the printed skill always matches this binary's release.

@@ -1097,9 +1097,10 @@ pub struct AdvancedConfig {
     /// Allow `herdr pane move` / the `pane.move` API. Off by default because a move
     /// can switch every attached client's view. Default: false.
     pub pane_move: bool,
-    /// Seconds after the last keystroke during which a pane with unsent typed input
-    /// counts as a draft: queued agent input and `agent prompt --require-idle` wait
-    /// instead of appending to it. Default: 180.
+    /// While a pane holds unsent typed input (a draft), queued agent input and
+    /// `agent prompt --require-idle` wait instead of appending to it. A draft ends
+    /// on Enter. 0 keeps a draft until then; a positive value lets it lapse that
+    /// many seconds after the last keystroke. Default: 0.
     pub draft_timeout_secs: u64,
 }
 

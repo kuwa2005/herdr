@@ -1498,8 +1498,8 @@
         {
           "key": "advanced.draft_timeout_secs",
           "type": "integer",
-          "default": "180",
-          "description": "Seconds after the last keystroke during which unsent typed input in a pane counts as a draft. Queued agent input (`agent enqueue`) and `agent prompt --require-idle` wait instead of appending to the draft. Enter, or the agent starting work, ends the draft."
+          "default": "0",
+          "description": "While a pane holds unsent typed input (a draft), queued agent input (`agent enqueue`) and `agent prompt --require-idle` wait instead of appending to it. Enter ends the draft (press Enter on an empty line after clearing it with Ctrl+U or Esc). 0 keeps the draft until then; a positive value lets it lapse that many seconds after the last keystroke, after which queued input is typed after whatever is left. Text still being composed in the terminal's input method is not visible to herdr."
         }
       ]
     },

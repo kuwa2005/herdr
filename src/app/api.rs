@@ -713,9 +713,9 @@ impl App {
         if update.state == crate::detect::AgentState::Working
             && update.previous_state != crate::detect::AgentState::Working
         {
-            // The input line was submitted (by the user or by us): no draft remains.
+            // Work right after a submit (by the user or by us) means the line was sent.
             if let Some(runtime) = self.lookup_runtime_sender(update.ws_idx, update.pane_id) {
-                runtime.draft().clear();
+                runtime.draft().clear_after_submit();
             }
             self.agent_queue.note_agent_working(&pane_id);
         }

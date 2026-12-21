@@ -6,6 +6,8 @@ use crate::api::schema::{
 
 fn pane_move_server() -> HeadlessServer {
     let mut server = test_headless_server();
+    // pane.move is off by default in this fork (advanced.pane_move).
+    server.app.state.pane_move_enabled = true;
     let mut first = crate::workspace::Workspace::test_new("first");
     first.test_add_tab(Some("remaining"));
     first.switch_tab(0);

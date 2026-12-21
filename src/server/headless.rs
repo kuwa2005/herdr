@@ -438,7 +438,9 @@ impl HeadlessServer {
             crate::render_prof::event("loop.tick");
             crate::render_prof::flush_if_due();
             self.app.reap_finished_detached_processes();
-            self.app.pump_agent_queue();
+            if !self.handoff_in_progress {
+                self.app.pump_agent_queue();
+            }
 
             // If shutdown has been initiated, complete it and exit.
             if self.shutting_down {
@@ -1199,6 +1201,7 @@ impl HeadlessServer {
                 };
                 if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
                     let payload = paste_payload_for_runtime(runtime, &path);
+                    runtime.draft().note_text(&path);
                     if let Err(err) = runtime.try_send_bytes(Bytes::from(payload)) {
                         warn!(client_id, terminal_id = %terminal_id, err = %err, "terminal attach clipboard image paste failed");
                     }
