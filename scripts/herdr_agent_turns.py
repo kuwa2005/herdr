@@ -5564,6 +5564,7 @@ class PromptNotSent(RuntimeError):
 
 
 PROMPT_REFUSED_BUSY_CODES = {"agent_not_idle", "agent_blocked"}
+_REQUIRE_IDLE_FALLBACK_WARNED = threading.Event()
 
 
 def require_idle_unsupported(exc: BaseException) -> bool:
@@ -5646,10 +5647,11 @@ def prompt_and_wait(
     ``working`` agent is queued behind an unrelated turn (whose end would be
     mistaken for this reply), and text sent to a ``blocked`` agent lands in
     its permission dialog. So first wait up to *timeout_ms* for the target
-    to leave ``working``/``blocked``; if it never does, raise without
-    prompting.
+    to leave ``working``/``blocked`` (bounded by *busy_timeout_ms*); if it
+    never does, raise without prompting.
 
-    *busy_timeout_ms* (default: *timeout_ms*) bounds that first wait.
+    *busy_timeout_ms* (default: *timeout_ms*) bounds the whole wait before
+    the prompt, retries included (it does not restart after a refusal).
     *stop_event* replaces the hub stop flag for callers with their own stop
     (turn-forum). ``auto_yes=False`` never answers a permission dialog, even
     when ``/auto-yes`` is on. *on_blocked* is called each time the target
@@ -5661,11 +5663,16 @@ def prompt_and_wait(
     (turn-forum) prompts only ``idle``/``done`` targets: ``unknown`` is waited
     out until *busy_timeout_ms* (``TargetBusyTimeout``), and a server or CLI
     without ``--require-idle`` raises ``PromptNotSent``. Otherwise an
-    ``unknown`` target, or a herdr without the flag, is prompted as before.
+    ``unknown`` target, or a herdr without the flag, is prompted as before —
+    but only after a fresh status check, never right after a refusal, and
+    with a one-time warning when the flag is not supported.
     """
     stop = _HUB_STOP if stop_event is None else stop_event
     busy_ms = timeout_ms if busy_timeout_ms is None else busy_timeout_ms
     busy_deadline = time.monotonic() + (busy_ms / 1000.0)
+    refused = False  # the server said "not idle" at least once
+    unflagged = False  # this herdr has no --require-idle (lenient callers only)
+    last_seen = "status unreadable"
     while True:
         remaining_ms = max(0, int((busy_deadline - time.monotonic()) * 1000))
         wait_target_not_busy(
@@ -5678,7 +5685,6 @@ def prompt_and_wait(
             on_blocked=on_blocked,
         )
         sent = False
-        last_status: str | None = None
         with _AGENT_SUBMIT_LOCK:
             if stop.is_set():
                 raise HubStopRequested(f"stop requested before prompting {target}")
@@ -5688,35 +5694,51 @@ def prompt_and_wait(
                 status = agent_status(herdr, target, env=env)
             except RuntimeError:
                 status = None
-            last_status = status
-            if status in {"idle", "done"}:
+            last_seen = f"status {status or 'unreadable'}"
+            if status in {"idle", "done"} and not unflagged:
                 prepare_agent(herdr, target, env=env)
                 try:
                     herdr_json(herdr, ["agent", "prompt", target, text, "--require-idle"], env=env)
                     sent = True
                 except HerdrCommandError as err:
-                    if herdr_command_error_code(err) in PROMPT_REFUSED_BUSY_CODES:
-                        last_status = herdr_command_error_code(err)
+                    code = herdr_command_error_code(err)
+                    if code in PROMPT_REFUSED_BUSY_CODES:
+                        refused = True
+                        last_seen = f"refused by the server ({code})"
                     elif require_idle_unsupported(err):
                         if strict_idle:
                             raise PromptNotSent(
                                 f"{target} not prompted: this herdr does not support --require-idle "
                                 "(restart the server with a newer herdr)"
                             ) from err
-                        herdr_json(herdr, ["agent", "prompt", target, text], env=env)
-                        sent = True
+                        # Fall back to the plain prompt, but only after the
+                        # next fresh status check (the capability round trip
+                        # took time; the agent may have started working).
+                        unflagged = True
+                        last_seen = "waiting to re-check before an unflagged prompt"
+                        if not _REQUIRE_IDLE_FALLBACK_WARNED.is_set():
+                            _REQUIRE_IDLE_FALLBACK_WARNED.set()
+                            print(
+                                "herdr-turns: this herdr does not support agent prompt --require-idle; "
+                                "prompting without it (restart the server with a newer herdr to close "
+                                "the interrupt window)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                     else:
                         raise
-            elif status is not None and status not in {"working", "blocked"} and not strict_idle:
+            elif not strict_idle and status is not None and status not in {"working", "blocked"} and (
+                unflagged or not refused
+            ):
+                # unflagged: idle/done on a herdr without the flag, re-checked.
+                # unknown: as before, but never right after a server refusal.
                 prepare_agent(herdr, target, env=env)
                 herdr_json(herdr, ["agent", "prompt", target, text], env=env)
                 sent = True
         if sent:
             break
         if time.monotonic() >= busy_deadline:
-            raise TargetBusyTimeout(
-                f"{target} stayed {last_status or 'unreadable'} for {busy_ms} ms; not prompted"
-            )
+            raise TargetBusyTimeout(f"{target} not prompted within {busy_ms} ms ({last_seen})")
         time.sleep(poll_seconds)
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     saw_work = False

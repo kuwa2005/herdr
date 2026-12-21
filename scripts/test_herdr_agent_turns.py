@@ -4628,13 +4628,61 @@ class HubStopAndSnapshotTests(unittest.TestCase):
         ):
             with self.subTest(error=error.stderr):
                 prompts = self._drive_prompt(["idle", "idle", "working", "idle"], [error, {}], timeout_ms=5000)
-                self.assertEqual(prompts[-1], ["agent", "prompt", "a", "x"])
+                self.assertEqual(
+                    prompts,
+                    [["agent", "prompt", "a", "x", "--require-idle"], ["agent", "prompt", "a", "x"]],
+                )
                 with self.assertRaises(turns.PromptNotSent):
                     self._drive_prompt(["idle"], [error, {}], timeout_ms=5000, strict_idle=True)
 
     def test_prompt_and_wait_other_errors_propagate(self) -> None:
         with self.assertRaises(turns.HerdrCommandError):
             self._drive_prompt(["idle"], [self._herdr_error("agent_prompt_failed")], timeout_ms=5000)
+
+    def test_prompt_and_wait_refusal_then_busy_then_idle(self) -> None:
+        prompts = self._drive_prompt(
+            ["idle", "idle", "working", "working", "idle", "idle", "working", "idle"],
+            [self._herdr_error("agent_not_idle"), {}],
+            timeout_ms=5000,
+        )
+        self.assertEqual(prompts, [["agent", "prompt", "a", "x", "--require-idle"]] * 2)
+
+    def test_prompt_and_wait_done_is_sent_with_flag(self) -> None:
+        prompts = self._drive_prompt(["done", "done", "working", "done"], [{}], timeout_ms=5000)
+        self.assertEqual(prompts, [["agent", "prompt", "a", "x", "--require-idle"]])
+
+    def test_prompt_and_wait_fallback_rechecks_status_first(self) -> None:
+        turns._REQUIRE_IDLE_FALLBACK_WARNED.clear()
+        self.addCleanup(turns._REQUIRE_IDLE_FALLBACK_WARNED.clear)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            prompts = self._drive_prompt(
+                # wait, lock → flagged (unsupported); wait idle, lock working → no send;
+                # wait idle, lock idle → unflagged; then the post-submit polling.
+                ["idle", "idle", "idle", "working", "idle", "idle", "working", "idle"],
+                [self._herdr_error("capability_unavailable"), {}],
+                timeout_ms=5000,
+            )
+        self.assertEqual(
+            prompts,
+            [["agent", "prompt", "a", "x", "--require-idle"], ["agent", "prompt", "a", "x"]],
+        )
+        self.assertIn("--require-idle", err.getvalue())
+
+    def test_prompt_and_wait_unknown_right_after_refusal_is_not_sent(self) -> None:
+        with self.assertRaises(turns.TargetBusyTimeout):
+            self._drive_prompt(
+                ["idle", "idle", "unknown"],
+                [self._herdr_error("agent_not_idle"), {}],
+                timeout_ms=5000,
+                busy_timeout_ms=50,
+            )
+
+    def test_prompt_and_wait_strict_other_errors_propagate(self) -> None:
+        with self.assertRaises(turns.HerdrCommandError):
+            self._drive_prompt(
+                ["idle"], [self._herdr_error("agent_prompt_failed")], timeout_ms=5000, strict_idle=True
+            )
 
     def test_prompt_and_wait_unknown_status(self) -> None:
         prompts = self._drive_prompt(["unknown", "unknown", "working", "idle"], [{}], timeout_ms=5000)
