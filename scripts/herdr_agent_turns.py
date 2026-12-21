@@ -12763,6 +12763,41 @@ ASK_RESULT_NAMES = {
 }
 
 
+# Screen wording seen when an agent stops on its usage limit. Only a hint:
+# wording changes between CLI versions, so it never changes an exit code or
+# triggers a resend, restart or role change. Seen in this environment:
+# Claude Code "You've hit your 5-hour limit · resets …" and "Usage limit
+# reached · set to continue automatically at …". The others are common
+# phrasings, not verified here.
+ASK_USAGE_LIMIT_PATTERNS = (
+    re.compile(r"hit your (?:[\w-]+ )?(?:usage )?limit", re.I),
+    re.compile(r"usage limit (?:reached|exceeded)", re.I),
+    re.compile(r"\b(?:rate|usage) limit(?:ed)?\b.*\b(?:try again|resets?|upgrade)\b", re.I),
+    re.compile(r"\bout of (?:usage )?credits?\b", re.I),
+)
+ASK_USAGE_LIMIT_READ_LINES = 40
+ASK_USAGE_LIMIT_HINT_CHARS = 120
+
+
+def turn_ask_usage_limit_hint(
+    herdr: str, pane: str, *, env: dict[str, str | None] | None = None
+) -> str | None:
+    """The last screen line that looks like a usage-limit notice, else None.
+
+    Reads only the bottom of the pane and returns at most one short line, so
+    an answer on screen is not copied into results.
+    """
+    try:
+        text = agent_read_text(herdr, pane, source="recent", lines=ASK_USAGE_LIMIT_READ_LINES, env=env)
+    except Exception:  # noqa: BLE001 - a hint must never fail the ask
+        return None
+    for line in reversed(text.splitlines()):
+        clean = line.strip(" \t⎿●■│>❯")
+        if clean and any(p.search(clean) for p in ASK_USAGE_LIMIT_PATTERNS):
+            return _truncate_chars(clean, ASK_USAGE_LIMIT_HINT_CHARS)
+    return None
+
+
 class TurnAskNotSent(Exception):
     """送信処理を起動できず、送っていないと確かめられる。"""
 
@@ -13010,6 +13045,7 @@ def emit_turn_ask_result(
     out: Path | str,
     nonce: str | None = None,
     reason: str | None = None,
+    hint: str | None = None,
 ) -> None:
     """標準出力の最後の1行に、機械が読む JSON を出す。"""
     payload: dict[str, Any] = {
@@ -13021,6 +13057,8 @@ def emit_turn_ask_result(
         payload["nonce"] = nonce
     if reason:
         payload["reason"] = reason
+    if hint:
+        payload["usage_limit_hint"] = hint
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
@@ -13132,10 +13170,20 @@ def run_turn_ask(*, herdr: str, opts: dict[str, Any]) -> int:
     prompt_called = [False]
 
     def finish(code: int, reason: str, nonce: str | None = None, resolved: str | None = None) -> int:
+        hint = None
+        if code == ASK_EXIT_INCOMPLETE and resolved:
+            hint = turn_ask_usage_limit_hint(herdr, resolved)
         if code != ASK_EXIT_OK:
             print(f"turn-ask: {reason}", file=sys.stderr)
+            if hint:
+                print(f"turn-ask: 画面に使用量の上限らしき表示があります（補助の手がかり）: {hint}", file=sys.stderr)
         emit_turn_ask_result(
-            code, pane=resolved or pane, out=out, nonce=nonce, reason=None if code == ASK_EXIT_OK else reason
+            code,
+            pane=resolved or pane,
+            out=out,
+            nonce=nonce,
+            reason=None if code == ASK_EXIT_OK else reason,
+            hint=hint,
         )
         return code
 
@@ -13328,6 +13376,10 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
                 prompt_called=called,
             )
             reason = None if code == ASK_EXIT_OK else body
+            if code == ASK_EXIT_INCOMPLETE:
+                hint = turn_ask_usage_limit_hint(herdr, target["pane_id"])
+                if hint:
+                    return index, {"code": code, "reason": reason, "nonce": nonce, "pane": pane, "hint": hint}
         except Exception as exc:  # noqa: BLE001 - one target must not stop the others
             code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
             reason, nonce, pane = f"turn-ask failed: {_turn_ask_error_text(exc)}", None, target["pane_id"]
@@ -13345,6 +13397,8 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
             payload["nonce"] = item["nonce"]
         if item.get("reason"):
             payload["reason"] = item["reason"]
+        if item.get("hint"):
+            payload["usage_limit_hint"] = item["hint"]
         item["payload"] = payload
         emit(payload)
 

@@ -7800,6 +7800,8 @@ class TurnForumTests(unittest.TestCase):
 class TurnAskTests(unittest.TestCase):
     """turn-ask: 単発の問いをファイルで受け取る。herdr はモックする。"""
 
+    screen = ""  # what agent_read_text returns (the usage-limit hint reads it)
+
     def _pane(self, status="idle", pane_id="w3F:p4", label="worker"):
         return {"pane_id": pane_id, "label": label, "agent_status": status}
 
@@ -7889,6 +7891,7 @@ class TurnAskTests(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
                 mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                mock.patch.object(turns, "agent_read_text", side_effect=lambda *a, **k: self.screen), \
                 mock.patch.object(turns.time, "sleep"), \
                 mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 0), \
                 mock.patch.object(turns, "ASK_SETTLE_WAIT_MS", settle_ms), \
@@ -8147,6 +8150,40 @@ class TurnAskTests(unittest.TestCase):
         self.assertEqual(ctx.exception.returncode, 1)
         self.assertEqual(turns.herdr_command_error_code(ctx.exception), "agent_not_idle")
         self.assertIsNone(turns.herdr_command_error_code(RuntimeError('{"error":{"code":"agent_not_idle"}}')))
+
+    def test_usage_limit_hint_on_incomplete_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            self.screen = "前の回答の本文\n  ⎿  You've hit your 5-hour limit · resets 4:10pm (Asia/Tokyo)\n❯ "
+            code, payload, _calls, err = self._run_ask(self._argv(out), [self._pane("idle")])
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["usage_limit_hint"], "You've hit your 5-hour limit · resets 4:10pm (Asia/Tokyo)")
+            self.assertIn("使用量の上限らしき表示", err)
+            self.assertNotIn("前の回答の本文", json.dumps(payload, ensure_ascii=False))
+
+            def on_prompt(_pane, text, _n):
+                out.write_text(f"{self._nonce_from(text)}\n本文\nANSWER_END\n", encoding="utf-8")
+
+            code, payload, _calls, _err = self._run_ask(self._argv(out), [self._pane("idle")], on_prompt=on_prompt)
+            self.assertEqual(code, 0)
+            self.assertNotIn("usage_limit_hint", payload)
+
+    def test_usage_limit_patterns(self) -> None:
+        seen = [
+            "You've hit your 5-hour limit · resets 4:10pm (Asia/Tokyo) · out of usage credits",
+            "● Usage limit reached · set to continue automatically at 4:10pm",
+            "■ You've hit your usage limit. Upgrade to Pro or try again in 2 days.",
+        ]
+        for line in seen:
+            with self.subTest(line=line):
+                with mock.patch.object(turns, "agent_read_text", return_value=f"x\n{line}\n"):
+                    self.assertIsNotNone(turns.turn_ask_usage_limit_hint("h", "p"))
+        for line in ("limit を超えない範囲で", "the rate limiter config", "答え: 5"):
+            with self.subTest(line=line):
+                with mock.patch.object(turns, "agent_read_text", return_value=line):
+                    self.assertIsNone(turns.turn_ask_usage_limit_hint("h", "p"))
+        with mock.patch.object(turns, "agent_read_text", side_effect=RuntimeError("no server")):
+            self.assertIsNone(turns.turn_ask_usage_limit_hint("h", "p"))
 
     def test_first_line_must_equal_nonce(self) -> None:
         # 1行目に nonce を含むだけでは受理しない（parse_team_reply とは違う）
@@ -8525,6 +8562,8 @@ class TurnAskTests(unittest.TestCase):
 class TurnAskManyTests(unittest.TestCase):
     """turn-ask-many: 複数のペインへ同時に問う。herdr はモックする。"""
 
+    screen = ""
+
     PANES = [
         {"pane_id": "w1:p1", "label": "alpha", "agent_status": "idle"},
         {"pane_id": "w1:p2", "label": "beta", "agent_status": "idle"},
@@ -8558,6 +8597,7 @@ class TurnAskManyTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
                 mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                mock.patch.object(turns, "agent_read_text", side_effect=lambda *a, **k: self.screen), \
                 mock.patch.object(turns.time, "sleep"), \
                 mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 0), \
                 mock.patch.object(turns, "ASK_SETTLE_WAIT_MS", 0), \
