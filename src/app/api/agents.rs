@@ -455,6 +455,28 @@ impl App {
         id: String,
         params: AgentSendKeysParams,
     ) -> String {
+        let input_target = params.target.clone();
+        let key_count = params.keys.len();
+        let pane_id = self
+            .resolve_agent_target(&params.target)
+            .ok()
+            .and_then(|resolved| self.public_pane_id(resolved.ws_idx, resolved.pane_id));
+        let response = self.agent_send_keys_inner(id.clone(), params);
+        let code = error_code_of(&response);
+        crate::logging::api_input_target(&crate::logging::InputRoute {
+            request_id: &id,
+            method: "agent.send_keys",
+            input_target: &input_target,
+            pane_id: pane_id.as_deref(),
+            text_chars: 0,
+            key_count,
+            stage: if code.is_some() { "rejected" } else { "sent" },
+            error_code: code.as_deref(),
+        });
+        response
+    }
+
+    fn agent_send_keys_inner(&mut self, id: String, params: AgentSendKeysParams) -> String {
         let resolved = match self.resolve_agent_target(&params.target) {
             Ok(resolved) => resolved,
             Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
@@ -901,7 +923,12 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, run);
+        tracing::subscriber::with_default(subscriber, || {
+            // Another test thread may have hit the shared callsite with no
+            // subscriber and cached "never"; recompute with this one set.
+            tracing::callsite::rebuild_interest_cache();
+            run();
+        });
         let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         logs.lines()
             .filter(|line| line.contains("api.input"))
@@ -1123,6 +1150,55 @@ mod tests {
         assert!(matches!(success.result, ResponseResult::Ok {}));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[A\r"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_send_keys_logs_target_and_key_count_without_keys() {
+        let (mut app, _rx) = app_with_agent_in_state(AgentState::Idle);
+        let lines = input_log_lines(|| {
+            app.handle_agent_send_keys(
+                "req-keys".into(),
+                AgentSendKeysParams {
+                    target: "reviewer".into(),
+                    keys: vec!["up".into(), "enter".into()],
+                },
+            );
+            app.handle_agent_send_keys(
+                "req-bad".into(),
+                AgentSendKeysParams {
+                    target: "reviewer".into(),
+                    keys: vec!["secret-key-name".into()],
+                },
+            );
+            app.handle_agent_send_keys(
+                "req-missing".into(),
+                AgentSendKeysParams {
+                    target: "nobody".into(),
+                    keys: vec!["enter".into()],
+                },
+            );
+        });
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("method=\"agent.send_keys\""),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("outcome=\"sent\""), "{}", lines[0]);
+        assert!(lines[0].contains("key_count=2"), "{}", lines[0]);
+        assert!(lines[0].contains("pane_id=\"w"), "{}", lines[0]);
+        assert!(lines[1].contains("outcome=\"rejected\""), "{}", lines[1]);
+        assert!(
+            lines[1].contains("error_code=\"invalid_key\""),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].contains("outcome=\"rejected\""), "{}", lines[2]);
+        assert!(lines[2].contains("input_target=\"nobody\""), "{}", lines[2]);
+        assert!(
+            lines.iter().all(|line| !line.contains("secret-key-name")),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]
