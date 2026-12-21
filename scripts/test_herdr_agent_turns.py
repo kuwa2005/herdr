@@ -8595,7 +8595,14 @@ class TurnAskManyTests(unittest.TestCase):
                 ["--to", "w1:p1=a.md", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"],  # relative
                 ["--to", f"w1:p1={tmp}/a.md", "--to", f"w1:p2={tmp}/b.md"],  # no question
                 ["--to", "w1:p1", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"],  # no out
+                ["--to", f"w1:p1={tmp}/a=b.md", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"],  # "=" in path
+                ["--to", f"w1:p1={tmp}/a.md=q.md", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"],  # relative q
+                ["--to", f"w1:p1={tmp}/q.md", "--to", f"w1:p2={tmp}/b.md", "--prompt-file", f"{tmp}/q.md"],
+                ["--to", f"w1:p1={tmp}/a.md", "--to", f"w1:p2={tmp}/q.md={tmp}/q.md", "--prompt", "q"],
+                [arg for i in range(9) for arg in ("--to", f"w1:p{i}={tmp}/o{i}.md")] + ["--prompt", "q"],
             ]
+            Path(tmp, "q.md").write_text("問い", encoding="utf-8")
+            Path("q.md").exists() and self.skipTest("q.md in cwd")
             for extra in cases:
                 with self.subTest(extra=extra):
                     code, lines, prompts, _err = self._run(["turn-ask-many", *extra])
@@ -8617,3 +8624,59 @@ class TurnAskManyTests(unittest.TestCase):
             texts = {p[2]: p[3] for p in prompts}
             self.assertTrue(texts["w1:p1"].startswith("共通の問い"))
             self.assertTrue(texts["w1:p2"].startswith("ベータだけの問い"))
+
+    def test_exit_code_takes_the_result_that_needs_most_attention(self) -> None:
+        cases = {
+            # (p1 error, p2 error) → expected exit code
+            ("incomplete", None): 1,
+            ("not_idle", "boom"): 3,
+            ("incomplete", "not_idle"): 1,
+        }
+        not_idle = turns.HerdrCommandError(
+            "x", returncode=1, stdout="", stderr=json.dumps({"error": {"code": "agent_not_idle", "message": "m"}})
+        )
+        for (first, second), expected in cases.items():
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as tmp:
+                outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md"}
+                behaviour = {"w1:p1": first, "w1:p2": second}
+
+                def answer(pane, text):
+                    if "照合用の値だけにします: " in text:
+                        nonce = text.split("照合用の値だけにします: ", 1)[1].splitlines()[0]
+                    else:  # the reminder
+                        nonce = text.split("1行目を ", 1)[1].split("、", 1)[0]
+                    end = "" if behaviour[pane] == "incomplete" else "ANSWER_END\n"
+                    outs[pane].write_text(f"{nonce}\n回答\n{end}", encoding="utf-8")
+
+                def error(pane):
+                    return {"not_idle": not_idle, "boom": RuntimeError("boom")}.get(behaviour[pane])
+
+                code, lines, _prompts, _err = self._run(
+                    ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                     "--prompt", "q", "--timeout-min", "0.05"],
+                    answer=answer,
+                    prompt_error=error,
+                )
+                self.assertEqual(code, expected)
+                for line in lines[:-1]:
+                    self.assertIn("target", line)
+                self.assertIn("targets", lines[-1])
+
+    def test_ambiguous_label_is_not_sent_and_others_go_on(self) -> None:
+        panes = self.PANES + [{"pane_id": "w1:p3", "label": "beta", "agent_status": "idle"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md"}
+            code, lines, prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"beta={tmp}/b.md",
+                 "--prompt", "q", "--timeout-min", "0.05"],
+                answer=self._writer(outs),
+                panes=panes,
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual([t["result"] for t in lines[-1]["targets"]], ["accepted", "not_sent"])
+            self.assertEqual([p[2] for p in prompts], ["w1:p1"])
+
+    def test_help_returns_zero(self) -> None:
+        code, _lines, prompts, _err = self._run(["turn-ask-many", "-h"])
+        self.assertEqual(code, 0)
+        self.assertEqual(prompts, [])

@@ -13108,10 +13108,15 @@ def _ask_many_targets(opts: dict[str, Any]) -> list[dict[str, Any]]:
             raise RuntimeError(f"--to は 宛先=回答ファイル[=問いのファイル] の形（{value!r}）")
         out = Path(parts[1].strip())
         if not out.is_absolute():
-            raise RuntimeError(f"回答ファイルは絶対パスで書く（{value!r}）")
+            raise RuntimeError(f"回答ファイルは絶対パスで書く（{value!r}。パスに = は使えない）")
+        question_file: Path | None = None
         if len(parts) == 3 and parts[2].strip():
+            question_file = Path(parts[2].strip())
+            if not question_file.is_absolute():
+                # Also catches an "=" inside the answer path (a=b → two parts).
+                raise RuntimeError(f"問いのファイルは絶対パスで書く（{value!r}。パスに = は使えない）")
             try:
-                question = Path(parts[2].strip()).read_text(encoding="utf-8")
+                question = question_file.read_text(encoding="utf-8")
             except OSError as err:
                 raise RuntimeError(f"問いのファイルを読めない（{value!r}）: {err}") from err
         elif common is not None:
@@ -13120,10 +13125,23 @@ def _ask_many_targets(opts: dict[str, Any]) -> list[dict[str, Any]]:
             raise RuntimeError(f"問いが無い（{value!r}。--prompt / --prompt-file か、宛先ごとのファイル）")
         if not question.strip():
             raise RuntimeError(f"問いが空（{value!r}）")
-        targets.append({"pane": parts[0].strip(), "out": out.resolve(), "question": question})
+        targets.append(
+            {
+                "pane": parts[0].strip(),
+                "out": out.resolve(),
+                "question": question,
+                "question_file": question_file.resolve() if question_file else None,
+            }
+        )
     outs = [t["out"] for t in targets]
     if len(set(outs)) != len(outs):
         raise RuntimeError("同じ回答ファイルが2つの宛先に指定されている")
+    inputs = {t["question_file"] for t in targets if t["question_file"] is not None}
+    if opts.get("prompt_file") is not None:
+        inputs.add(Path(opts["prompt_file"]).resolve())
+    clash = sorted(str(o) for o in outs if o in inputs)
+    if clash:
+        raise RuntimeError(f"回答ファイルが問いのファイルと同じ（{', '.join(clash)}）")
     return targets
 
 
@@ -13190,7 +13208,7 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
             reason = None if code == ASK_EXIT_OK else body
         except Exception as exc:  # noqa: BLE001 - one target must not stop the others
             code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
-            reason, nonce, pane = f"turn-ask failed: {type(exc).__name__}", None, target["pane_id"]
+            reason, nonce, pane = f"turn-ask failed: {_turn_ask_error_text(exc)}", None, target["pane_id"]
         return index, {"code": code, "reason": reason, "nonce": nonce, "pane": pane}
 
     def record(index: int, item: dict[str, Any]) -> None:
