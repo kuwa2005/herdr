@@ -5555,7 +5555,9 @@ class PromptNotSent(RuntimeError):
     """herdr refused before typing and the caller does not allow a fallback."""
 
 
-PROMPT_REFUSED_BUSY_CODES = {"agent_not_idle", "agent_blocked"}
+# agent_user_drafting: the user has unsent typed input in that pane.
+# agent_settling: queued input was just typed there; its turn has not settled.
+PROMPT_REFUSED_BUSY_CODES = {"agent_not_idle", "agent_blocked", "agent_user_drafting", "agent_settling"}
 _REQUIRE_IDLE_FALLBACK_WARNED = threading.Event()
 
 
@@ -5615,6 +5617,11 @@ def wait_target_not_busy(
                 "(sending now would interrupt another turn or a permission dialog)"
             )
         time.sleep(poll_seconds)
+
+
+# Longest single server-side wait while a prompted agent is working (see
+# prompt_and_wait). Also how late a stop request can be noticed in that phase.
+POST_PROMPT_EVENT_CHUNK_S = 2.0
 
 
 def prompt_and_wait(
@@ -5736,6 +5743,13 @@ def prompt_and_wait(
     saw_work = False
     idle_ticks = 0
     was_blocked = False
+    # Between status reads, wait on the server's status events (herdr agent
+    # wait) instead of a fixed sleep, so the end of the turn is noticed at once.
+    # Ticks that count time (the idle grace, the blocked auto-yes retry) stay
+    # one poll long; a working turn waits up to POST_PROMPT_EVENT_CHUNK_S per
+    # read, which also bounds how late a stop request is noticed. An older herdr
+    # falls back to the fixed poll.
+    waiter = _StatusWaiter(herdr, target, poll_seconds=poll_seconds, env=env)
     while time.monotonic() < deadline:
         if stop.is_set():
             raise HubStopRequested(f"stop requested while waiting for {target}")
@@ -5763,7 +5777,11 @@ def prompt_and_wait(
                 with _AGENT_SUBMIT_LOCK:
                     prepare_agent(herdr, target, env=env)
                 return
-        time.sleep(poll_seconds)
+        left = deadline - time.monotonic()
+        if status == "working" or (status == "blocked" and not auto_yes):
+            waiter.wait_change(status, min(left, max(poll_seconds, POST_PROMPT_EVENT_CHUNK_S)))
+        else:
+            waiter.wait_change(status, min(left, poll_seconds))
     raise TimeoutError(
         f"timed out waiting for {target} after prompt "
         f"(saw_work={saw_work}, timeout_ms={timeout_ms})"
@@ -12224,6 +12242,33 @@ def install_forum_stop_handler() -> Any:
         return None
 
 
+def forum_ledger(
+    herdr: str, result: dict[str, Any], *, env: dict[str, str | None] | None = None
+) -> dict[str, Any]:
+    """turn-forum の --ledger-out の中身（result.json から。投稿番号と識別子だけ）。"""
+    agents = pane_agent_names(herdr, env=env)
+    roles = [
+        {"role": m.get("name"), "pane": m.get("pane"), "agent": agents.get(str(m.get("pane")))}
+        for m in result.get("members") or []
+    ]
+    incidents: list[dict[str, str]] = []
+    unseen = sorted({int(u["seq"]) for u in result.get("unseen_rebuttals") or [] if "seq" in u})
+    if unseen:
+        incidents.append(
+            {"tag": "undelivered-rebuttal", "note": f"{len(unseen)} 件（{' '.join(f'#{n}' for n in unseen)}）"}
+        )
+    rejected = [
+        f"{r.get('member')}/{r.get('wake')}/block={r.get('block')}/{r.get('code')}"
+        for r in result.get("rejections") or []
+    ] + [
+        f"{h.get('member')}/{h.get('wake')}/block={h.get('block')}/secret"
+        for h in result.get("secret_rejections") or []
+    ]
+    if rejected:
+        incidents.append({"tag": "rejected-post", "note": f"{len(rejected)} 件（{', '.join(rejected)}）"})
+    return ledger_payload("forum", roles, incidents)
+
+
 def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     """``turn-forum [start|stop] ...`` → options (None when not turn-forum)."""
     if not argv or argv[0] not in {"turn-forum", "/turn-forum"}:
@@ -12262,6 +12307,11 @@ def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--foreground", action="store_true", help="run here instead of as a daemon")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--ledger-out",
+        type=Path,
+        help="終わったときに議論の台帳向けの JSON（herdr-turns/ledger）を書く絶対パス",
+    )
     try:
         ns = parser.parse_args(rest)
     except SystemExit as exc:
@@ -12393,6 +12443,7 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
         return fail("HERDR_PANE_ID is not set (run from the moderator's herdr pane)")
     try:
         members, topic = _forum_options(opts)
+        ledger_out = ledger_out_path(opts.get("ledger_out"))
         resolve_forum_members(herdr, members, moderator, env=env)
         check_forum_panes_free([(m.pane, m.label) for m in members] + [(moderator, "moderator")])
     except (RuntimeError, ValueError) as err:
@@ -12445,6 +12496,8 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
             f"--idle-wait-min={opts['idle_wait_min']}",
             f"--timeout-min={opts['timeout_min']}",
         ]
+        if ledger_out is not None:
+            child.append(f"--ledger-out={ledger_out}")
         with open(log_path, "a", encoding="utf-8") as log_f:
             proc = subprocess.Popen(
                 child,
@@ -12515,6 +12568,8 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
         finally:
             restore_hub_stop_handler(previous)
             _unregister_runner("forums", panes)
+        if ledger_out is not None:
+            write_ledger_out(ledger_out, forum_ledger(herdr, run.result_json(), env=env), prog="turn-forum")
     finally:
         run_lock.__exit__(None, None, None)
     notify_herdr(
@@ -12744,6 +12799,8 @@ ASK_EXIT_DELIVERY_UNKNOWN = 3
 # herdr refused before typing anything (agent prompt --require-idle).
 ASK_REFUSED_BEFORE_INPUT = {
     "agent_not_idle": "相手が idle / done でない",
+    "agent_user_drafting": "利用者がそのペインで打ちかけ（Enter を押すまで送らない）",
+    "agent_settling": "キューから入れた直前の連絡のターンが終わっていない",
     "agent_blocked": "相手が確認待ち（blocked）",
     "capability_unavailable": "稼働中の herdr サーバーが --require-idle に対応していない（新しい herdr でサーバーを起動し直す。それまでは旧環境の手順で問う）",
     # The server resolves the target before writing anything (agents.rs).
@@ -12806,14 +12863,14 @@ class TurnAskHelp(Exception):
 
 
 def extract_turn_ask_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-ask --pane ID --out PATH (--prompt TEXT | --prompt-file FILE)``。
+    """``turn-ask --pane ID --out PATH (--prompt TEXT | --prompt-file FILE)``（``--to`` は ``--pane`` の別名）。
 
     turn-ask でなければ None。引数が不正なら RuntimeError。
     """
     if not argv or argv[0] not in {"turn-ask", "/turn-ask"}:
         return None
     parser = argparse.ArgumentParser(prog="herdr-turns turn-ask", allow_abbrev=False)
-    parser.add_argument("--pane", required=True, help="pane_id またはラベル")
+    parser.add_argument("--pane", "--to", dest="pane", required=True, help="pane_id またはラベル（--to は別名）")
     parser.add_argument("--out", required=True, type=Path, help="回答ファイルの絶対パス")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--prompt", help="問いの本文")
@@ -12917,6 +12974,97 @@ ASK_EVENT_WAIT_CHUNK_S = 30.0
 ASK_EVENT_WAIT_GRACE_S = 15.0
 
 
+AGENT_STATUSES = ("idle", "working", "blocked", "done", "unknown")
+
+
+def wait_agent_status_event(
+    herdr: str,
+    target: str | None,
+    until: Iterable[str],
+    max_s: float,
+    *,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    env: dict[str, str | None] | None = None,
+) -> bool:
+    """Block until *target* reaches one of *until*, or at most *max_s*.
+
+    Uses ``herdr agent wait`` (the server wakes it on the status event) instead
+    of a fixed sleep, so a status change is noticed as soon as it happens. It
+    returns at once when the target already matches. Only a hint for the
+    caller's loop: the caller re-reads the status either way. One wait is
+    capped at ``ASK_EVENT_WAIT_CHUNK_S``.
+
+    Returns False when the server-side wait could not be used (no target, an
+    older herdr, a closed pane, a hung client); it then sleeps the rest of
+    *poll_seconds*, so a failing wait never spins, and the caller should go
+    back to fixed polling. A server timeout is a normal end (True).
+    """
+    if max_s <= 0:
+        return True
+    if not target:
+        time.sleep(min(poll_seconds, max_s))
+        return False
+    timeout_ms = max(1, int(min(max_s, ASK_EVENT_WAIT_CHUNK_S) * 1000))
+    args = ["agent", "wait", target]
+    for status in until:
+        args += ["--until", status]
+    args += ["--timeout", str(timeout_ms)]
+    started = time.monotonic()
+    try:
+        herdr_run(
+            herdr,
+            args,
+            env=env,
+            allow_empty=True,
+            timeout_s=timeout_ms / 1000 + ASK_EVENT_WAIT_GRACE_S,
+        )
+        return True
+    except HerdrCommandError as exc:
+        if herdr_command_error_code(exc) == "timeout":
+            return True
+    except (RuntimeError, OSError):
+        pass
+    # A client timeout already spent its time; a quick failure must not busy-loop.
+    left = poll_seconds - (time.monotonic() - started)
+    if left > 0:
+        time.sleep(min(left, max_s))
+    return False
+
+
+class _StatusWaiter:
+    """Sleep between status reads: a server-side event wait while it works,
+    the old fixed *poll_seconds* sleep after the first failure (older herdr)."""
+
+    def __init__(
+        self,
+        herdr: str,
+        target: str | None,
+        *,
+        poll_seconds: float,
+        env: dict[str, str | None] | None = None,
+    ) -> None:
+        self.herdr = herdr
+        self.target = target
+        self.poll_seconds = poll_seconds
+        self.env = env
+        self.events = True
+
+    def wait(self, until: Iterable[str], max_s: float) -> None:
+        if max_s <= 0:
+            return
+        if not self.events or not self.target:
+            time.sleep(min(self.poll_seconds, max_s))
+            return
+        if not wait_agent_status_event(
+            self.herdr, self.target, until, max_s, poll_seconds=self.poll_seconds, env=self.env
+        ):
+            self.events = False
+
+    def wait_change(self, current: str | None, max_s: float) -> None:
+        """Wait until the status is no longer *current* (any other status)."""
+        self.wait([s for s in AGENT_STATUSES if s != current], max_s)
+
+
 def wait_agent_settle_event(
     herdr: str,
     pane_id: str | None,
@@ -12927,38 +13075,11 @@ def wait_agent_settle_event(
 ) -> None:
     """Block until *pane_id* leaves working/blocked, or at most *max_s*.
 
-    Uses ``herdr agent wait`` (the server wakes it on the status event) instead
-    of a fixed sleep, so a busy pane is noticed as soon as it settles. Only a
-    hint for the caller's loop: the caller re-reads the status either way. When
-    the wait cannot be used (no pane id, an older herdr, a closed pane) it falls
-    back to the old fixed sleep, so a failing wait never spins.
+    See ``wait_agent_status_event``; falls back to the old fixed sleep.
     """
-    if max_s <= 0:
-        return
-    if not pane_id:
-        time.sleep(min(poll_seconds, max_s))
-        return
-    timeout_ms = max(1, int(min(max_s, ASK_EVENT_WAIT_CHUNK_S) * 1000))
-    started = time.monotonic()
-    try:
-        herdr_run(
-            herdr,
-            [
-                "agent", "wait", pane_id,
-                "--until", "idle", "--until", "done", "--until", "unknown",
-                "--timeout", str(timeout_ms),
-            ],
-            env=env,
-            allow_empty=True,
-            timeout_s=timeout_ms / 1000 + ASK_EVENT_WAIT_GRACE_S,
-        )
-        return
-    except (RuntimeError, OSError):
-        pass
-    # A timeout already spent its time; a quick failure must not busy-loop.
-    left = poll_seconds - (time.monotonic() - started)
-    if left > 0:
-        time.sleep(min(left, max_s))
+    wait_agent_status_event(
+        herdr, pane_id, ("idle", "done", "unknown"), max_s, poll_seconds=poll_seconds, env=env
+    )
 
 
 def wait_turn_ask_sendable(
@@ -12968,18 +13089,28 @@ def wait_turn_ask_sendable(
     *,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
+    wait_blocked: bool = True,
 ) -> tuple[str, str | None]:
     """idle / done になるまで待つ。unknown・欠落・取得失敗は待たずに返す。
 
     待つ間はサーバーの状態イベント（``herdr agent wait``）で起こしてもらう。
+    ``wait_blocked=False`` なら blocked でも待たずに返す（working の間は待ち、
+    blocked になったら起きて返す）。
     """
     deadline = time.monotonic() + timeout_s
+    busy = ASK_BUSY if wait_blocked else {"working"}
     status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
-    while status in ASK_BUSY:
+    while status in busy:
         left = deadline - time.monotonic()
         if left <= 0:
             break
-        wait_agent_settle_event(herdr, pane_id, left, poll_seconds=poll_seconds, env=env)
+        if wait_blocked:
+            wait_agent_settle_event(herdr, pane_id, left, poll_seconds=poll_seconds, env=env)
+        else:
+            wait_agent_status_event(
+                herdr, pane_id, ("idle", "done", "blocked", "unknown"), left,
+                poll_seconds=poll_seconds, env=env,
+            )
         status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
     return status, pane_id
 
@@ -13056,21 +13187,27 @@ def send_turn_ask_prompt(
             raise TurnAskNotSent(f"herdr が入力の前に断った（送っていない）: {refused}") from exc
         raise TurnAskDeliveryUnknown(f"prompt が失敗した: {_turn_ask_error_text(exc)}") from exc
 
+    # Between status reads, wait on the server's status events (herdr agent
+    # wait) instead of a fixed sleep; an older herdr falls back to polling.
+    waiter = _StatusWaiter(herdr, None, poll_seconds=poll_seconds, env=env)
+
     def _status() -> str:
-        status, _pane_id = turn_ask_pane_status(herdr, pane, env=env)
+        status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
+        if pane_id:
+            waiter.target = pane_id
         return status
 
     working_deadline = time.monotonic() + (ASK_WORKING_WAIT_MS / 1000.0)
     while time.monotonic() < working_deadline:
         if _status() == "working":
             break
-        time.sleep(poll_seconds)
+        waiter.wait(("working",), working_deadline - time.monotonic())
 
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while time.monotonic() < deadline:
         if _status() in ASK_SETTLED:
             break
-        time.sleep(poll_seconds)
+        waiter.wait(sorted(ASK_SETTLED), deadline - time.monotonic())
 
     if out is None or nonce is None:
         return
@@ -13081,7 +13218,7 @@ def send_turn_ask_prompt(
     while time.monotonic() < settle_deadline:
         if _status() in ASK_SETTLED:
             return
-        time.sleep(poll_seconds)
+        waiter.wait(sorted(ASK_SETTLED), settle_deadline - time.monotonic())
 
 
 def _turn_ask_unfinished(herdr: str, pane: str, body: str, when: str, env=None) -> str:
@@ -13281,16 +13418,24 @@ NOTIFY_RESULT_NAMES = {
     ASK_EXIT_NOT_SENT: "not_sent",
     ASK_EXIT_DELIVERY_UNKNOWN: "delivery_unknown",
 }
+# Queued in the server's agent input queue (exit code 0, result "queued").
+NOTIFY_EXIT_QUEUED = 100
 # Refusals that only mean "someone else got there first": wait again.
-NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked"}
+NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked", "agent_user_drafting", "agent_settling"}
+# Reason prefix when --skip-blocked gave up on a blocked pane (not sent).
+NOTIFY_SKIPPED_BLOCKED = "agent_blocked"
 
 
 def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N]``。"""
+    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N] [--skip-blocked]
+    [--via auto|queue|prompt] [--wait-delivered]``。
+
+    ``--to`` は ``--pane`` の別名。
+    """
     if not argv or argv[0] not in {"turn-notify", "/turn-notify"}:
         return None
     parser = argparse.ArgumentParser(prog="herdr-turns turn-notify", allow_abbrev=False)
-    parser.add_argument("--pane", required=True, help="pane_id またはラベル")
+    parser.add_argument("--pane", "--to", dest="pane", required=True, help="pane_id またはラベル（--to は別名）")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--text", help="送る本文")
     src.add_argument("--text-file", type=Path, help="送る本文のファイル")
@@ -13299,6 +13444,23 @@ def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
         type=float,
         default=NOTIFY_DEFAULT_WAIT_MIN,
         help="相手が idle / done になるのを待つ上限（分）",
+    )
+    parser.add_argument(
+        "--skip-blocked",
+        action="store_true",
+        help="相手が blocked（確認待ち）なら待たずに送らない（not_sent、reason agent_blocked）",
+    )
+    parser.add_argument(
+        "--via",
+        choices=("auto", "queue", "prompt"),
+        default="auto",
+        help="auto: サーバーが受信キュー（agent_input_queue）に対応していれば預けてすぐ戻る。"
+        "queue: 必ずキュー。prompt: 従来どおり手すきまで待って送る",
+    )
+    parser.add_argument(
+        "--wait-delivered",
+        action="store_true",
+        help="キューに預けたあと、届く（delivered）まで --wait-min の間待つ",
     )
     parser.add_argument("--herdr", help=argparse.SUPPRESS)
 
@@ -13317,12 +13479,23 @@ def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
     return vars(ns)
 
 
-def emit_turn_notify_result(code: int, *, pane: str, reason: str | None = None, waited_s: float | None = None) -> None:
-    payload: dict[str, Any] = {"result": NOTIFY_RESULT_NAMES.get(code, "delivery_unknown"), "pane": pane}
+def emit_turn_notify_result(
+    code: int,
+    *,
+    pane: str,
+    reason: str | None = None,
+    waited_s: float | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    name = "queued" if code == NOTIFY_EXIT_QUEUED else NOTIFY_RESULT_NAMES.get(code, "delivery_unknown")
+    payload: dict[str, Any] = {"result": name, "pane": pane}
     if waited_s is not None:
         payload["waited_s"] = round(waited_s, 1)
     if reason:
         payload["reason"] = reason
+    for key, value in (extra or {}).items():
+        if value is not None:
+            payload[key] = value
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
@@ -13335,14 +13508,23 @@ def notify_turn_pane(
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
     prompt_called: list[bool] | None = None,
+    skip_blocked: bool = False,
 ) -> tuple[int, str | None, str]:
-    """(終了コード, 理由, 解決した pane)。送れたら理由は None。"""
+    """(終了コード, 理由, 解決した pane)。送れたら理由は None。
+
+    *skip_blocked* なら、相手が blocked（確認待ち）のときは待たずに送らない
+    （理由は ``agent_blocked`` で始まる）。
+    """
     deadline = time.monotonic() + wait_s
     target = pane
     while True:
         left = max(deadline - time.monotonic(), 0.0)
-        status, pane_id = wait_turn_ask_sendable(herdr, pane, left, poll_seconds=poll_seconds, env=env)
+        status, pane_id = wait_turn_ask_sendable(
+            herdr, pane, left, poll_seconds=poll_seconds, env=env, wait_blocked=not skip_blocked
+        )
         target = pane_id or pane
+        if skip_blocked and status == "blocked":
+            return ASK_EXIT_NOT_SENT, f"{NOTIFY_SKIPPED_BLOCKED}: {turn_ask_not_sendable_reason(pane, status)}", target
         if status not in ASK_SENDABLE or not pane_id:
             if status in ASK_SENDABLE and not pane_id:
                 status = ASK_STATUS_MISSING
@@ -13366,12 +13548,124 @@ def notify_turn_pane(
                 )
             if prompt_called is not None:
                 prompt_called[0] = False  # refused before typing: nothing was sent
-            if herdr_command_error_code(exc) in NOTIFY_RETRY_REFUSALS and time.monotonic() < deadline:
+            code = herdr_command_error_code(exc)
+            if skip_blocked and code == "agent_blocked":
+                return ASK_EXIT_NOT_SENT, f"{NOTIFY_SKIPPED_BLOCKED}: herdr が入力の前に断った（送っていない）: {refused}", target
+            if code in NOTIFY_RETRY_REFUSALS and time.monotonic() < deadline:
                 # Status raced: the pane got busy between the check and the send.
                 # Pause once so a lasting mismatch cannot turn into a prompt loop.
                 time.sleep(min(poll_seconds, max(deadline - time.monotonic(), 0.0)))
                 continue
             return ASK_EXIT_NOT_SENT, f"herdr が入力の前に断った（送っていない）: {refused}", target
+
+
+NOTIFY_QUEUE_POLL_S = 2.0
+NOTIFY_QUEUE_FINAL = {"delivered", "failed", "cancelled", "expired"}
+
+
+def herdr_server_supports_queue(herdr: str, *, env: dict[str, str | None] | None = None) -> bool:
+    """`herdr status --json` のサーバーが受信キュー（agent_input_queue）を持つか。"""
+    try:
+        payload = herdr_json(herdr, ["status", "--json"], env=env)
+    except (RuntimeError, OSError, ValueError):
+        return False
+    caps = ((payload.get("server") or {}).get("capabilities")) or {}
+    return bool(caps.get("agent_input_queue"))
+
+
+def notify_via_queue(
+    herdr: str,
+    pane: str,
+    text: str,
+    wait_s: float,
+    *,
+    wait_delivered: bool,
+    skip_blocked: bool,
+    env: dict[str, str | None] | None = None,
+    prompt_called: list[bool] | None = None,
+) -> tuple[int, str | None, str, dict[str, Any]]:
+    """受信キューに預ける。(終了コード, 理由, pane, 付記)。
+
+    預けただけなら result は ``queued``（終了コード 0）。*wait_delivered* なら
+    届くまで待ち、delivered → sent(0)、expired・cancelled → not_sent(2)、
+    failed → delivery_unknown(3)。時間切れはキューから取り消して not_sent(2)。
+    取り消せなかったとき（入力の途中 delivering など）は delivery_unknown(3)
+    で、その連絡は後から届くことがある。
+    """
+    extra: dict[str, Any] = {}
+    if skip_blocked:
+        try:
+            if agent_status(herdr, pane, env=env) == "blocked":
+                return ASK_EXIT_NOT_SENT, f"{NOTIFY_SKIPPED_BLOCKED}: {pane} is blocked", pane, extra
+        except RuntimeError:
+            pass
+    args = ["agent", "enqueue", pane, text]
+    if wait_s > 0:
+        args += ["--ttl", str(max(int(math.ceil(wait_s)), 1))]
+    if prompt_called is not None:
+        prompt_called[0] = True
+    try:
+        payload = herdr_json(herdr, args, env=env)
+    except FileNotFoundError as exc:
+        if prompt_called is not None:
+            prompt_called[0] = False
+        return ASK_EXIT_NOT_SENT, f"herdr を起動できない（預けていない）: {exc}", pane, extra
+    except RuntimeError as exc:
+        code = herdr_command_error_code(exc)
+        if code is not None:
+            # The server answered with an error: nothing was queued.
+            if prompt_called is not None:
+                prompt_called[0] = False
+            return ASK_EXIT_NOT_SENT, f"herdr がキューに入れなかった（預けていない）: {code}", pane, extra
+        return ASK_EXIT_DELIVERY_UNKNOWN, f"enqueue の結果が分からない（再送しない）: {_turn_ask_error_text(exc)}", pane, extra
+    item = (payload.get("result") or {}).get("item") or {}
+    queue_id = str(item.get("id") or "")
+    target = str(item.get("pane_id") or pane)
+    extra["queue_id"] = queue_id
+    state = str(item.get("state") or "queued")
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    while wait_delivered and state not in NOTIFY_QUEUE_FINAL and time.monotonic() < deadline:
+        time.sleep(min(NOTIFY_QUEUE_POLL_S, max(deadline - time.monotonic(), 0.0)))
+        try:
+            listed = herdr_json(herdr, ["agent", "queue", "--id", queue_id], env=env)
+        except RuntimeError:
+            continue
+        items = (listed.get("result") or {}).get("items") or []
+        if items:
+            state = str(items[0].get("state") or state)
+            extra["waiting_reason"] = items[0].get("waiting_reason")
+    extra["queue_state"] = state
+    if state == "delivered":
+        return ASK_EXIT_OK, None, target, extra
+    if not wait_delivered:
+        return NOTIFY_EXIT_QUEUED, None, target, extra
+    if state in {"expired", "cancelled"}:
+        return ASK_EXIT_NOT_SENT, f"キューで {state} になった（届いていない）", target, extra
+    if state == "failed":
+        return ASK_EXIT_DELIVERY_UNKNOWN, "キューからの入力が失敗した（再送しない）", target, extra
+    # Timed out while still queued: take it back so it cannot arrive later.
+    for _attempt in range(2):
+        try:
+            herdr_json(herdr, ["agent", "dequeue", queue_id], env=env)
+            extra["queue_state"] = "cancelled"
+            return ASK_EXIT_NOT_SENT, f"--wait-min の間に届かなかったので取り消した（{queue_id}）", target, extra
+        except RuntimeError:
+            pass
+        # It may be going out right now: report what the queue says.
+        try:
+            listed = herdr_json(herdr, ["agent", "queue", "--id", queue_id], env=env)
+            items = (listed.get("result") or {}).get("items") or []
+            state = str(items[0].get("state")) if items else "missing"
+        except RuntimeError:
+            state = "unknown"
+        if state != "queued":
+            break
+    extra["queue_state"] = state
+    if state == "delivered":
+        return ASK_EXIT_OK, None, target, extra
+    if state == "delivering":
+        return ASK_EXIT_DELIVERY_UNKNOWN, f"入力の途中だったので取り消せない（このあと届く見込み。再送しない: {queue_id}）", target, extra
+    return ASK_EXIT_DELIVERY_UNKNOWN, f"取り消せず、届いたかも分からない（キューの状態 {state}。後から届くことがある。再送しない: {queue_id}）", target, extra
 
 
 def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
@@ -13381,13 +13675,15 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
     started = time.monotonic()
     called = [False]
 
-    def finish(code: int, reason: str | None, resolved: str | None = None) -> int:
+    def finish(
+        code: int, reason: str | None, resolved: str | None = None, extra: dict[str, Any] | None = None
+    ) -> int:
         if reason:
             print(f"turn-notify: {reason}", file=sys.stderr)
         emit_turn_notify_result(
-            code, pane=resolved or pane, reason=reason, waited_s=time.monotonic() - started
+            code, pane=resolved or pane, reason=reason, waited_s=time.monotonic() - started, extra=extra
         )
-        return code
+        return ASK_EXIT_OK if code == NOTIFY_EXIT_QUEUED else code
 
     try:
         if not pane:
@@ -13403,8 +13699,28 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
             return finish(ASK_EXIT_NOT_SENT, f"cannot read --text-file: {err}")
         if not text.strip():
             return finish(ASK_EXIT_NOT_SENT, "text is empty")
+        # The CLI always sets --via (default auto). Direct callers without it keep the prompt path.
+        via = str(opts.get("via") or "prompt")
+        if via == "queue" or (via == "auto" and herdr_server_supports_queue(herdr)):
+            code, reason, resolved, extra = notify_via_queue(
+                herdr,
+                pane,
+                text.rstrip("\r\n"),
+                wait_min * 60,
+                wait_delivered=bool(opts.get("wait_delivered")),
+                skip_blocked=bool(opts.get("skip_blocked")),
+                prompt_called=called,
+            )
+            return finish(code, reason, resolved, extra)
+        if opts.get("wait_delivered"):
+            print("turn-notify: --wait-delivered はキューのときだけ効く（prompt では送れたら終わる）", file=sys.stderr)
         code, reason, resolved = notify_turn_pane(
-            herdr, pane, text.rstrip("\r\n"), wait_min * 60, prompt_called=called
+            herdr,
+            pane,
+            text.rstrip("\r\n"),
+            wait_min * 60,
+            prompt_called=called,
+            skip_blocked=bool(opts.get("skip_blocked")),
         )
         return finish(code, reason, resolved)
     except KeyboardInterrupt:
@@ -13417,6 +13733,68 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# --ledger-out: a small machine-readable record for a discussion ledger
+# (who took which role on which agent, and what went wrong as far as the
+# runner can tell). Never carries question, answer or post text.
+# ---------------------------------------------------------------------------
+
+LEDGER_FORMAT = "herdr-turns/ledger"
+LEDGER_VERSION = 1
+
+
+def ledger_out_path(raw: Any) -> Path | None:
+    """--ledger-out の値を絶対パスにする（無ければ None）。相対パスは RuntimeError。"""
+    if raw is None:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        raise RuntimeError(f"--ledger-out は絶対パスで書く（{raw}）")
+    return path.resolve()
+
+
+def pane_agent_names(herdr: str, *, env: dict[str, str | None] | None = None) -> dict[str, str | None]:
+    """pane_id → herdr pane list の agent 名（小文字）。読めなければ空。"""
+    try:
+        payload = herdr_json(herdr, ["pane", "list"], env=env)
+    except (RuntimeError, OSError):
+        return {}
+    result = payload.get("result")
+    panes = result.get("panes") if isinstance(result, dict) else None
+    if not isinstance(panes, list):
+        return {}
+    names: dict[str, str | None] = {}
+    for item in panes:
+        if not isinstance(item, dict) or not item.get("pane_id"):
+            continue
+        agent = item.get("agent")
+        names[str(item["pane_id"])] = agent.strip().lower() if isinstance(agent, str) and agent.strip() else None
+    return names
+
+
+def ledger_payload(kind: str, roles: list[dict[str, Any]], incidents: list[dict[str, str]]) -> dict[str, Any]:
+    return {
+        "format": LEDGER_FORMAT,
+        "version": LEDGER_VERSION,
+        "kind": kind,
+        "roles": roles,
+        "incidents": incidents,
+    }
+
+
+def write_ledger_out(path: Path, payload: dict[str, Any], *, prog: str) -> bool:
+    """一時ファイルに書いて置き換える。失敗は標準エラーに出して False。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError as err:
+        print(f"{prog}: --ledger-out に書き込めません: {err}", file=sys.stderr, flush=True)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # turn-ask-many: the same one-shot question rules, to several panes at once.
 # ---------------------------------------------------------------------------
 
@@ -13426,7 +13804,8 @@ ASK_MANY_EXIT_ORDER = (ASK_EXIT_DELIVERY_UNKNOWN, ASK_EXIT_INCOMPLETE, ASK_EXIT_
 
 
 def extract_turn_ask_many_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-ask-many --to PANE=OUT[=PROMPT_FILE] ... [--prompt TEXT | --prompt-file FILE]``。"""
+    """``turn-ask-many --to PANE=OUT[=PROMPT_FILE] ... [--prompt TEXT | --prompt-file FILE]
+    [--role-name PANE=NAME ...] [--ledger-out PATH]``。"""
     if not argv or argv[0] not in {"turn-ask-many", "/turn-ask-many"}:
         return None
     parser = argparse.ArgumentParser(prog="herdr-turns turn-ask-many", allow_abbrev=False)
@@ -13441,6 +13820,17 @@ def extract_turn_ask_many_argv(argv: list[str]) -> dict[str, Any] | None:
     src.add_argument("--prompt", help="全員への問いの本文")
     src.add_argument("--prompt-file", type=Path, help="全員への問いのファイル")
     parser.add_argument("--timeout-min", type=float, default=ASK_DEFAULT_TIMEOUT_MIN)
+    parser.add_argument(
+        "--role-name",
+        action="append",
+        default=[],
+        help="宛先=役名（--ledger-out の roles に書く名前。省略時は --to の順に p1, p2…）",
+    )
+    parser.add_argument(
+        "--ledger-out",
+        type=Path,
+        help="終わったときに議論の台帳向けの JSON（herdr-turns/ledger）を書く絶対パス",
+    )
     parser.add_argument("--herdr", help=argparse.SUPPRESS)
 
     def _error(message: str) -> None:
@@ -13515,6 +13905,42 @@ def _ask_many_targets(opts: dict[str, Any]) -> list[dict[str, Any]]:
     return targets
 
 
+def _ask_many_role_names(opts: dict[str, Any], targets: list[dict[str, Any]]) -> list[str]:
+    """--to の順に役名を返す。--role-name PANE=NAME が無い宛先は p1, p2…。"""
+    given: dict[str, str] = {}
+    for spec in opts.get("role_name") or []:
+        pane, sep, name = str(spec).partition("=")
+        pane, name = pane.strip(), name.strip()
+        if not sep or not pane or not name:
+            raise RuntimeError(f"--role-name は 宛先=役名 の形（{spec!r}）")
+        if pane not in {t["pane"] for t in targets}:
+            raise RuntimeError(f"--role-name の宛先 {pane} が --to に無い")
+        if pane in given:
+            raise RuntimeError(f"--role-name の宛先 {pane} が2回ある")
+        given[pane] = name
+    names = [given.get(t["pane"], f"p{i + 1}") for i, t in enumerate(targets)]
+    if len(set(names)) != len(names):
+        raise RuntimeError(f"役名が重なっている（{', '.join(names)}）")
+    return names
+
+
+def ask_many_ledger(
+    herdr: str, targets: list[dict[str, Any]], names: list[str], results: dict[int, dict[str, Any]]
+) -> dict[str, Any]:
+    """turn-ask-many の --ledger-out の中身。本文・回答・理由の文は入れない。"""
+    agents = pane_agent_names(herdr)
+    roles = []
+    for i, target in enumerate(targets):
+        pane = str(results.get(i, {}).get("pane") or target.get("pane_id") or target["pane"])
+        roles.append({"role": names[i], "pane": pane, "agent": agents.get(pane)})
+    incidents = []
+    for code, tag in ((ASK_EXIT_NOT_SENT, "send-busy"), (ASK_EXIT_DELIVERY_UNKNOWN, "delivery-unknown")):
+        hit = [names[i] for i in range(len(targets)) if results.get(i, {}).get("code") == code]
+        if hit:
+            incidents.append({"tag": tag, "note": f"{ASK_RESULT_NAMES[code]} {len(hit)} 件（{', '.join(hit)}）"})
+    return ledger_payload("ask-many", roles, incidents)
+
+
 def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float = DEFAULT_POLL_SECONDS) -> int:
     """Ask every target in parallel; one JSON line per target, then a summary line.
 
@@ -13540,8 +13966,16 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
         return refuse("--timeout-min must be positive")
     try:
         targets = _ask_many_targets(opts)
+        names = _ask_many_role_names(opts, targets)
+        ledger_out = ledger_out_path(opts.get("ledger_out"))
     except RuntimeError as err:
         return refuse(str(err))
+    if ledger_out is not None:
+        taken = {t["out"] for t in targets} | {t["question_file"] for t in targets if t["question_file"]}
+        if opts.get("prompt_file") is not None:
+            taken.add(Path(opts["prompt_file"]).resolve())
+        if ledger_out in taken:
+            return refuse(f"--ledger-out が回答ファイルか問いのファイルと同じ（{ledger_out}）")
 
     # Resolve every target first: two names for one pane must not both send.
     results: dict[int, dict[str, Any]] = {}
@@ -13613,6 +14047,8 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
                 record(index, item)
     codes = {item["code"] for item in results.values()}
     final = next(code for code in ASK_MANY_EXIT_ORDER if code in codes or code == ASK_EXIT_OK)
+    if ledger_out is not None:
+        write_ledger_out(ledger_out, ask_many_ledger(herdr, targets, names, results), prog="turn-ask-many")
     emit(
         {
             "result": ASK_RESULT_NAMES[final],

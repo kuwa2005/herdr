@@ -18,6 +18,32 @@ from unittest import mock
 
 from scripts import herdr_agent_turns as turns
 
+_REAL_HERDR_RUN = turns.herdr_run
+_NO_AGENT_WAIT = None
+
+
+def _herdr_run_without_agent_wait(herdr, args, *a, **k):
+    # Unit tests must not reach a real herdr server through the status-event
+    # waits (prompt_and_wait, send_turn_ask_prompt). A test that patches
+    # herdr_run itself replaces this guard; here "agent wait" fails like an
+    # older herdr, so the callers fall back to their fixed (mocked) sleep.
+    if list(args[:2]) == ["agent", "wait"]:
+        raise turns.HerdrCommandError(
+            "agent wait is not available in unit tests", returncode=2, stdout="", stderr=""
+        )
+    return _REAL_HERDR_RUN(herdr, args, *a, **k)
+
+
+def setUpModule() -> None:  # noqa: N802 - unittest hook
+    global _NO_AGENT_WAIT
+    _NO_AGENT_WAIT = mock.patch.object(turns, "herdr_run", side_effect=_herdr_run_without_agent_wait)
+    _NO_AGENT_WAIT.start()
+
+
+def tearDownModule() -> None:  # noqa: N802 - unittest hook
+    if _NO_AGENT_WAIT is not None:
+        _NO_AGENT_WAIT.stop()
+
 
 def isolate_nested_work_root(tmp: str):
     # Keep nested launcher tests independent of the host's /var/tmp mount.
@@ -7388,6 +7414,92 @@ class TurnForumTests(unittest.TestCase):
         reparsed = turns.extract_turn_forum_argv(child[2:])
         self.assertEqual(reparsed["member"], ["w1:p2=law:posts=3:wakes=6", "w1:p3=ops:posts=8:wakes=12"])
 
+    def test_ledger_out_is_passed_to_the_daemon_child_and_must_be_absolute(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}"} for i in range(1, 4)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        run_dir = Path(self._tmp.name) / "r"
+        ledger = Path(self._tmp.name) / "ledger.json"
+        argv = ["turn-forum", "start", "--member", "pane-2=law", "--member", "pane-3=ops",
+                "--topic", "t", "--run-dir", str(run_dir)]
+        with mock.patch.object(turns.subprocess, "Popen") as popen:
+            popen.return_value.pid = 99
+            code, _out, _ = self._cli(argv + ["--ledger-out", str(ledger)], panes, agents)
+        self.assertEqual(code, 0)
+        child = popen.call_args.args[0]
+        self.assertIn(f"--ledger-out={ledger}", child)
+        self.assertEqual(turns.extract_turn_forum_argv(child[2:])["ledger_out"], ledger)
+        with mock.patch.object(turns.subprocess, "Popen") as popen:
+            code, _out, notify = self._cli(argv + ["--ledger-out", "rel.json"], panes, agents)
+        self.assertEqual(code, 2)
+        popen.assert_not_called()
+        self.assertIn("絶対パス", notify.call_args.args[2])
+
+    def test_foreground_writes_the_ledger_when_the_forum_ends(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}", "agent": "claude"} for i in range(1, 4)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        run_dir = Path(self._tmp.name) / "fg"
+        ledger = Path(self._tmp.name) / "out" / "ledger.json"
+
+        class FakeRun:
+            def __init__(self, **_kw):
+                pass
+
+            def run(self):
+                return "all-closed"
+
+            def result_json(self):
+                return {"members": [{"name": "a", "pane": "w1:p2"}, {"name": "b", "pane": "w1:p3"}],
+                        "unseen_rebuttals": [{"seq": 7}], "rejections": [], "secret_rejections": []}
+
+        with mock.patch.object(turns, "ForumRun", FakeRun):
+            code, _out, _ = self._cli(
+                ["turn-forum", "--foreground", "--member", "pane-2=a", "--member", "pane-3=b",
+                 "--topic", "t", "--run-dir", str(run_dir), "--ledger-out", str(ledger)], panes, agents)
+        self.assertEqual(code, 0)
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual([(r["role"], r["pane"], r["agent"]) for r in data["roles"]],
+                         [("a", "w1:p2", "claude"), ("b", "w1:p3", "claude")])
+        self.assertEqual(data["incidents"], [{"tag": "undelivered-rebuttal", "note": "1 件（#7）"}])
+
+    def test_forum_ledger_uses_post_numbers_and_identifiers_only(self) -> None:
+        result = {
+            "members": [
+                {"name": "critic", "pane": "w1:p2"},
+                {"name": "factcheck", "pane": "w1:p3"},
+            ],
+            "unseen_rebuttals": [
+                {"seq": 15, "sender": "a", "to": "critic", "reply_to": 4, "stop_reason": "closed"},
+                {"seq": 12, "sender": "a", "to": "factcheck", "reply_to": 3, "stop_reason": "posts"},
+                {"seq": 15, "sender": "a", "to": "factcheck", "reply_to": 4, "stop_reason": "posts"},
+            ],
+            "rejections": [{"member": "critic", "wake": "w004", "block": 3, "code": "open-late"}],
+            "secret_rejections": [{"member": "factcheck", "wake": "w002", "block": 1, "pattern": "api-key"}],
+        }
+        panes = {"result": {"panes": [{"pane_id": "w1:p2", "agent": "Cursor"}, {"pane_id": "w1:p3", "agent": None}]}}
+        with mock.patch.object(turns, "herdr_json", return_value=panes):
+            data = turns.forum_ledger("herdr", result)
+        self.assertEqual(data["kind"], "forum")
+        self.assertEqual(data["format"], turns.LEDGER_FORMAT)
+        self.assertEqual(
+            data["roles"],
+            [{"role": "critic", "pane": "w1:p2", "agent": "cursor"},
+             {"role": "factcheck", "pane": "w1:p3", "agent": None}],
+        )
+        self.assertEqual(
+            data["incidents"],
+            [
+                {"tag": "undelivered-rebuttal", "note": "2 件（#12 #15）"},
+                {"tag": "rejected-post",
+                 "note": "2 件（critic/w004/block=3/open-late, factcheck/w002/block=1/secret）"},
+            ],
+        )
+        with mock.patch.object(turns, "herdr_json", side_effect=RuntimeError("no server")):
+            quiet = turns.forum_ledger("herdr", {"members": [{"name": "a", "pane": "w1:p2"}]})
+        self.assertEqual(quiet["roles"], [{"role": "a", "pane": "w1:p2", "agent": None}])
+        self.assertEqual(quiet["incidents"], [])
+
     def test_gitignore_hint(self) -> None:
         import shutil as _shutil
         import subprocess as _sp
@@ -7943,6 +8055,9 @@ class TurnAskTests(unittest.TestCase):
         self.assertEqual(opts["prompt"], "hello")
         with self.assertRaises(RuntimeError):
             turns.extract_turn_ask_argv(["turn-ask", "--pane", "w3F:p4"])
+        # --to is an alias of --pane (the same name as turn-ask-many).
+        alias = turns.extract_turn_ask_argv(["turn-ask", "--to", "w3F:p4", "--out", "/tmp/a.md", "--prompt", "hello"])
+        self.assertEqual(alias["pane"], "w3F:p4")
 
     def test_accepts_complete_answer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -8344,10 +8459,12 @@ class TurnAskTests(unittest.TestCase):
 
             code, payload, calls, _err = self._run_ask(self._argv(out), panes, on_prompt=on_prompt)
         self.assertEqual(code, 0, payload)
-        waits = [c for c in calls if c[:2] == ["agent", "wait"]]
-        self.assertGreaterEqual(len(waits), 1)
         first_prompt = next(i for i, c in enumerate(calls) if c[:2] == ["agent", "prompt"])
-        self.assertLess(calls.index(waits[-1]), first_prompt)
+        # The busy pane was waited on (status events) before the prompt; waits
+        # after the prompt are the post-send waits (see TurnAskPostSendWaitTests).
+        before = [c for c in calls[:first_prompt] if c[:2] == ["agent", "wait"]]
+        self.assertGreaterEqual(len(before), 1)
+        self.assertIn("idle", before[0])
 
     def test_blocked_after_send_does_not_remind(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -8690,6 +8807,83 @@ class TurnAskManyTests(unittest.TestCase):
             results = {t["pane"]: t["result"] for t in lines[-1]["targets"]}
             self.assertEqual(results, {"w1:p1": "accepted", "w1:p2": "delivery_unknown"})
 
+    def test_ledger_out_records_roles_agents_and_machine_incidents(self) -> None:
+        panes = [
+            {"pane_id": "w1:p1", "label": "alpha", "agent_status": "idle", "agent": "Claude"},
+            {"pane_id": "w1:p2", "label": "beta", "agent_status": "idle", "agent": None},
+            {"pane_id": "w1:p3", "label": "gamma", "agent_status": "idle", "agent": "codex"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md", "w1:p3": Path(tmp) / "c.md"}
+            ledger = Path(tmp) / "sub" / "ledger.json"
+            code, _lines, _prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"alpha={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                 "--to", f"w1:p3={outs['w1:p3']}", "--to", f"nobody={tmp}/x.md",
+                 "--role-name", "alpha=skeptic", "--prompt", "秘密の質問", "--timeout-min", "0.05",
+                 "--ledger-out", str(ledger)],
+                answer=self._writer(outs),
+                prompt_error=lambda pane: RuntimeError("boom") if pane == "w1:p3" else None,
+                panes=panes,
+            )
+            self.assertEqual(code, 3)
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertFalse(ledger.with_name("ledger.json.tmp").exists())
+        self.assertEqual(data["format"], "herdr-turns/ledger")
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["kind"], "ask-many")
+        self.assertEqual(
+            data["roles"],
+            [
+                {"role": "skeptic", "pane": "w1:p1", "agent": "claude"},
+                {"role": "p2", "pane": "w1:p2", "agent": None},
+                {"role": "p3", "pane": "w1:p3", "agent": "codex"},
+                {"role": "p4", "pane": "nobody", "agent": None},
+            ],
+        )
+        self.assertEqual(
+            data["incidents"],
+            [
+                {"tag": "send-busy", "note": "not_sent 1 件（p4）"},
+                {"tag": "delivery-unknown", "note": "delivery_unknown 1 件（p3）"},
+            ],
+        )
+        text = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn("秘密の質問", text)
+        self.assertNotIn("回答", text)
+        self.assertNotIn("boom", text)
+
+    def test_ledger_out_without_incidents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md"}
+            ledger = Path(tmp) / "ledger.json"
+            code, _lines, _prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                 "--prompt", "q", "--timeout-min", "0.05", "--ledger-out", str(ledger)],
+                answer=self._writer(outs),
+            )
+            self.assertEqual(code, 0)
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual([r["role"] for r in data["roles"]], ["p1", "p2"])
+        self.assertEqual(data["incidents"], [])
+
+    def test_bad_ledger_and_role_names_send_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ["turn-ask-many", "--to", f"w1:p1={tmp}/a.md", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"]
+            for extra, needle in (
+                (["--ledger-out", "rel/ledger.json"], "絶対パス"),
+                (["--ledger-out", f"{tmp}/a.md"], "--ledger-out"),
+                (["--role-name", "w9:p9=x"], "--to に無い"),
+                (["--role-name", "w1:p1"], "宛先=役名"),
+                (["--role-name", "w1:p1=a", "--role-name", "w1:p1=b"], "2回"),
+                (["--role-name", "w1:p1=p2"], "重なっている"),
+            ):
+                with self.subTest(extra=extra):
+                    code, lines, prompts, err = self._run(base + extra)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(prompts, [])
+                    self.assertIn(needle, err)
+            self.assertFalse((Path(tmp) / "rel").exists())
+
     def test_same_pane_twice_sends_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             code, lines, prompts, err = self._run(
@@ -8808,6 +9002,162 @@ class TurnAskManyTests(unittest.TestCase):
         self.assertEqual(prompts, [])
 
 
+class PostSendEventWaitTests(unittest.TestCase):
+    """送った後の待ち（prompt_and_wait の後半、send_turn_ask_prompt）を状態イベントで待つ。"""
+
+    @staticmethod
+    def _herdr_error(code=None, *, returncode=1, stderr=None):
+        if stderr is None:
+            stderr = json.dumps({"error": {"code": code, "message": "m"}})
+        return turns.HerdrCommandError("x", returncode=returncode, stdout="", stderr=stderr)
+
+    def _drive(self, statuses, *, wait_reply=None, auto_yes=True, timeout_ms=5000):
+        """prompt_and_wait を回し、(呼び出しの記録, sleep の引数) を返す。"""
+        status_iter = iter(statuses)
+        last = statuses[-1]
+        calls: list[list[str]] = []
+        sleeps: list[float] = []
+
+        def fake_status(*_a, **_k):
+            value = next(status_iter, last)
+            calls.append(["status", value])
+            return value
+
+        def fake_json(_herdr, args, **_k):
+            calls.append(list(args))
+            return {}
+
+        def fake_run(_herdr, args, **_k):
+            calls.append(list(args))
+            if args[:2] != ["agent", "wait"]:
+                raise AssertionError(args)
+            reply = wait_reply(len([c for c in calls if c[:2] == ["agent", "wait"]])) if wait_reply else None
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                mock.patch.object(turns, "agent_status", side_effect=fake_status), \
+                mock.patch.object(turns, "try_auto_yes_for_target") as yes, \
+                mock.patch.object(turns.time, "sleep", side_effect=sleeps.append):
+            turns.prompt_and_wait(
+                "herdr", "w1:p1", "x", timeout_ms=timeout_ms, poll_seconds=1.0, auto_yes=auto_yes
+            )
+        self.yes = yes
+        return calls, sleeps
+
+    @staticmethod
+    def _waits(calls):
+        return [c for c in calls if c[:2] == ["agent", "wait"]]
+
+    def _assert_chunk(self, wait, seconds):
+        # The cap is the chunk, less the few microseconds already spent.
+        timeout_ms = int(wait[wait.index("--timeout") + 1])
+        self.assertLessEqual(timeout_ms, int(seconds * 1000))
+        self.assertGreater(timeout_ms, int(seconds * 1000) - 100)
+
+    def test_working_turn_is_waited_on_with_status_events(self) -> None:
+        calls, sleeps = self._drive(["idle", "idle", "working", "idle"])
+        waits = self._waits(calls)
+        self.assertEqual(len(waits), 1)
+        wait = waits[0]
+        self.assertEqual(wait[:3], ["agent", "wait", "w1:p1"])
+        until = [wait[i + 1] for i, v in enumerate(wait) if v == "--until"]
+        self.assertEqual(sorted(until), ["blocked", "done", "idle", "unknown"])
+        # One wait while working is capped at POST_PROMPT_EVENT_CHUNK_S.
+        self._assert_chunk(wait, turns.POST_PROMPT_EVENT_CHUNK_S)
+        prompt = next(i for i, c in enumerate(calls) if c[:2] == ["agent", "prompt"])
+        self.assertGreater(calls.index(wait), prompt)
+        self.assertEqual(sleeps, [])  # no fixed sleep after the prompt
+
+    def test_server_timeout_keeps_using_events(self) -> None:
+        calls, sleeps = self._drive(
+            ["idle", "idle", "working", "working", "idle"],
+            wait_reply=lambda _n: self._herdr_error("timeout"),
+        )
+        self.assertEqual(len(self._waits(calls)), 2)
+        self.assertEqual(sleeps, [])
+
+    def test_older_herdr_falls_back_to_fixed_polling_once(self) -> None:
+        unsupported = self._herdr_error(returncode=2, stderr="error: unrecognized subcommand 'wait'")
+        calls, sleeps = self._drive(
+            ["idle", "idle", "working", "working", "working", "idle"],
+            wait_reply=lambda _n: unsupported,
+        )
+        # Tried once, then the old 1 s sleep for every later tick.
+        self.assertEqual(len(self._waits(calls)), 1)
+        self.assertGreaterEqual(sleeps.count(1.0), 2)
+
+    def test_idle_grace_ticks_stay_one_poll_long(self) -> None:
+        # Never sees work: the grace counts ticks; each tick waits at most one poll.
+        calls, _sleeps = self._drive(["idle"])
+        waits = self._waits(calls)
+        self.assertEqual(len(waits), turns.DEFAULT_IDLE_GRACE - 1)
+        for wait in waits:
+            self._assert_chunk(wait, 1.0)
+            until = [wait[i + 1] for i, v in enumerate(wait) if v == "--until"]
+            self.assertNotIn("idle", until)
+        # The Enter nudge at the eighth idle tick is unchanged.
+        self.assertEqual(sum(1 for c in calls if c[:2] == ["agent", "send-keys"]), 1)
+
+    def test_blocked_with_auto_yes_retries_every_poll(self) -> None:
+        calls, _sleeps = self._drive(["idle", "idle", "blocked", "blocked", "idle"])
+        self.assertEqual(self.yes.call_count, 2)
+        for wait in self._waits(calls):
+            self._assert_chunk(wait, 1.0)
+
+    def test_blocked_without_auto_yes_waits_a_whole_chunk(self) -> None:
+        calls, _sleeps = self._drive(["idle", "idle", "blocked", "idle"], auto_yes=False)
+        self.yes.assert_not_called()
+        wait = self._waits(calls)[0]
+        self._assert_chunk(wait, turns.POST_PROMPT_EVENT_CHUNK_S)
+
+    def test_stop_request_is_noticed_after_an_event_wait(self) -> None:
+        stop = turns.threading.Event()
+
+        def reply(_n):
+            stop.set()
+            return None
+
+        status_iter = iter(["idle", "idle", "working"])
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", return_value={}), \
+                mock.patch.object(turns, "herdr_run", side_effect=lambda _h, args, **_k: reply(0)), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda *a, **k: next(status_iter, "working")), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(turns.HubStopRequested):
+                turns.prompt_and_wait("herdr", "w1:p1", "x", timeout_ms=5000, poll_seconds=1.0, stop_event=stop)
+
+    def test_turn_ask_post_send_waits_use_events(self) -> None:
+        phases = iter(["idle", "working", "working", "idle"])
+        calls: list[list[str]] = []
+
+        def fake_pane_status(_herdr, _pane, env=None):
+            return next(phases, "idle"), "w1:p1"
+
+        def fake_run(_herdr, args, **_k):
+            calls.append(list(args))
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "a.md"
+            with mock.patch.object(turns, "turn_ask_pane_status", side_effect=fake_pane_status), \
+                    mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                    mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 60_000), \
+                    mock.patch.object(turns.time, "sleep") as sleep:
+                turns.send_turn_ask_prompt("herdr", "w1:p1", "q", 60_000, out=out, nonce="N", poll_seconds=1.0)
+        self.assertEqual(calls[0][:2], ["agent", "prompt"])
+        waits = [c for c in calls if c[:2] == ["agent", "wait"]]
+        self.assertGreaterEqual(len(waits), 2)
+        until = lambda w: sorted(w[i + 1] for i, v in enumerate(w) if v == "--until")  # noqa: E731
+        self.assertEqual(until(waits[0]), ["working"])
+        self.assertEqual(until(waits[-1]), ["blocked", "done", "idle"])
+        self.assertTrue(all(w[2] == "w1:p1" for w in waits))
+        sleep.assert_not_called()
+
+
 class TurnNotifyTests(unittest.TestCase):
     """turn-notify: a one-way message, sent only once the pane is idle / done."""
 
@@ -8816,11 +9166,18 @@ class TurnNotifyTests(unittest.TestCase):
         stderr = json.dumps({"error": {"code": code, "message": "m"}})
         return turns.HerdrCommandError("x", returncode=1, stdout="", stderr=stderr)
 
-    def _run(self, argv, *, statuses=("idle",), prompt_results=(None,), wait_error=None, pane_id="w1:p1"):
+    def _run(self, argv, *, statuses=("idle",), prompt_results=(None,), wait_error=None, pane_id="w1:p1",
+             queue=False, enqueue_result=None, queue_states=("queued",), agent_get="idle",
+             dequeue_refused=False):
         """``statuses`` is read one per ``pane list`` (the last repeats).
 
         ``prompt_results`` are raised (exceptions) or ignored, one per prompt.
+        ``queue`` is the server's agent_input_queue capability. ``enqueue_result``
+        is raised (exception) or used as the enqueued item's state; ``queue_states``
+        are returned one per ``agent queue`` (the last repeats).
         """
+        queue_iter = iter(queue_states)
+        last_queue = [queue_states[-1]]
         status_iter = iter(statuses)
         last = [statuses[-1]]
         prompt_iter = iter(prompt_results)
@@ -8842,6 +9199,26 @@ class TurnNotifyTests(unittest.TestCase):
                 if status == "missing":
                     return {"result": {"panes": []}}
                 return {"result": {"panes": [{"pane_id": pane_id, "label": "worker", "agent_status": status}]}}
+            if args[:2] == ["status", "--json"]:
+                return {"server": {"capabilities": {"agent_input_queue": queue}}}
+            if args[:2] == ["agent", "get"]:
+                return {"result": {"agent": {"agent_status": agent_get}}}
+            if args[:2] == ["agent", "enqueue"]:
+                if isinstance(enqueue_result, BaseException):
+                    raise enqueue_result
+                state = enqueue_result or "queued"
+                return {"result": {"type": "agent_enqueued", "item": {"id": "q7", "pane_id": pane_id, "state": state}}}
+            if args[:2] == ["agent", "queue"]:
+                try:
+                    last_queue[0] = next(queue_iter)
+                except StopIteration:
+                    pass
+                return {"result": {"items": [{"id": "q7", "pane_id": pane_id, "state": last_queue[0]}]}}
+            if args[:2] == ["agent", "dequeue"]:
+                if last_queue[0] != "queued" or dequeue_refused:
+                    raise self._err("queue_item_not_queued")
+                last_queue[0] = "cancelled"
+                return {"result": {"item": {"id": "q7", "state": "cancelled"}}}
             raise AssertionError(args)
 
         def fake_run(_herdr, args, env=None, allow_empty=False, **_kw):
@@ -8879,6 +9256,120 @@ class TurnNotifyTests(unittest.TestCase):
     def _waits(calls):
         return [c for c in calls if c[:2] == ["agent", "wait"]]
 
+    @staticmethod
+    def _enqueues(calls):
+        return [c for c in calls if c[:2] == ["agent", "enqueue"]]
+
+    def test_queue_capable_server_gets_the_text_queued_and_returns_at_once(self) -> None:
+        code, payload, calls, sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "hello\n", "--wait-min", "5"], queue=True
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["result"], "queued")
+        self.assertEqual(payload["queue_id"], "q7")
+        self.assertEqual(self._enqueues(calls), [["agent", "enqueue", "worker", "hello", "--ttl", "300"]])
+        self.assertEqual(self._prompts(calls), [])
+        self.assertEqual(self._waits(calls), [])
+        sleep.assert_not_called()
+
+    def test_queue_delivered_at_once_reports_sent(self) -> None:
+        code, payload, _calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x"], queue=True, enqueue_result="delivered"
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+
+    def test_wait_delivered_polls_the_queue_until_delivered(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"],
+            queue=True, queue_states=("queued", "queued", "delivered"),
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "queue"]]), 3)
+
+    def test_wait_delivered_expired_is_not_sent_and_failed_is_unknown(self) -> None:
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"], queue=True, queue_states=("expired",)
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"], queue=True, queue_states=("failed",)
+        )
+        self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+
+    def test_wait_delivered_timeout_takes_the_item_back(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0.01"],
+            queue=True, queue_states=("queued",),
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        self.assertEqual(payload["queue_state"], "cancelled")
+        self.assertIn(["agent", "dequeue", "q7"], calls)
+
+    def test_wait_delivered_timeout_that_raced_a_delivery_reports_sent(self) -> None:
+        # The dequeue is refused because the item went out in the meantime.
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0"],
+            queue=True, queue_states=("delivered",),
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+
+    def test_wait_delivered_timeout_while_typing_is_unknown_and_says_it_will_arrive(self) -> None:
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0"],
+            queue=True, queue_states=("delivering",),
+        )
+        self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+        self.assertIn("届く見込み", payload["reason"])
+
+    def test_wait_delivered_timeout_whose_cancel_keeps_failing_warns_it_may_arrive(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0"],
+            queue=True, queue_states=("queued",), dequeue_refused=True,
+        )
+        self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+        self.assertIn("後から届くことがある", payload["reason"])
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "dequeue"]]), 2)
+
+    def test_new_refusal_codes_mean_not_typed(self) -> None:
+        for code in ("agent_user_drafting", "agent_settling"):
+            with self.subTest(code=code):
+                self.assertIsNotNone(turns.turn_ask_refusal(self._err(code)))
+                self.assertIn(code, turns.PROMPT_REFUSED_BUSY_CODES)
+
+    def test_user_drafting_refusal_waits_again(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-min", "1"],
+            prompt_results=(self._err("agent_user_drafting"), None),
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+        self.assertEqual(len(self._prompts(calls)), 2)
+
+    def test_server_refusal_of_enqueue_is_not_sent(self) -> None:
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x"], queue=True, enqueue_result=self._err("queue_full")
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        self.assertIn("queue_full", payload["reason"])
+
+    def test_skip_blocked_with_queue_does_not_enqueue(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--skip-blocked"], queue=True, agent_get="blocked"
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        self.assertEqual(self._enqueues(calls), [])
+
+    def test_via_prompt_ignores_the_queue_and_via_queue_forces_it(self) -> None:
+        _code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--via", "prompt"], queue=True
+        )
+        self.assertEqual(payload["result"], "sent")
+        self.assertEqual(self._enqueues(calls), [])
+        _code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--via", "queue"], queue=False
+        )
+        self.assertEqual(payload["result"], "queued")
+        self.assertEqual(len(self._enqueues(calls)), 1)
+
     def test_idle_pane_is_sent_with_require_idle(self) -> None:
         code, payload, calls, _sleep, _err = self._run(["turn-notify", "--pane", "worker", "--text", "hello\n"])
         self.assertEqual(code, 0)
@@ -8901,6 +9392,63 @@ class TurnNotifyTests(unittest.TestCase):
         sleep.assert_not_called()
         # Nothing is typed while the pane is busy.
         self.assertEqual(calls.index(self._prompts(calls)[0]), len(calls) - 1)
+
+    def test_to_is_an_alias_of_pane(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(["turn-notify", "--to", "worker", "--text", "hi"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self._prompts(calls), [["agent", "prompt", "w1:p1", "hi", "--require-idle"]])
+        self.assertEqual(turns.extract_turn_notify_argv(["turn-notify", "--to", "w1:p1", "--text", "x"])["pane"], "w1:p1")
+        self.assertIs(turns.extract_turn_notify_argv(["turn-notify", "--to", "w1:p1", "--text", "x"])["skip_blocked"], False)
+
+    def test_skip_blocked_does_not_wait_for_a_blocked_pane(self) -> None:
+        code, payload, calls, sleep, err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"], statuses=("blocked", "idle")
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+        self.assertTrue(payload["reason"].startswith("agent_blocked"), payload)
+        self.assertEqual(self._prompts(calls), [])
+        self.assertEqual(self._waits(calls), [])
+        sleep.assert_not_called()
+        self.assertIn("agent_blocked", err)
+
+    def test_skip_blocked_stops_when_a_working_pane_turns_blocked(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"],
+            statuses=("working", "blocked", "idle"),
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(payload["reason"].startswith("agent_blocked"), payload)
+        waits = self._waits(calls)
+        self.assertEqual(len(waits), 1)
+        until = [waits[0][i + 1] for i, v in enumerate(waits[0]) if v == "--until"]
+        self.assertIn("blocked", until)  # woken when it turns blocked
+        self.assertEqual(self._prompts(calls), [])
+
+    def test_skip_blocked_still_waits_for_working_and_sends(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"], statuses=("working", "idle")
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["result"], "sent")
+        self.assertEqual(len(self._prompts(calls)), 1)
+
+    def test_skip_blocked_does_not_retry_a_blocked_refusal(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"],
+            statuses=("idle",),
+            prompt_results=(self._err("agent_blocked"), None),
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(payload["reason"].startswith("agent_blocked"), payload)
+        self.assertEqual(len(self._prompts(calls)), 1)
+
+    def test_default_still_waits_for_a_blocked_pane(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"], statuses=("blocked", "idle")
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._waits(calls)), 1)
 
     def test_pane_that_stays_busy_is_not_sent(self) -> None:
         code, payload, calls, _sleep, err = self._run(
