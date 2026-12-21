@@ -13414,6 +13414,8 @@ NOTIFY_RESULT_NAMES = {
     ASK_EXIT_NOT_SENT: "not_sent",
     ASK_EXIT_DELIVERY_UNKNOWN: "delivery_unknown",
 }
+# Queued in the server's agent input queue (exit code 0, result "queued").
+NOTIFY_EXIT_QUEUED = 100
 # Refusals that only mean "someone else got there first": wait again.
 NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked"}
 # Reason prefix when --skip-blocked gave up on a blocked pane (not sent).
@@ -13421,7 +13423,8 @@ NOTIFY_SKIPPED_BLOCKED = "agent_blocked"
 
 
 def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N] [--skip-blocked]``。
+    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N] [--skip-blocked]
+    [--via auto|queue|prompt] [--wait-delivered]``。
 
     ``--to`` は ``--pane`` の別名。
     """
@@ -13443,6 +13446,18 @@ def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
         action="store_true",
         help="相手が blocked（確認待ち）なら待たずに送らない（not_sent、reason agent_blocked）",
     )
+    parser.add_argument(
+        "--via",
+        choices=("auto", "queue", "prompt"),
+        default="auto",
+        help="auto: サーバーが受信キュー（agent_input_queue）に対応していれば預けてすぐ戻る。"
+        "queue: 必ずキュー。prompt: 従来どおり手すきまで待って送る",
+    )
+    parser.add_argument(
+        "--wait-delivered",
+        action="store_true",
+        help="キューに預けたあと、届く（delivered）まで --wait-min の間待つ",
+    )
     parser.add_argument("--herdr", help=argparse.SUPPRESS)
 
     def _error(message: str) -> None:
@@ -13460,12 +13475,23 @@ def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
     return vars(ns)
 
 
-def emit_turn_notify_result(code: int, *, pane: str, reason: str | None = None, waited_s: float | None = None) -> None:
-    payload: dict[str, Any] = {"result": NOTIFY_RESULT_NAMES.get(code, "delivery_unknown"), "pane": pane}
+def emit_turn_notify_result(
+    code: int,
+    *,
+    pane: str,
+    reason: str | None = None,
+    waited_s: float | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    name = "queued" if code == NOTIFY_EXIT_QUEUED else NOTIFY_RESULT_NAMES.get(code, "delivery_unknown")
+    payload: dict[str, Any] = {"result": name, "pane": pane}
     if waited_s is not None:
         payload["waited_s"] = round(waited_s, 1)
     if reason:
         payload["reason"] = reason
+    for key, value in (extra or {}).items():
+        if value is not None:
+            payload[key] = value
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
@@ -13529,6 +13555,91 @@ def notify_turn_pane(
             return ASK_EXIT_NOT_SENT, f"herdr が入力の前に断った（送っていない）: {refused}", target
 
 
+NOTIFY_QUEUE_POLL_S = 2.0
+NOTIFY_QUEUE_FINAL = {"delivered", "failed", "cancelled", "expired"}
+
+
+def herdr_server_supports_queue(herdr: str, *, env: dict[str, str | None] | None = None) -> bool:
+    """`herdr status --json` のサーバーが受信キュー（agent_input_queue）を持つか。"""
+    try:
+        payload = herdr_json(herdr, ["status", "--json"], env=env)
+    except (RuntimeError, OSError, ValueError):
+        return False
+    caps = ((payload.get("server") or {}).get("capabilities")) or {}
+    return bool(caps.get("agent_input_queue"))
+
+
+def notify_via_queue(
+    herdr: str,
+    pane: str,
+    text: str,
+    wait_s: float,
+    *,
+    wait_delivered: bool,
+    skip_blocked: bool,
+    env: dict[str, str | None] | None = None,
+    prompt_called: list[bool] | None = None,
+) -> tuple[int, str | None, str, dict[str, Any]]:
+    """受信キューに預ける。(終了コード, 理由, pane, 付記)。
+
+    預けただけなら result は ``queued``（終了コード 0）。*wait_delivered* なら
+    届くまで待ち、delivered → sent(0)、expired・cancelled → not_sent(2)、
+    failed・時間切れ → delivery_unknown(3)。
+    """
+    extra: dict[str, Any] = {}
+    if skip_blocked:
+        try:
+            if agent_status(herdr, pane, env=env) == "blocked":
+                return ASK_EXIT_NOT_SENT, f"{NOTIFY_SKIPPED_BLOCKED}: {pane} is blocked", pane, extra
+        except RuntimeError:
+            pass
+    args = ["agent", "enqueue", pane, text]
+    if wait_s > 0:
+        args += ["--ttl", str(max(int(math.ceil(wait_s)), 1))]
+    if prompt_called is not None:
+        prompt_called[0] = True
+    try:
+        payload = herdr_json(herdr, args, env=env)
+    except FileNotFoundError as exc:
+        if prompt_called is not None:
+            prompt_called[0] = False
+        return ASK_EXIT_NOT_SENT, f"herdr を起動できない（預けていない）: {exc}", pane, extra
+    except RuntimeError as exc:
+        code = herdr_command_error_code(exc)
+        if code is not None:
+            # The server answered with an error: nothing was queued.
+            if prompt_called is not None:
+                prompt_called[0] = False
+            return ASK_EXIT_NOT_SENT, f"herdr がキューに入れなかった（預けていない）: {code}", pane, extra
+        return ASK_EXIT_DELIVERY_UNKNOWN, f"enqueue の結果が分からない（再送しない）: {_turn_ask_error_text(exc)}", pane, extra
+    item = (payload.get("result") or {}).get("item") or {}
+    queue_id = str(item.get("id") or "")
+    target = str(item.get("pane_id") or pane)
+    extra["queue_id"] = queue_id
+    state = str(item.get("state") or "queued")
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    while wait_delivered and state not in NOTIFY_QUEUE_FINAL and time.monotonic() < deadline:
+        time.sleep(min(NOTIFY_QUEUE_POLL_S, max(deadline - time.monotonic(), 0.0)))
+        try:
+            listed = herdr_json(herdr, ["agent", "queue", "--id", queue_id], env=env)
+        except RuntimeError:
+            continue
+        items = (listed.get("result") or {}).get("items") or []
+        if items:
+            state = str(items[0].get("state") or state)
+            extra["waiting_reason"] = items[0].get("waiting_reason")
+    extra["queue_state"] = state
+    if state == "delivered":
+        return ASK_EXIT_OK, None, target, extra
+    if not wait_delivered:
+        return NOTIFY_EXIT_QUEUED, None, target, extra
+    if state in {"expired", "cancelled"}:
+        return ASK_EXIT_NOT_SENT, f"キューで {state} になった（届いていない）", target, extra
+    if state == "failed":
+        return ASK_EXIT_DELIVERY_UNKNOWN, "キューからの入力が失敗した（再送しない）", target, extra
+    return ASK_EXIT_DELIVERY_UNKNOWN, f"--wait-min の間に届かなかった（キューに残っている: {queue_id}）", target, extra
+
+
 def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
     pane = str(opts.get("pane") or "").strip()
     raw_wait = opts.get("wait_min")
@@ -13536,13 +13647,15 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
     started = time.monotonic()
     called = [False]
 
-    def finish(code: int, reason: str | None, resolved: str | None = None) -> int:
+    def finish(
+        code: int, reason: str | None, resolved: str | None = None, extra: dict[str, Any] | None = None
+    ) -> int:
         if reason:
             print(f"turn-notify: {reason}", file=sys.stderr)
         emit_turn_notify_result(
-            code, pane=resolved or pane, reason=reason, waited_s=time.monotonic() - started
+            code, pane=resolved or pane, reason=reason, waited_s=time.monotonic() - started, extra=extra
         )
-        return code
+        return ASK_EXIT_OK if code == NOTIFY_EXIT_QUEUED else code
 
     try:
         if not pane:
@@ -13558,6 +13671,21 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
             return finish(ASK_EXIT_NOT_SENT, f"cannot read --text-file: {err}")
         if not text.strip():
             return finish(ASK_EXIT_NOT_SENT, "text is empty")
+        # The CLI always sets --via (default auto). Direct callers without it keep the prompt path.
+        via = str(opts.get("via") or "prompt")
+        if via == "queue" or (via == "auto" and herdr_server_supports_queue(herdr)):
+            code, reason, resolved, extra = notify_via_queue(
+                herdr,
+                pane,
+                text.rstrip("\r\n"),
+                wait_min * 60,
+                wait_delivered=bool(opts.get("wait_delivered")),
+                skip_blocked=bool(opts.get("skip_blocked")),
+                prompt_called=called,
+            )
+            return finish(code, reason, resolved, extra)
+        if opts.get("wait_delivered"):
+            print("turn-notify: --wait-delivered はキューのときだけ効く（prompt では送れたら終わる）", file=sys.stderr)
         code, reason, resolved = notify_turn_pane(
             herdr,
             pane,

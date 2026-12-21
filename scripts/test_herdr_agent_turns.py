@@ -9166,11 +9166,17 @@ class TurnNotifyTests(unittest.TestCase):
         stderr = json.dumps({"error": {"code": code, "message": "m"}})
         return turns.HerdrCommandError("x", returncode=1, stdout="", stderr=stderr)
 
-    def _run(self, argv, *, statuses=("idle",), prompt_results=(None,), wait_error=None, pane_id="w1:p1"):
+    def _run(self, argv, *, statuses=("idle",), prompt_results=(None,), wait_error=None, pane_id="w1:p1",
+             queue=False, enqueue_result=None, queue_states=("queued",), agent_get="idle"):
         """``statuses`` is read one per ``pane list`` (the last repeats).
 
         ``prompt_results`` are raised (exceptions) or ignored, one per prompt.
+        ``queue`` is the server's agent_input_queue capability. ``enqueue_result``
+        is raised (exception) or used as the enqueued item's state; ``queue_states``
+        are returned one per ``agent queue`` (the last repeats).
         """
+        queue_iter = iter(queue_states)
+        last_queue = [queue_states[-1]]
         status_iter = iter(statuses)
         last = [statuses[-1]]
         prompt_iter = iter(prompt_results)
@@ -9192,6 +9198,21 @@ class TurnNotifyTests(unittest.TestCase):
                 if status == "missing":
                     return {"result": {"panes": []}}
                 return {"result": {"panes": [{"pane_id": pane_id, "label": "worker", "agent_status": status}]}}
+            if args[:2] == ["status", "--json"]:
+                return {"server": {"capabilities": {"agent_input_queue": queue}}}
+            if args[:2] == ["agent", "get"]:
+                return {"result": {"agent": {"agent_status": agent_get}}}
+            if args[:2] == ["agent", "enqueue"]:
+                if isinstance(enqueue_result, BaseException):
+                    raise enqueue_result
+                state = enqueue_result or "queued"
+                return {"result": {"type": "agent_enqueued", "item": {"id": "q7", "pane_id": pane_id, "state": state}}}
+            if args[:2] == ["agent", "queue"]:
+                try:
+                    last_queue[0] = next(queue_iter)
+                except StopIteration:
+                    pass
+                return {"result": {"items": [{"id": "q7", "pane_id": pane_id, "state": last_queue[0]}]}}
             raise AssertionError(args)
 
         def fake_run(_herdr, args, env=None, allow_empty=False, **_kw):
@@ -9228,6 +9249,72 @@ class TurnNotifyTests(unittest.TestCase):
     @staticmethod
     def _waits(calls):
         return [c for c in calls if c[:2] == ["agent", "wait"]]
+
+    @staticmethod
+    def _enqueues(calls):
+        return [c for c in calls if c[:2] == ["agent", "enqueue"]]
+
+    def test_queue_capable_server_gets_the_text_queued_and_returns_at_once(self) -> None:
+        code, payload, calls, sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "hello\n", "--wait-min", "5"], queue=True
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["result"], "queued")
+        self.assertEqual(payload["queue_id"], "q7")
+        self.assertEqual(self._enqueues(calls), [["agent", "enqueue", "worker", "hello", "--ttl", "300"]])
+        self.assertEqual(self._prompts(calls), [])
+        self.assertEqual(self._waits(calls), [])
+        sleep.assert_not_called()
+
+    def test_queue_delivered_at_once_reports_sent(self) -> None:
+        code, payload, _calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x"], queue=True, enqueue_result="delivered"
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+
+    def test_wait_delivered_polls_the_queue_until_delivered(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"],
+            queue=True, queue_states=("queued", "queued", "delivered"),
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "queue"]]), 3)
+
+    def test_wait_delivered_expired_is_not_sent_and_failed_is_unknown(self) -> None:
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"], queue=True, queue_states=("expired",)
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered"], queue=True, queue_states=("failed",)
+        )
+        self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+
+    def test_server_refusal_of_enqueue_is_not_sent(self) -> None:
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x"], queue=True, enqueue_result=self._err("queue_full")
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        self.assertIn("queue_full", payload["reason"])
+
+    def test_skip_blocked_with_queue_does_not_enqueue(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--skip-blocked"], queue=True, agent_get="blocked"
+        )
+        self.assertEqual((code, payload["result"]), (2, "not_sent"))
+        self.assertEqual(self._enqueues(calls), [])
+
+    def test_via_prompt_ignores_the_queue_and_via_queue_forces_it(self) -> None:
+        _code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--via", "prompt"], queue=True
+        )
+        self.assertEqual(payload["result"], "sent")
+        self.assertEqual(self._enqueues(calls), [])
+        _code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--via", "queue"], queue=False
+        )
+        self.assertEqual(payload["result"], "queued")
+        self.assertEqual(len(self._enqueues(calls)), 1)
 
     def test_idle_pane_is_sent_with_require_idle(self) -> None:
         code, payload, calls, _sleep, _err = self._run(["turn-notify", "--pane", "worker", "--text", "hello\n"])
