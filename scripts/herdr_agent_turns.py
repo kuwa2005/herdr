@@ -13570,7 +13570,15 @@ def herdr_server_supports_queue(herdr: str, *, env: dict[str, str | None] | None
     except (RuntimeError, OSError, ValueError):
         return False
     caps = ((payload.get("server") or {}).get("capabilities")) or {}
-    return bool(caps.get("agent_input_queue"))
+    if "agent_input_queue" in caps:
+        return bool(caps["agent_input_queue"])
+    # herdr 0.9.27's `status --json` dropped this capability even when the server
+    # offered it. Ask the queue itself (read only): an old server rejects the method.
+    try:
+        listed = herdr_json(herdr, ["agent", "queue"], env=env)
+    except (RuntimeError, OSError, ValueError):
+        return False
+    return isinstance(listed, dict) and isinstance((listed.get("result") or {}).get("items"), list)
 
 
 def notify_via_queue(

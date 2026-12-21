@@ -9200,6 +9200,8 @@ class TurnNotifyTests(unittest.TestCase):
                     return {"result": {"panes": []}}
                 return {"result": {"panes": [{"pane_id": pane_id, "label": "worker", "agent_status": status}]}}
             if args[:2] == ["status", "--json"]:
+                if queue in ("unlisted", "unlisted-old"):
+                    return {"server": {"capabilities": {"agent_prompt_require_idle": True}}}
                 return {"server": {"capabilities": {"agent_input_queue": queue}}}
             if args[:2] == ["agent", "get"]:
                 return {"result": {"agent": {"agent_status": agent_get}}}
@@ -9208,6 +9210,10 @@ class TurnNotifyTests(unittest.TestCase):
                     raise enqueue_result
                 state = enqueue_result or "queued"
                 return {"result": {"type": "agent_enqueued", "item": {"id": "q7", "pane_id": pane_id, "state": state}}}
+            if args == ["agent", "queue"]:
+                if queue == "unlisted-old":
+                    raise self._err("unknown_method")
+                return {"result": {"items": []}}
             if args[:2] == ["agent", "queue"]:
                 try:
                     last_queue[0] = next(queue_iter)
@@ -9271,6 +9277,16 @@ class TurnNotifyTests(unittest.TestCase):
         self.assertEqual(self._prompts(calls), [])
         self.assertEqual(self._waits(calls), [])
         sleep.assert_not_called()
+
+    def test_capability_missing_from_status_is_probed_with_a_read_only_queue_call(self) -> None:
+        _code, payload, calls, *_ = self._run(["turn-notify", "--pane", "worker", "--text", "x"], queue="unlisted")
+        self.assertEqual(payload["result"], "queued")
+        self.assertIn(["agent", "queue"], calls)
+
+    def test_old_server_without_the_queue_falls_back_to_prompt(self) -> None:
+        _code, payload, calls, *_ = self._run(["turn-notify", "--pane", "worker", "--text", "x"], queue="unlisted-old")
+        self.assertEqual(payload["result"], "sent")
+        self.assertEqual(self._enqueues(calls), [])
 
     def test_queue_delivered_at_once_reports_sent(self) -> None:
         code, payload, _calls, _sleep, _err = self._run(
