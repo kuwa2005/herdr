@@ -7414,6 +7414,92 @@ class TurnForumTests(unittest.TestCase):
         reparsed = turns.extract_turn_forum_argv(child[2:])
         self.assertEqual(reparsed["member"], ["w1:p2=law:posts=3:wakes=6", "w1:p3=ops:posts=8:wakes=12"])
 
+    def test_ledger_out_is_passed_to_the_daemon_child_and_must_be_absolute(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}"} for i in range(1, 4)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        run_dir = Path(self._tmp.name) / "r"
+        ledger = Path(self._tmp.name) / "ledger.json"
+        argv = ["turn-forum", "start", "--member", "pane-2=law", "--member", "pane-3=ops",
+                "--topic", "t", "--run-dir", str(run_dir)]
+        with mock.patch.object(turns.subprocess, "Popen") as popen:
+            popen.return_value.pid = 99
+            code, _out, _ = self._cli(argv + ["--ledger-out", str(ledger)], panes, agents)
+        self.assertEqual(code, 0)
+        child = popen.call_args.args[0]
+        self.assertIn(f"--ledger-out={ledger}", child)
+        self.assertEqual(turns.extract_turn_forum_argv(child[2:])["ledger_out"], ledger)
+        with mock.patch.object(turns.subprocess, "Popen") as popen:
+            code, _out, notify = self._cli(argv + ["--ledger-out", "rel.json"], panes, agents)
+        self.assertEqual(code, 2)
+        popen.assert_not_called()
+        self.assertIn("絶対パス", notify.call_args.args[2])
+
+    def test_foreground_writes_the_ledger_when_the_forum_ends(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}", "agent": "claude"} for i in range(1, 4)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        run_dir = Path(self._tmp.name) / "fg"
+        ledger = Path(self._tmp.name) / "out" / "ledger.json"
+
+        class FakeRun:
+            def __init__(self, **_kw):
+                pass
+
+            def run(self):
+                return "all-closed"
+
+            def result_json(self):
+                return {"members": [{"name": "a", "pane": "w1:p2"}, {"name": "b", "pane": "w1:p3"}],
+                        "unseen_rebuttals": [{"seq": 7}], "rejections": [], "secret_rejections": []}
+
+        with mock.patch.object(turns, "ForumRun", FakeRun):
+            code, _out, _ = self._cli(
+                ["turn-forum", "--foreground", "--member", "pane-2=a", "--member", "pane-3=b",
+                 "--topic", "t", "--run-dir", str(run_dir), "--ledger-out", str(ledger)], panes, agents)
+        self.assertEqual(code, 0)
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual([(r["role"], r["pane"], r["agent"]) for r in data["roles"]],
+                         [("a", "w1:p2", "claude"), ("b", "w1:p3", "claude")])
+        self.assertEqual(data["incidents"], [{"tag": "undelivered-rebuttal", "note": "1 件（#7）"}])
+
+    def test_forum_ledger_uses_post_numbers_and_identifiers_only(self) -> None:
+        result = {
+            "members": [
+                {"name": "critic", "pane": "w1:p2"},
+                {"name": "factcheck", "pane": "w1:p3"},
+            ],
+            "unseen_rebuttals": [
+                {"seq": 15, "sender": "a", "to": "critic", "reply_to": 4, "stop_reason": "closed"},
+                {"seq": 12, "sender": "a", "to": "factcheck", "reply_to": 3, "stop_reason": "posts"},
+                {"seq": 15, "sender": "a", "to": "factcheck", "reply_to": 4, "stop_reason": "posts"},
+            ],
+            "rejections": [{"member": "critic", "wake": "w004", "block": 3, "code": "open-late"}],
+            "secret_rejections": [{"member": "factcheck", "wake": "w002", "block": 1, "pattern": "api-key"}],
+        }
+        panes = {"result": {"panes": [{"pane_id": "w1:p2", "agent": "Cursor"}, {"pane_id": "w1:p3", "agent": None}]}}
+        with mock.patch.object(turns, "herdr_json", return_value=panes):
+            data = turns.forum_ledger("herdr", result)
+        self.assertEqual(data["kind"], "forum")
+        self.assertEqual(data["format"], turns.LEDGER_FORMAT)
+        self.assertEqual(
+            data["roles"],
+            [{"role": "critic", "pane": "w1:p2", "agent": "cursor"},
+             {"role": "factcheck", "pane": "w1:p3", "agent": None}],
+        )
+        self.assertEqual(
+            data["incidents"],
+            [
+                {"tag": "undelivered-rebuttal", "note": "2 件（#12 #15）"},
+                {"tag": "rejected-post",
+                 "note": "2 件（critic/w004/block=3/open-late, factcheck/w002/block=1/secret）"},
+            ],
+        )
+        with mock.patch.object(turns, "herdr_json", side_effect=RuntimeError("no server")):
+            quiet = turns.forum_ledger("herdr", {"members": [{"name": "a", "pane": "w1:p2"}]})
+        self.assertEqual(quiet["roles"], [{"role": "a", "pane": "w1:p2", "agent": None}])
+        self.assertEqual(quiet["incidents"], [])
+
     def test_gitignore_hint(self) -> None:
         import shutil as _shutil
         import subprocess as _sp
@@ -8720,6 +8806,83 @@ class TurnAskManyTests(unittest.TestCase):
             self.assertEqual(code, 3)
             results = {t["pane"]: t["result"] for t in lines[-1]["targets"]}
             self.assertEqual(results, {"w1:p1": "accepted", "w1:p2": "delivery_unknown"})
+
+    def test_ledger_out_records_roles_agents_and_machine_incidents(self) -> None:
+        panes = [
+            {"pane_id": "w1:p1", "label": "alpha", "agent_status": "idle", "agent": "Claude"},
+            {"pane_id": "w1:p2", "label": "beta", "agent_status": "idle", "agent": None},
+            {"pane_id": "w1:p3", "label": "gamma", "agent_status": "idle", "agent": "codex"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md", "w1:p3": Path(tmp) / "c.md"}
+            ledger = Path(tmp) / "sub" / "ledger.json"
+            code, _lines, _prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"alpha={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                 "--to", f"w1:p3={outs['w1:p3']}", "--to", f"nobody={tmp}/x.md",
+                 "--role-name", "alpha=skeptic", "--prompt", "秘密の質問", "--timeout-min", "0.05",
+                 "--ledger-out", str(ledger)],
+                answer=self._writer(outs),
+                prompt_error=lambda pane: RuntimeError("boom") if pane == "w1:p3" else None,
+                panes=panes,
+            )
+            self.assertEqual(code, 3)
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertFalse(ledger.with_name("ledger.json.tmp").exists())
+        self.assertEqual(data["format"], "herdr-turns/ledger")
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["kind"], "ask-many")
+        self.assertEqual(
+            data["roles"],
+            [
+                {"role": "skeptic", "pane": "w1:p1", "agent": "claude"},
+                {"role": "p2", "pane": "w1:p2", "agent": None},
+                {"role": "p3", "pane": "w1:p3", "agent": "codex"},
+                {"role": "p4", "pane": "nobody", "agent": None},
+            ],
+        )
+        self.assertEqual(
+            data["incidents"],
+            [
+                {"tag": "send-busy", "note": "not_sent 1 件（p4）"},
+                {"tag": "delivery-unknown", "note": "delivery_unknown 1 件（p3）"},
+            ],
+        )
+        text = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn("秘密の質問", text)
+        self.assertNotIn("回答", text)
+        self.assertNotIn("boom", text)
+
+    def test_ledger_out_without_incidents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md"}
+            ledger = Path(tmp) / "ledger.json"
+            code, _lines, _prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                 "--prompt", "q", "--timeout-min", "0.05", "--ledger-out", str(ledger)],
+                answer=self._writer(outs),
+            )
+            self.assertEqual(code, 0)
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual([r["role"] for r in data["roles"]], ["p1", "p2"])
+        self.assertEqual(data["incidents"], [])
+
+    def test_bad_ledger_and_role_names_send_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ["turn-ask-many", "--to", f"w1:p1={tmp}/a.md", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"]
+            for extra, needle in (
+                (["--ledger-out", "rel/ledger.json"], "絶対パス"),
+                (["--ledger-out", f"{tmp}/a.md"], "--ledger-out"),
+                (["--role-name", "w9:p9=x"], "--to に無い"),
+                (["--role-name", "w1:p1"], "宛先=役名"),
+                (["--role-name", "w1:p1=a", "--role-name", "w1:p1=b"], "2回"),
+                (["--role-name", "w1:p1=p2"], "重なっている"),
+            ):
+                with self.subTest(extra=extra):
+                    code, lines, prompts, err = self._run(base + extra)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(prompts, [])
+                    self.assertIn(needle, err)
+            self.assertFalse((Path(tmp) / "rel").exists())
 
     def test_same_pane_twice_sends_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

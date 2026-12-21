@@ -12240,6 +12240,33 @@ def install_forum_stop_handler() -> Any:
         return None
 
 
+def forum_ledger(
+    herdr: str, result: dict[str, Any], *, env: dict[str, str | None] | None = None
+) -> dict[str, Any]:
+    """turn-forum の --ledger-out の中身（result.json から。投稿番号と識別子だけ）。"""
+    agents = pane_agent_names(herdr, env=env)
+    roles = [
+        {"role": m.get("name"), "pane": m.get("pane"), "agent": agents.get(str(m.get("pane")))}
+        for m in result.get("members") or []
+    ]
+    incidents: list[dict[str, str]] = []
+    unseen = sorted({int(u["seq"]) for u in result.get("unseen_rebuttals") or [] if "seq" in u})
+    if unseen:
+        incidents.append(
+            {"tag": "undelivered-rebuttal", "note": f"{len(unseen)} 件（{' '.join(f'#{n}' for n in unseen)}）"}
+        )
+    rejected = [
+        f"{r.get('member')}/{r.get('wake')}/block={r.get('block')}/{r.get('code')}"
+        for r in result.get("rejections") or []
+    ] + [
+        f"{h.get('member')}/{h.get('wake')}/block={h.get('block')}/secret"
+        for h in result.get("secret_rejections") or []
+    ]
+    if rejected:
+        incidents.append({"tag": "rejected-post", "note": f"{len(rejected)} 件（{', '.join(rejected)}）"})
+    return ledger_payload("forum", roles, incidents)
+
+
 def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     """``turn-forum [start|stop] ...`` → options (None when not turn-forum)."""
     if not argv or argv[0] not in {"turn-forum", "/turn-forum"}:
@@ -12278,6 +12305,11 @@ def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--foreground", action="store_true", help="run here instead of as a daemon")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--ledger-out",
+        type=Path,
+        help="終わったときに議論の台帳向けの JSON（herdr-turns/ledger）を書く絶対パス",
+    )
     try:
         ns = parser.parse_args(rest)
     except SystemExit as exc:
@@ -12409,6 +12441,7 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
         return fail("HERDR_PANE_ID is not set (run from the moderator's herdr pane)")
     try:
         members, topic = _forum_options(opts)
+        ledger_out = ledger_out_path(opts.get("ledger_out"))
         resolve_forum_members(herdr, members, moderator, env=env)
         check_forum_panes_free([(m.pane, m.label) for m in members] + [(moderator, "moderator")])
     except (RuntimeError, ValueError) as err:
@@ -12461,6 +12494,8 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
             f"--idle-wait-min={opts['idle_wait_min']}",
             f"--timeout-min={opts['timeout_min']}",
         ]
+        if ledger_out is not None:
+            child.append(f"--ledger-out={ledger_out}")
         with open(log_path, "a", encoding="utf-8") as log_f:
             proc = subprocess.Popen(
                 child,
@@ -12531,6 +12566,8 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
         finally:
             restore_hub_stop_handler(previous)
             _unregister_runner("forums", panes)
+        if ledger_out is not None:
+            write_ledger_out(ledger_out, forum_ledger(herdr, run.result_json(), env=env), prog="turn-forum")
     finally:
         run_lock.__exit__(None, None, None)
     notify_herdr(
@@ -13540,6 +13577,68 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# --ledger-out: a small machine-readable record for a discussion ledger
+# (who took which role on which agent, and what went wrong as far as the
+# runner can tell). Never carries question, answer or post text.
+# ---------------------------------------------------------------------------
+
+LEDGER_FORMAT = "herdr-turns/ledger"
+LEDGER_VERSION = 1
+
+
+def ledger_out_path(raw: Any) -> Path | None:
+    """--ledger-out の値を絶対パスにする（無ければ None）。相対パスは RuntimeError。"""
+    if raw is None:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        raise RuntimeError(f"--ledger-out は絶対パスで書く（{raw}）")
+    return path.resolve()
+
+
+def pane_agent_names(herdr: str, *, env: dict[str, str | None] | None = None) -> dict[str, str | None]:
+    """pane_id → herdr pane list の agent 名（小文字）。読めなければ空。"""
+    try:
+        payload = herdr_json(herdr, ["pane", "list"], env=env)
+    except (RuntimeError, OSError):
+        return {}
+    result = payload.get("result")
+    panes = result.get("panes") if isinstance(result, dict) else None
+    if not isinstance(panes, list):
+        return {}
+    names: dict[str, str | None] = {}
+    for item in panes:
+        if not isinstance(item, dict) or not item.get("pane_id"):
+            continue
+        agent = item.get("agent")
+        names[str(item["pane_id"])] = agent.strip().lower() if isinstance(agent, str) and agent.strip() else None
+    return names
+
+
+def ledger_payload(kind: str, roles: list[dict[str, Any]], incidents: list[dict[str, str]]) -> dict[str, Any]:
+    return {
+        "format": LEDGER_FORMAT,
+        "version": LEDGER_VERSION,
+        "kind": kind,
+        "roles": roles,
+        "incidents": incidents,
+    }
+
+
+def write_ledger_out(path: Path, payload: dict[str, Any], *, prog: str) -> bool:
+    """一時ファイルに書いて置き換える。失敗は標準エラーに出して False。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError as err:
+        print(f"{prog}: --ledger-out に書き込めません: {err}", file=sys.stderr, flush=True)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # turn-ask-many: the same one-shot question rules, to several panes at once.
 # ---------------------------------------------------------------------------
 
@@ -13549,7 +13648,8 @@ ASK_MANY_EXIT_ORDER = (ASK_EXIT_DELIVERY_UNKNOWN, ASK_EXIT_INCOMPLETE, ASK_EXIT_
 
 
 def extract_turn_ask_many_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-ask-many --to PANE=OUT[=PROMPT_FILE] ... [--prompt TEXT | --prompt-file FILE]``。"""
+    """``turn-ask-many --to PANE=OUT[=PROMPT_FILE] ... [--prompt TEXT | --prompt-file FILE]
+    [--role-name PANE=NAME ...] [--ledger-out PATH]``。"""
     if not argv or argv[0] not in {"turn-ask-many", "/turn-ask-many"}:
         return None
     parser = argparse.ArgumentParser(prog="herdr-turns turn-ask-many", allow_abbrev=False)
@@ -13564,6 +13664,17 @@ def extract_turn_ask_many_argv(argv: list[str]) -> dict[str, Any] | None:
     src.add_argument("--prompt", help="全員への問いの本文")
     src.add_argument("--prompt-file", type=Path, help="全員への問いのファイル")
     parser.add_argument("--timeout-min", type=float, default=ASK_DEFAULT_TIMEOUT_MIN)
+    parser.add_argument(
+        "--role-name",
+        action="append",
+        default=[],
+        help="宛先=役名（--ledger-out の roles に書く名前。省略時は --to の順に p1, p2…）",
+    )
+    parser.add_argument(
+        "--ledger-out",
+        type=Path,
+        help="終わったときに議論の台帳向けの JSON（herdr-turns/ledger）を書く絶対パス",
+    )
     parser.add_argument("--herdr", help=argparse.SUPPRESS)
 
     def _error(message: str) -> None:
@@ -13638,6 +13749,42 @@ def _ask_many_targets(opts: dict[str, Any]) -> list[dict[str, Any]]:
     return targets
 
 
+def _ask_many_role_names(opts: dict[str, Any], targets: list[dict[str, Any]]) -> list[str]:
+    """--to の順に役名を返す。--role-name PANE=NAME が無い宛先は p1, p2…。"""
+    given: dict[str, str] = {}
+    for spec in opts.get("role_name") or []:
+        pane, sep, name = str(spec).partition("=")
+        pane, name = pane.strip(), name.strip()
+        if not sep or not pane or not name:
+            raise RuntimeError(f"--role-name は 宛先=役名 の形（{spec!r}）")
+        if pane not in {t["pane"] for t in targets}:
+            raise RuntimeError(f"--role-name の宛先 {pane} が --to に無い")
+        if pane in given:
+            raise RuntimeError(f"--role-name の宛先 {pane} が2回ある")
+        given[pane] = name
+    names = [given.get(t["pane"], f"p{i + 1}") for i, t in enumerate(targets)]
+    if len(set(names)) != len(names):
+        raise RuntimeError(f"役名が重なっている（{', '.join(names)}）")
+    return names
+
+
+def ask_many_ledger(
+    herdr: str, targets: list[dict[str, Any]], names: list[str], results: dict[int, dict[str, Any]]
+) -> dict[str, Any]:
+    """turn-ask-many の --ledger-out の中身。本文・回答・理由の文は入れない。"""
+    agents = pane_agent_names(herdr)
+    roles = []
+    for i, target in enumerate(targets):
+        pane = str(results.get(i, {}).get("pane") or target.get("pane_id") or target["pane"])
+        roles.append({"role": names[i], "pane": pane, "agent": agents.get(pane)})
+    incidents = []
+    for code, tag in ((ASK_EXIT_NOT_SENT, "send-busy"), (ASK_EXIT_DELIVERY_UNKNOWN, "delivery-unknown")):
+        hit = [names[i] for i in range(len(targets)) if results.get(i, {}).get("code") == code]
+        if hit:
+            incidents.append({"tag": tag, "note": f"{ASK_RESULT_NAMES[code]} {len(hit)} 件（{', '.join(hit)}）"})
+    return ledger_payload("ask-many", roles, incidents)
+
+
 def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float = DEFAULT_POLL_SECONDS) -> int:
     """Ask every target in parallel; one JSON line per target, then a summary line.
 
@@ -13663,8 +13810,16 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
         return refuse("--timeout-min must be positive")
     try:
         targets = _ask_many_targets(opts)
+        names = _ask_many_role_names(opts, targets)
+        ledger_out = ledger_out_path(opts.get("ledger_out"))
     except RuntimeError as err:
         return refuse(str(err))
+    if ledger_out is not None:
+        taken = {t["out"] for t in targets} | {t["question_file"] for t in targets if t["question_file"]}
+        if opts.get("prompt_file") is not None:
+            taken.add(Path(opts["prompt_file"]).resolve())
+        if ledger_out in taken:
+            return refuse(f"--ledger-out が回答ファイルか問いのファイルと同じ（{ledger_out}）")
 
     # Resolve every target first: two names for one pane must not both send.
     results: dict[int, dict[str, Any]] = {}
@@ -13736,6 +13891,8 @@ def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float =
                 record(index, item)
     codes = {item["code"] for item in results.values()}
     final = next(code for code in ASK_MANY_EXIT_ORDER if code in codes or code == ASK_EXIT_OK)
+    if ledger_out is not None:
+        write_ledger_out(ledger_out, ask_many_ledger(herdr, targets, names, results), prog="turn-ask-many")
     emit(
         {
             "result": ASK_RESULT_NAMES[final],
