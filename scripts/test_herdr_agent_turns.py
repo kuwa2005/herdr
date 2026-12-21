@@ -4857,6 +4857,37 @@ class TurnForumStatusTests(unittest.TestCase):
         code, _out, _err = self._main(["turn-forum", "status"])
         self.assertEqual(code, 2)
 
+    def test_odd_shapes_do_not_crash(self) -> None:
+        (self.run_dir / "forum.json").write_text("[]", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            turns.forum_status_summary(self.run_dir)
+        code, _out, _err = self._main(["turn-forum", "status", "--run-dir", str(self.run_dir)])
+        self.assertEqual(code, 1)
+        self._write(members="x", limits=None)
+        summary = turns.forum_status_summary(self.run_dir)
+        self.assertEqual(summary["members"], [])
+        self.assertIsNone(summary["total_posts"])
+        self._write(members=[1, "a", {"name": "z"}])
+        summary = turns.forum_status_summary(self.run_dir)
+        self.assertEqual([m["name"] for m in summary["members"]], ["z"])
+        self.assertIn("不明", turns.format_forum_status(summary))
+
+    def test_saved_at_odd_values(self) -> None:
+        now = datetime.fromisoformat("2026-12-21T00:01:00.000+00:00")
+        for value in ("2026-12-21T00:00:00", "broken", 5):
+            with self.subTest(value=value):
+                self._write(saved_at=value)
+                summary = turns.forum_status_summary(self.run_dir, now=now)
+                self.assertIsNone(summary["seconds_since_saved"])
+        self._write(saved_at="2026-12-21T00:05:00.000+00:00")
+        self.assertEqual(turns.forum_status_summary(self.run_dir, now=now)["seconds_since_saved"], 0.0)
+
+    def test_status_help_and_bad_arguments(self) -> None:
+        code, _out, _err = self._main(["turn-forum", "status", "-h"])
+        self.assertEqual(code, 0)
+        code, _out, _err = self._main(["turn-forum", "status", "--bogus"])
+        self.assertEqual(code, 2)
+
     def test_forum_json_records_saved_at(self) -> None:
         members = []
         for index, name in enumerate(("a", "b"), 1):
@@ -7873,6 +7904,32 @@ class TurnAskTests(unittest.TestCase):
                 code, payload, _calls, _err = self._run_ask(self._argv(out), [self._pane("idle")], prompt_error=error)
                 self.assertEqual(code, 3)
                 self.assertEqual(payload["result"], "delivery_unknown")
+
+    def test_old_cli_detection_needs_exit_2_and_the_flag(self) -> None:
+        cases = [
+            turns.HerdrCommandError("x", returncode=1, stdout="", stderr="error: unexpected argument '--require-idle' found"),
+            turns.HerdrCommandError("x", returncode=2, stdout="", stderr="error: something else"),
+        ]
+        for error in cases:
+            with self.subTest(error=error.stderr, rc=error.returncode):
+                self.assertIsNone(turns.turn_ask_refusal(error))
+
+    def test_delivery_unknown_reason_does_not_quote_the_question(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "answer.md"
+            error = turns.HerdrCommandError(
+                "`herdr agent prompt w3F:p4 秘密の問い --require-idle` exited 1: boom",
+                returncode=1,
+                stdout="",
+                stderr="boom",
+            )
+            code, payload, _calls, err = self._run_ask(
+                self._argv(out, prompt="秘密の問い"), [self._pane("idle")], prompt_error=error
+            )
+            self.assertEqual(code, 3)
+            self.assertNotIn("秘密の問い", payload["reason"])
+            self.assertNotIn("秘密の問い", err)
+            self.assertIn("boom", payload["reason"])
 
     def test_refused_nudge_after_sent_question_is_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

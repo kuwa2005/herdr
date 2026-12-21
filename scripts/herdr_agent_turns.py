@@ -12474,7 +12474,7 @@ def run_turn_forum_status(opts: dict[str, Any]) -> int:
         recorded = (data or {}).get("run_dir")
         if not isinstance(recorded, str) or not recorded:
             print(
-                "turn-forum status: このペインが加わっている協議の登録がありません（終わった協議は --run-dir で指定する）",
+                "turn-forum status: このペインに協議の登録が残っていません（終わった協議は --run-dir で指定する）",
                 file=sys.stderr,
             )
             return 1
@@ -12693,6 +12693,16 @@ def turn_ask_not_sendable_reason(pane: str, status: str) -> str:
     return f"ペイン {pane} の状態が {status}（送ってよい状態でないため中止。送っていない）"
 
 
+def _turn_ask_error_text(exc: BaseException) -> str:
+    """A failure text without the command line (which quotes the question)."""
+    if isinstance(exc, HerdrCommandError):
+        detail = (exc.stderr or exc.stdout or "").strip()
+        if len(detail) > 300:
+            detail = detail[:300] + "…"
+        return f"herdr agent prompt が終了コード {exc.returncode} で終わった" + (f": {detail}" if detail else "")
+    return type(exc).__name__
+
+
 def turn_ask_refusal(exc: BaseException) -> str | None:
     """Why herdr refused before typing, or None when it may have typed."""
     code = herdr_command_error_code(exc)
@@ -12747,7 +12757,7 @@ def send_turn_ask_prompt(
             if prompt_called is not None:
                 prompt_called[0] = was_called
             raise TurnAskNotSent(f"herdr が入力の前に断った（送っていない）: {refused}") from exc
-        raise TurnAskDeliveryUnknown(f"prompt が失敗した: {exc}") from exc
+        raise TurnAskDeliveryUnknown(f"prompt が失敗した: {_turn_ask_error_text(exc)}") from exc
 
     def _status() -> str:
         status, _pane_id = turn_ask_pane_status(herdr, pane, env=env)
