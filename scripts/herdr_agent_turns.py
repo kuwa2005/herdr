@@ -13046,6 +13046,188 @@ def run_turn_ask(*, herdr: str, opts: dict[str, Any]) -> int:
         return finish(code, f"turn-ask failed: {exc}")
 
 
+# ---------------------------------------------------------------------------
+# turn-ask-many: the same one-shot question rules, to several panes at once.
+# ---------------------------------------------------------------------------
+
+ASK_MANY_MAX_TARGETS = 8
+# Which per-target result decides the exit code (most needs attention first).
+ASK_MANY_EXIT_ORDER = (ASK_EXIT_DELIVERY_UNKNOWN, ASK_EXIT_INCOMPLETE, ASK_EXIT_NOT_SENT, ASK_EXIT_OK)
+
+
+def extract_turn_ask_many_argv(argv: list[str]) -> dict[str, Any] | None:
+    """``turn-ask-many --to PANE=OUT[=PROMPT_FILE] ... [--prompt TEXT | --prompt-file FILE]``。"""
+    if not argv or argv[0] not in {"turn-ask-many", "/turn-ask-many"}:
+        return None
+    parser = argparse.ArgumentParser(prog="herdr-turns turn-ask-many", allow_abbrev=False)
+    parser.add_argument(
+        "--to",
+        action="append",
+        default=[],
+        required=True,
+        help="宛先=回答ファイルの絶対パス[=その宛先だけの問いのファイル]（2〜8 個）",
+    )
+    src = parser.add_mutually_exclusive_group()
+    src.add_argument("--prompt", help="全員への問いの本文")
+    src.add_argument("--prompt-file", type=Path, help="全員への問いのファイル")
+    parser.add_argument("--timeout-min", type=float, default=ASK_DEFAULT_TIMEOUT_MIN)
+    parser.add_argument("--herdr", help=argparse.SUPPRESS)
+
+    def _error(message: str) -> None:
+        raise RuntimeError(f"turn-ask-many: {message}")
+
+    parser.error = _error  # type: ignore[method-assign]
+    try:
+        ns = parser.parse_args(argv[1:])
+    except RuntimeError:
+        raise
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            raise TurnAskHelp() from exc
+        raise RuntimeError("turn-ask-many: invalid arguments") from exc
+    return vars(ns)
+
+
+def _ask_many_targets(opts: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse --to values and read questions; RuntimeError when anything is wrong."""
+    raw = [str(v) for v in opts.get("to") or []]
+    if not 2 <= len(raw) <= ASK_MANY_MAX_TARGETS:
+        raise RuntimeError(f"--to は 2〜{ASK_MANY_MAX_TARGETS} 個（{len(raw)} 個）")
+    common: str | None = None
+    if opts.get("prompt") is not None:
+        common = str(opts["prompt"])
+    elif opts.get("prompt_file") is not None:
+        try:
+            common = Path(opts["prompt_file"]).read_text(encoding="utf-8")
+        except OSError as err:
+            raise RuntimeError(f"--prompt-file を読めない: {err}") from err
+    targets: list[dict[str, Any]] = []
+    for value in raw:
+        parts = value.split("=")
+        if len(parts) not in (2, 3) or not parts[0].strip() or not parts[1].strip():
+            raise RuntimeError(f"--to は 宛先=回答ファイル[=問いのファイル] の形（{value!r}）")
+        out = Path(parts[1].strip())
+        if not out.is_absolute():
+            raise RuntimeError(f"回答ファイルは絶対パスで書く（{value!r}）")
+        if len(parts) == 3 and parts[2].strip():
+            try:
+                question = Path(parts[2].strip()).read_text(encoding="utf-8")
+            except OSError as err:
+                raise RuntimeError(f"問いのファイルを読めない（{value!r}）: {err}") from err
+        elif common is not None:
+            question = common
+        else:
+            raise RuntimeError(f"問いが無い（{value!r}。--prompt / --prompt-file か、宛先ごとのファイル）")
+        if not question.strip():
+            raise RuntimeError(f"問いが空（{value!r}）")
+        targets.append({"pane": parts[0].strip(), "out": out.resolve(), "question": question})
+    outs = [t["out"] for t in targets]
+    if len(set(outs)) != len(outs):
+        raise RuntimeError("同じ回答ファイルが2つの宛先に指定されている")
+    return targets
+
+
+def run_turn_ask_many(*, herdr: str, opts: dict[str, Any], poll_seconds: float = DEFAULT_POLL_SECONDS) -> int:
+    """Ask every target in parallel; one JSON line per target, then a summary line.
+
+    Nothing is sent when the arguments are wrong, or when two targets resolve
+    to the same pane (exit 2). A target that cannot be resolved is not sent
+    and the others go on. Exit code: delivery_unknown (3) > incomplete (1) >
+    not_sent (2) > accepted (0), over all targets.
+    """
+    print_lock = threading.Lock()
+
+    def emit(payload: dict[str, Any]) -> None:
+        with print_lock:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+    def refuse(reason: str) -> int:
+        print(f"turn-ask-many: {reason}", file=sys.stderr)
+        emit({"result": ASK_RESULT_NAMES[ASK_EXIT_NOT_SENT], "targets": [], "reason": reason})
+        return ASK_EXIT_NOT_SENT
+
+    raw_timeout = opts.get("timeout_min")
+    timeout_min = ASK_DEFAULT_TIMEOUT_MIN if raw_timeout is None else float(raw_timeout)
+    if not math.isfinite(timeout_min) or timeout_min <= 0:
+        return refuse("--timeout-min must be positive")
+    try:
+        targets = _ask_many_targets(opts)
+    except RuntimeError as err:
+        return refuse(str(err))
+
+    # Resolve every target first: two names for one pane must not both send.
+    results: dict[int, dict[str, Any]] = {}
+    resolved: dict[str, int] = {}
+    for index, target in enumerate(targets):
+        status, pane_id = turn_ask_pane_status(herdr, target["pane"], env=None)
+        if pane_id is None:
+            results[index] = {
+                "code": ASK_EXIT_NOT_SENT,
+                "reason": turn_ask_not_sendable_reason(target["pane"], status),
+                "nonce": None,
+                "pane": target["pane"],
+            }
+            continue
+        if pane_id in resolved:
+            other = targets[resolved[pane_id]]["pane"]
+            return refuse(f"{target['pane']} と {other} は同じペイン {pane_id}（どちらにも送っていない）")
+        resolved[pane_id] = index
+        target["pane_id"] = pane_id
+
+    def ask(index: int) -> tuple[int, dict[str, Any]]:
+        target = targets[index]
+        called = [False]
+        try:
+            code, body, nonce, pane = ask_turn_pane(
+                herdr,
+                target["pane_id"],
+                target["question"],
+                target["out"],
+                timeout_min,
+                poll_seconds=poll_seconds,
+                prompt_called=called,
+            )
+            reason = None if code == ASK_EXIT_OK else body
+        except Exception as exc:  # noqa: BLE001 - one target must not stop the others
+            code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
+            reason, nonce, pane = f"turn-ask failed: {type(exc).__name__}", None, target["pane_id"]
+        return index, {"code": code, "reason": reason, "nonce": nonce, "pane": pane}
+
+    def record(index: int, item: dict[str, Any]) -> None:
+        target = targets[index]
+        payload: dict[str, Any] = {
+            "target": target["pane"],
+            "result": ASK_RESULT_NAMES.get(item["code"], "incomplete"),
+            "pane": item["pane"],
+            "out": str(target["out"]),
+        }
+        if item.get("nonce"):
+            payload["nonce"] = item["nonce"]
+        if item.get("reason"):
+            payload["reason"] = item["reason"]
+        item["payload"] = payload
+        emit(payload)
+
+    for index, item in results.items():
+        record(index, item)
+    pending = [i for i in range(len(targets)) if i not in results]
+    if pending:
+        with ThreadPoolExecutor(max_workers=len(pending)) as pool:
+            for future in as_completed([pool.submit(ask, i) for i in pending]):
+                index, item = future.result()
+                results[index] = item
+                record(index, item)
+    codes = {item["code"] for item in results.values()}
+    final = next(code for code in ASK_MANY_EXIT_ORDER if code in codes or code == ASK_EXIT_OK)
+    emit(
+        {
+            "result": ASK_RESULT_NAMES[final],
+            "targets": [results[i]["payload"] for i in range(len(targets))],
+        }
+    )
+    return final
+
+
 def main(argv: list[str] | None = None) -> int:
     # When argv is provided (tests), temporarily replace sys.argv for --daemon.
     restore_argv = False
@@ -13131,6 +13313,17 @@ def main(argv: list[str] | None = None) -> int:
         return ASK_EXIT_NOT_SENT
     if turn_ask is not None:
         return run_turn_ask(herdr=herdr, opts=turn_ask)
+
+    try:
+        turn_ask_many = extract_turn_ask_many_argv(raw_argv)
+    except TurnAskHelp:
+        return 0
+    except RuntimeError as err:
+        print(str(err), file=sys.stderr)
+        print(json.dumps({"result": "not_sent", "targets": [], "reason": str(err)}, ensure_ascii=False))
+        return ASK_EXIT_NOT_SENT
+    if turn_ask_many is not None:
+        return run_turn_ask_many(herdr=herdr, opts=turn_ask_many)
 
     turn_spawn = extract_turn_spawn_argv(raw_argv)
     if turn_spawn is not None:

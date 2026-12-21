@@ -8481,3 +8481,139 @@ class TurnAskTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(payload["result"], "accepted")
             self.assertGreaterEqual(polls["n"], 6)
+
+
+class TurnAskManyTests(unittest.TestCase):
+    """turn-ask-many: 複数のペインへ同時に問う。herdr はモックする。"""
+
+    PANES = [
+        {"pane_id": "w1:p1", "label": "alpha", "agent_status": "idle"},
+        {"pane_id": "w1:p2", "label": "beta", "agent_status": "idle"},
+    ]
+
+    def _run(self, argv, *, answer=None, prompt_error=None, panes=None):
+        """``answer(pane, text)`` writes the reply; ``prompt_error(pane)`` → exception or None."""
+        panes = self.PANES if panes is None else panes
+        prompts: list[list[str]] = []
+        lock = __import__("threading").Lock()
+
+        def fake_json(_herdr, args, env=None):
+            if args[:2] == ["pane", "list"]:
+                return {"result": {"panes": [dict(p) for p in panes]}}
+            raise AssertionError(args)
+
+        def fake_run(_herdr, args, env=None, allow_empty=False):
+            if args[:2] == ["pane", "list"]:
+                return fake_json(_herdr, args)
+            if args[:2] == ["agent", "prompt"]:
+                with lock:
+                    prompts.append(list(args))
+                err = prompt_error(args[2]) if prompt_error else None
+                if err is not None:
+                    raise err
+                if answer is not None:
+                    answer(args[2], args[3])
+                return {"result": {}}
+            raise AssertionError(args)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                mock.patch.object(turns.time, "sleep"), \
+                mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 0), \
+                mock.patch.object(turns, "ASK_SETTLE_WAIT_MS", 0), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = turns.main(argv)
+        lines = [json.loads(line) for line in out.getvalue().strip().splitlines() if line.startswith("{")]
+        return code, lines, prompts, err.getvalue()
+
+    def _writer(self, outs: dict[str, Path]):
+        def answer(pane, text):
+            nonce = text.split("照合用の値だけにします: ", 1)[1].splitlines()[0]
+            outs[pane].write_text(f"{nonce}\n{pane} の回答\nANSWER_END\n", encoding="utf-8")
+        return answer
+
+    def test_two_targets_in_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md"}
+            code, lines, prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"alpha={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                 "--prompt", "質問", "--timeout-min", "0.05"],
+                answer=self._writer(outs),
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(len(lines), 3)
+            summary = lines[-1]
+            self.assertEqual(summary["result"], "accepted")
+            self.assertEqual([t["target"] for t in summary["targets"]], ["alpha", "w1:p2"])
+            self.assertEqual([t["pane"] for t in summary["targets"]], ["w1:p1", "w1:p2"])
+            self.assertEqual(len({t["nonce"] for t in summary["targets"]}), 2)
+            self.assertEqual(sorted(p[2] for p in prompts), ["w1:p1", "w1:p2"])
+            self.assertTrue(all(p[-1] == "--require-idle" for p in prompts))
+
+    def test_one_delivery_unknown_does_not_stop_the_other(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md"}
+            code, lines, _prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}",
+                 "--prompt", "質問", "--timeout-min", "0.05"],
+                answer=self._writer(outs),
+                prompt_error=lambda pane: RuntimeError("boom") if pane == "w1:p2" else None,
+            )
+            self.assertEqual(code, 3)
+            results = {t["pane"]: t["result"] for t in lines[-1]["targets"]}
+            self.assertEqual(results, {"w1:p1": "accepted", "w1:p2": "delivery_unknown"})
+
+    def test_same_pane_twice_sends_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, lines, prompts, err = self._run(
+                ["turn-ask-many", "--to", f"alpha={tmp}/a.md", "--to", f"w1:p1={tmp}/b.md", "--prompt", "q"],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(prompts, [])
+            self.assertEqual(lines[-1]["result"], "not_sent")
+            self.assertIn("同じペイン", err)
+
+    def test_missing_target_is_not_sent_and_others_go_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {"w1:p1": Path(tmp) / "a.md"}
+            code, lines, prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"nobody={tmp}/x.md",
+                 "--prompt", "q", "--timeout-min", "0.05"],
+                answer=self._writer(outs),
+            )
+            self.assertEqual(code, 2)
+            results = [t["result"] for t in lines[-1]["targets"]]
+            self.assertEqual(results, ["accepted", "not_sent"])
+            self.assertEqual([p[2] for p in prompts], ["w1:p1"])
+
+    def test_bad_arguments_send_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ["--to", f"w1:p1={tmp}/a.md", "--prompt", "q"],  # only one
+                ["--to", f"w1:p1={tmp}/a.md", "--to", f"w1:p2={tmp}/a.md", "--prompt", "q"],  # same out
+                ["--to", "w1:p1=a.md", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"],  # relative
+                ["--to", f"w1:p1={tmp}/a.md", "--to", f"w1:p2={tmp}/b.md"],  # no question
+                ["--to", "w1:p1", "--to", f"w1:p2={tmp}/b.md", "--prompt", "q"],  # no out
+            ]
+            for extra in cases:
+                with self.subTest(extra=extra):
+                    code, lines, prompts, _err = self._run(["turn-ask-many", *extra])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(prompts, [])
+                    self.assertEqual(lines[-1]["result"], "not_sent")
+
+    def test_per_target_question_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q = Path(tmp) / "q_beta.md"
+            q.write_text("ベータだけの問い", encoding="utf-8")
+            outs = {"w1:p1": Path(tmp) / "a.md", "w1:p2": Path(tmp) / "b.md"}
+            code, _lines, prompts, _err = self._run(
+                ["turn-ask-many", "--to", f"w1:p1={outs['w1:p1']}", "--to", f"w1:p2={outs['w1:p2']}={q}",
+                 "--prompt", "共通の問い", "--timeout-min", "0.05"],
+                answer=self._writer(outs),
+            )
+            self.assertEqual(code, 0)
+            texts = {p[2]: p[3] for p in prompts}
+            self.assertTrue(texts["w1:p1"].startswith("共通の問い"))
+            self.assertTrue(texts["w1:p2"].startswith("ベータだけの問い"))
