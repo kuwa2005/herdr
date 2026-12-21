@@ -9167,7 +9167,8 @@ class TurnNotifyTests(unittest.TestCase):
         return turns.HerdrCommandError("x", returncode=1, stdout="", stderr=stderr)
 
     def _run(self, argv, *, statuses=("idle",), prompt_results=(None,), wait_error=None, pane_id="w1:p1",
-             queue=False, enqueue_result=None, queue_states=("queued",), agent_get="idle"):
+             queue=False, enqueue_result=None, queue_states=("queued",), agent_get="idle",
+             dequeue_refused=False):
         """``statuses`` is read one per ``pane list`` (the last repeats).
 
         ``prompt_results`` are raised (exceptions) or ignored, one per prompt.
@@ -9214,7 +9215,7 @@ class TurnNotifyTests(unittest.TestCase):
                     pass
                 return {"result": {"items": [{"id": "q7", "pane_id": pane_id, "state": last_queue[0]}]}}
             if args[:2] == ["agent", "dequeue"]:
-                if last_queue[0] != "queued":
+                if last_queue[0] != "queued" or dequeue_refused:
                     raise self._err("queue_item_not_queued")
                 last_queue[0] = "cancelled"
                 return {"result": {"item": {"id": "q7", "state": "cancelled"}}}
@@ -9311,6 +9312,37 @@ class TurnNotifyTests(unittest.TestCase):
             queue=True, queue_states=("delivered",),
         )
         self.assertEqual((code, payload["result"]), (0, "sent"))
+
+    def test_wait_delivered_timeout_while_typing_is_unknown_and_says_it_will_arrive(self) -> None:
+        code, payload, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0"],
+            queue=True, queue_states=("delivering",),
+        )
+        self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+        self.assertIn("届く見込み", payload["reason"])
+
+    def test_wait_delivered_timeout_whose_cancel_keeps_failing_warns_it_may_arrive(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-delivered", "--wait-min", "0"],
+            queue=True, queue_states=("queued",), dequeue_refused=True,
+        )
+        self.assertEqual((code, payload["result"]), (3, "delivery_unknown"))
+        self.assertIn("後から届くことがある", payload["reason"])
+        self.assertEqual(len([c for c in calls if c[:2] == ["agent", "dequeue"]]), 2)
+
+    def test_new_refusal_codes_mean_not_typed(self) -> None:
+        for code in ("agent_user_drafting", "agent_settling"):
+            with self.subTest(code=code):
+                self.assertIsNotNone(turns.turn_ask_refusal(self._err(code)))
+                self.assertIn(code, turns.PROMPT_REFUSED_BUSY_CODES)
+
+    def test_user_drafting_refusal_waits_again(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x", "--wait-min", "1"],
+            prompt_results=(self._err("agent_user_drafting"), None),
+        )
+        self.assertEqual((code, payload["result"]), (0, "sent"))
+        self.assertEqual(len(self._prompts(calls)), 2)
 
     def test_server_refusal_of_enqueue_is_not_sent(self) -> None:
         code, payload, *_ = self._run(

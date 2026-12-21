@@ -117,6 +117,17 @@ class SafeUpdateTests(unittest.TestCase):
             env={**os.environ, "FAKE_HERDR_STATE": str(self.state)},
         ).stdout.strip()
 
+    def test_version_mismatch_warns_that_rollback_returns_the_installed_version(self) -> None:
+        (self.state / "server_version").write_text("0.9.0\n", encoding="utf-8")
+        proc = self._run("--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("warning:", proc.stdout)
+        self.assertIn("would come back as", proc.stdout)
+        proc = self._run("--dry-run")
+        (self.state / "server_version").write_text("1.0.0\n", encoding="utf-8")
+        proc = self._run("--dry-run")
+        self.assertNotIn("warning:", proc.stdout)
+
     def test_dry_run_changes_nothing(self) -> None:
         proc = self._run("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)

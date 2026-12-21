@@ -5555,7 +5555,9 @@ class PromptNotSent(RuntimeError):
     """herdr refused before typing and the caller does not allow a fallback."""
 
 
-PROMPT_REFUSED_BUSY_CODES = {"agent_not_idle", "agent_blocked"}
+# agent_user_drafting: the user has unsent typed input in that pane.
+# agent_settling: queued input was just typed there; its turn has not settled.
+PROMPT_REFUSED_BUSY_CODES = {"agent_not_idle", "agent_blocked", "agent_user_drafting", "agent_settling"}
 _REQUIRE_IDLE_FALLBACK_WARNED = threading.Event()
 
 
@@ -12797,6 +12799,8 @@ ASK_EXIT_DELIVERY_UNKNOWN = 3
 # herdr refused before typing anything (agent prompt --require-idle).
 ASK_REFUSED_BEFORE_INPUT = {
     "agent_not_idle": "相手が idle / done でない",
+    "agent_user_drafting": "利用者がそのペインで打ちかけ（Enter を押すまで送らない）",
+    "agent_settling": "キューから入れた直前の連絡のターンが終わっていない",
     "agent_blocked": "相手が確認待ち（blocked）",
     "capability_unavailable": "稼働中の herdr サーバーが --require-idle に対応していない（新しい herdr でサーバーを起動し直す。それまでは旧環境の手順で問う）",
     # The server resolves the target before writing anything (agents.rs).
@@ -13417,7 +13421,7 @@ NOTIFY_RESULT_NAMES = {
 # Queued in the server's agent input queue (exit code 0, result "queued").
 NOTIFY_EXIT_QUEUED = 100
 # Refusals that only mean "someone else got there first": wait again.
-NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked"}
+NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked", "agent_user_drafting", "agent_settling"}
 # Reason prefix when --skip-blocked gave up on a blocked pane (not sent).
 NOTIFY_SKIPPED_BLOCKED = "agent_blocked"
 
@@ -13584,7 +13588,9 @@ def notify_via_queue(
 
     預けただけなら result は ``queued``（終了コード 0）。*wait_delivered* なら
     届くまで待ち、delivered → sent(0)、expired・cancelled → not_sent(2)、
-    failed・時間切れ → delivery_unknown(3)。
+    failed → delivery_unknown(3)。時間切れはキューから取り消して not_sent(2)。
+    取り消せなかったとき（入力の途中 delivering など）は delivery_unknown(3)
+    で、その連絡は後から届くことがある。
     """
     extra: dict[str, Any] = {}
     if skip_blocked:
@@ -13638,23 +13644,28 @@ def notify_via_queue(
     if state == "failed":
         return ASK_EXIT_DELIVERY_UNKNOWN, "キューからの入力が失敗した（再送しない）", target, extra
     # Timed out while still queued: take it back so it cannot arrive later.
-    try:
-        herdr_json(herdr, ["agent", "dequeue", queue_id], env=env)
-        extra["queue_state"] = "cancelled"
-        return ASK_EXIT_NOT_SENT, f"--wait-min の間に届かなかったので取り消した（{queue_id}）", target, extra
-    except RuntimeError:
-        pass
-    # It may have been typed in the meantime: report what the queue says now.
-    try:
-        listed = herdr_json(herdr, ["agent", "queue", "--id", queue_id], env=env)
-        items = (listed.get("result") or {}).get("items") or []
-        state = str(items[0].get("state")) if items else state
-    except RuntimeError:
-        pass
+    for _attempt in range(2):
+        try:
+            herdr_json(herdr, ["agent", "dequeue", queue_id], env=env)
+            extra["queue_state"] = "cancelled"
+            return ASK_EXIT_NOT_SENT, f"--wait-min の間に届かなかったので取り消した（{queue_id}）", target, extra
+        except RuntimeError:
+            pass
+        # It may be going out right now: report what the queue says.
+        try:
+            listed = herdr_json(herdr, ["agent", "queue", "--id", queue_id], env=env)
+            items = (listed.get("result") or {}).get("items") or []
+            state = str(items[0].get("state")) if items else "missing"
+        except RuntimeError:
+            state = "unknown"
+        if state != "queued":
+            break
     extra["queue_state"] = state
     if state == "delivered":
         return ASK_EXIT_OK, None, target, extra
-    return ASK_EXIT_DELIVERY_UNKNOWN, f"取り消せず、届いたかも分からない（再送しない: {queue_id}）", target, extra
+    if state == "delivering":
+        return ASK_EXIT_DELIVERY_UNKNOWN, f"入力の途中だったので取り消せない（このあと届く見込み。再送しない: {queue_id}）", target, extra
+    return ASK_EXIT_DELIVERY_UNKNOWN, f"取り消せず、届いたかも分からない（キューの状態 {state}。後から届くことがある。再送しない: {queue_id}）", target, extra
 
 
 def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
