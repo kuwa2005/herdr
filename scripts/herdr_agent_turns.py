@@ -12914,6 +12914,54 @@ def turn_ask_pane_status(
     return status, resolved
 
 
+# One server-side wait is capped so a status the wait cannot see (a label
+# moving to another pane, a pane closing) is still noticed by the re-check.
+ASK_EVENT_WAIT_CHUNK_S = 30.0
+
+
+def wait_agent_settle_event(
+    herdr: str,
+    pane_id: str | None,
+    max_s: float,
+    *,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    env: dict[str, str | None] | None = None,
+) -> None:
+    """Block until *pane_id* leaves working/blocked, or at most *max_s*.
+
+    Uses ``herdr agent wait`` (the server wakes it on the status event) instead
+    of a fixed sleep, so a busy pane is noticed as soon as it settles. Only a
+    hint for the caller's loop: the caller re-reads the status either way. When
+    the wait cannot be used (no pane id, an older herdr, a closed pane) it falls
+    back to the old fixed sleep, so a failing wait never spins.
+    """
+    if max_s <= 0:
+        return
+    if not pane_id:
+        time.sleep(min(poll_seconds, max_s))
+        return
+    timeout_ms = max(1, int(min(max_s, ASK_EVENT_WAIT_CHUNK_S) * 1000))
+    started = time.monotonic()
+    try:
+        herdr_run(
+            herdr,
+            [
+                "agent", "wait", pane_id,
+                "--until", "idle", "--until", "done", "--until", "unknown",
+                "--timeout", str(timeout_ms),
+            ],
+            env=env,
+            allow_empty=True,
+        )
+        return
+    except (RuntimeError, OSError):
+        pass
+    # A timeout already spent its time; a quick failure must not busy-loop.
+    left = poll_seconds - (time.monotonic() - started)
+    if left > 0:
+        time.sleep(min(left, max_s))
+
+
 def wait_turn_ask_sendable(
     herdr: str,
     pane: str,
@@ -12922,11 +12970,17 @@ def wait_turn_ask_sendable(
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
 ) -> tuple[str, str | None]:
-    """idle / done になるまで待つ。unknown・欠落・取得失敗は待たずに返す。"""
+    """idle / done になるまで待つ。unknown・欠落・取得失敗は待たずに返す。
+
+    待つ間はサーバーの状態イベント（``herdr agent wait``）で起こしてもらう。
+    """
     deadline = time.monotonic() + timeout_s
     status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
-    while status in ASK_BUSY and time.monotonic() < deadline:
-        time.sleep(poll_seconds)
+    while status in ASK_BUSY:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        wait_agent_settle_event(herdr, pane_id, left, poll_seconds=poll_seconds, env=env)
         status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
     return status, pane_id
 
@@ -13214,6 +13268,146 @@ def run_turn_ask(*, herdr: str, opts: dict[str, Any]) -> int:
     except Exception as exc:
         code = ASK_EXIT_DELIVERY_UNKNOWN if prompt_called[0] else ASK_EXIT_NOT_SENT
         return finish(code, f"turn-ask failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# turn-notify: a one-way message. Waits (on status events) until the pane is
+# idle / done, then sends with --require-idle. Never interrupts, never pastes
+# into a busy pane's input, and does not wait for or read any answer.
+# ---------------------------------------------------------------------------
+
+NOTIFY_DEFAULT_WAIT_MIN = 30.0
+NOTIFY_RESULT_NAMES = {
+    ASK_EXIT_OK: "sent",
+    ASK_EXIT_NOT_SENT: "not_sent",
+    ASK_EXIT_DELIVERY_UNKNOWN: "delivery_unknown",
+}
+# Refusals that only mean "someone else got there first": wait again.
+NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked"}
+
+
+def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
+    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N]``。"""
+    if not argv or argv[0] not in {"turn-notify", "/turn-notify"}:
+        return None
+    parser = argparse.ArgumentParser(prog="herdr-turns turn-notify", allow_abbrev=False)
+    parser.add_argument("--pane", required=True, help="pane_id またはラベル")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--text", help="送る本文")
+    src.add_argument("--text-file", type=Path, help="送る本文のファイル")
+    parser.add_argument(
+        "--wait-min",
+        type=float,
+        default=NOTIFY_DEFAULT_WAIT_MIN,
+        help="相手が idle / done になるのを待つ上限（分）",
+    )
+    parser.add_argument("--herdr", help=argparse.SUPPRESS)
+
+    def _error(message: str) -> None:
+        raise RuntimeError(f"turn-notify: {message}")
+
+    parser.error = _error  # type: ignore[method-assign]
+    try:
+        ns = parser.parse_args(argv[1:])
+    except RuntimeError:
+        raise
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            raise TurnAskHelp() from exc
+        raise RuntimeError("turn-notify: invalid arguments") from exc
+    return vars(ns)
+
+
+def emit_turn_notify_result(code: int, *, pane: str, reason: str | None = None, waited_s: float | None = None) -> None:
+    payload: dict[str, Any] = {"result": NOTIFY_RESULT_NAMES.get(code, "delivery_unknown"), "pane": pane}
+    if waited_s is not None:
+        payload["waited_s"] = round(waited_s, 1)
+    if reason:
+        payload["reason"] = reason
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def notify_turn_pane(
+    herdr: str,
+    pane: str,
+    text: str,
+    wait_s: float,
+    *,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    env: dict[str, str | None] | None = None,
+    prompt_called: list[bool] | None = None,
+) -> tuple[int, str | None, str]:
+    """(終了コード, 理由, 解決した pane)。送れたら理由は None。"""
+    deadline = time.monotonic() + wait_s
+    target = pane
+    while True:
+        left = max(deadline - time.monotonic(), 0.0)
+        status, pane_id = wait_turn_ask_sendable(herdr, pane, left, poll_seconds=poll_seconds, env=env)
+        target = pane_id or pane
+        if status not in ASK_SENDABLE or not pane_id:
+            if status in ASK_SENDABLE and not pane_id:
+                status = ASK_STATUS_MISSING
+            return ASK_EXIT_NOT_SENT, turn_ask_not_sendable_reason(pane, status), target
+        if prompt_called is not None:
+            prompt_called[0] = True
+        try:
+            herdr_run(herdr, ["agent", "prompt", pane_id, text, "--require-idle"], env=env, allow_empty=True)
+            return ASK_EXIT_OK, None, target
+        except FileNotFoundError as exc:
+            return ASK_EXIT_NOT_SENT, f"herdr を起動できない（送っていない）: {exc}", target
+        except OSError as exc:
+            return ASK_EXIT_DELIVERY_UNKNOWN, f"prompt の呼び出しで異常（再送しない）: {exc}", target
+        except RuntimeError as exc:
+            refused = turn_ask_refusal(exc)
+            if refused is None:
+                return (
+                    ASK_EXIT_DELIVERY_UNKNOWN,
+                    f"prompt が失敗した（再送しない）: {_turn_ask_error_text(exc)}",
+                    target,
+                )
+            if herdr_command_error_code(exc) in NOTIFY_RETRY_REFUSALS and time.monotonic() < deadline:
+                # Status raced: the pane got busy between the check and the send.
+                continue
+            return ASK_EXIT_NOT_SENT, f"herdr が入力の前に断った（送っていない）: {refused}", target
+
+
+def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
+    pane = str(opts.get("pane") or "").strip()
+    raw_wait = opts.get("wait_min")
+    wait_min = NOTIFY_DEFAULT_WAIT_MIN if raw_wait is None else float(raw_wait)
+    started = time.monotonic()
+    called = [False]
+
+    def finish(code: int, reason: str | None, resolved: str | None = None) -> int:
+        if reason:
+            print(f"turn-notify: {reason}", file=sys.stderr)
+        emit_turn_notify_result(
+            code, pane=resolved or pane, reason=reason, waited_s=time.monotonic() - started
+        )
+        return code
+
+    try:
+        if not pane:
+            return finish(ASK_EXIT_NOT_SENT, "--pane is required")
+        if not math.isfinite(wait_min) or wait_min < 0:
+            return finish(ASK_EXIT_NOT_SENT, "--wait-min must be zero or positive")
+        try:
+            if opts.get("text") is not None:
+                text = str(opts["text"])
+            else:
+                text = Path(opts["text_file"]).read_text(encoding="utf-8")
+        except OSError as err:
+            return finish(ASK_EXIT_NOT_SENT, f"cannot read --text-file: {err}")
+        if not text.strip():
+            return finish(ASK_EXIT_NOT_SENT, "text is empty")
+        code, reason, resolved = notify_turn_pane(
+            herdr, pane, text.rstrip("\n"), wait_min * 60, prompt_called=called
+        )
+        return finish(code, reason, resolved)
+    except Exception as exc:
+        # Only an exception after a prompt call can mean the text reached the pane.
+        code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
+        return finish(code, f"turn-notify failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -13507,6 +13701,17 @@ def main(argv: list[str] | None = None) -> int:
         return ASK_EXIT_NOT_SENT
     if turn_ask is not None:
         return run_turn_ask(herdr=herdr, opts=turn_ask)
+
+    try:
+        turn_notify = extract_turn_notify_argv(raw_argv)
+    except TurnAskHelp:
+        return 0
+    except RuntimeError as err:
+        print(str(err), file=sys.stderr)
+        emit_turn_notify_result(ASK_EXIT_NOT_SENT, pane="", reason=str(err))
+        return ASK_EXIT_NOT_SENT
+    if turn_notify is not None:
+        return run_turn_notify(herdr=herdr, opts=turn_notify)
 
     try:
         turn_ask_many = extract_turn_ask_many_argv(raw_argv)
