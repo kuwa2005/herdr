@@ -5617,6 +5617,11 @@ def wait_target_not_busy(
         time.sleep(poll_seconds)
 
 
+# Longest single server-side wait while a prompted agent is working (see
+# prompt_and_wait). Also how late a stop request can be noticed in that phase.
+POST_PROMPT_EVENT_CHUNK_S = 5.0
+
+
 def prompt_and_wait(
     herdr: str,
     target: str,
@@ -5736,6 +5741,13 @@ def prompt_and_wait(
     saw_work = False
     idle_ticks = 0
     was_blocked = False
+    # Between status reads, wait on the server's status events (herdr agent
+    # wait) instead of a fixed sleep, so the end of the turn is noticed at once.
+    # Ticks that count time (the idle grace, the blocked auto-yes retry) stay
+    # one poll long; a working turn waits up to POST_PROMPT_EVENT_CHUNK_S per
+    # read, which also bounds how late a stop request is noticed. An older herdr
+    # falls back to the fixed poll.
+    waiter = _StatusWaiter(herdr, target, poll_seconds=poll_seconds, env=env)
     while time.monotonic() < deadline:
         if stop.is_set():
             raise HubStopRequested(f"stop requested while waiting for {target}")
@@ -5763,7 +5775,11 @@ def prompt_and_wait(
                 with _AGENT_SUBMIT_LOCK:
                     prepare_agent(herdr, target, env=env)
                 return
-        time.sleep(poll_seconds)
+        left = deadline - time.monotonic()
+        if status == "working" or (status == "blocked" and not auto_yes):
+            waiter.wait_change(status, min(left, max(poll_seconds, POST_PROMPT_EVENT_CHUNK_S)))
+        else:
+            waiter.wait_change(status, min(left, poll_seconds))
     raise TimeoutError(
         f"timed out waiting for {target} after prompt "
         f"(saw_work={saw_work}, timeout_ms={timeout_ms})"
@@ -12917,6 +12933,97 @@ ASK_EVENT_WAIT_CHUNK_S = 30.0
 ASK_EVENT_WAIT_GRACE_S = 15.0
 
 
+AGENT_STATUSES = ("idle", "working", "blocked", "done", "unknown")
+
+
+def wait_agent_status_event(
+    herdr: str,
+    target: str | None,
+    until: Iterable[str],
+    max_s: float,
+    *,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    env: dict[str, str | None] | None = None,
+) -> bool:
+    """Block until *target* reaches one of *until*, or at most *max_s*.
+
+    Uses ``herdr agent wait`` (the server wakes it on the status event) instead
+    of a fixed sleep, so a status change is noticed as soon as it happens. It
+    returns at once when the target already matches. Only a hint for the
+    caller's loop: the caller re-reads the status either way. One wait is
+    capped at ``ASK_EVENT_WAIT_CHUNK_S``.
+
+    Returns False when the server-side wait could not be used (no target, an
+    older herdr, a closed pane, a hung client); it then sleeps the rest of
+    *poll_seconds*, so a failing wait never spins, and the caller should go
+    back to fixed polling. A server timeout is a normal end (True).
+    """
+    if max_s <= 0:
+        return True
+    if not target:
+        time.sleep(min(poll_seconds, max_s))
+        return False
+    timeout_ms = max(1, int(min(max_s, ASK_EVENT_WAIT_CHUNK_S) * 1000))
+    args = ["agent", "wait", target]
+    for status in until:
+        args += ["--until", status]
+    args += ["--timeout", str(timeout_ms)]
+    started = time.monotonic()
+    try:
+        herdr_run(
+            herdr,
+            args,
+            env=env,
+            allow_empty=True,
+            timeout_s=timeout_ms / 1000 + ASK_EVENT_WAIT_GRACE_S,
+        )
+        return True
+    except HerdrCommandError as exc:
+        if herdr_command_error_code(exc) == "timeout":
+            return True
+    except (RuntimeError, OSError):
+        pass
+    # A client timeout already spent its time; a quick failure must not busy-loop.
+    left = poll_seconds - (time.monotonic() - started)
+    if left > 0:
+        time.sleep(min(left, max_s))
+    return False
+
+
+class _StatusWaiter:
+    """Sleep between status reads: a server-side event wait while it works,
+    the old fixed *poll_seconds* sleep after the first failure (older herdr)."""
+
+    def __init__(
+        self,
+        herdr: str,
+        target: str | None,
+        *,
+        poll_seconds: float,
+        env: dict[str, str | None] | None = None,
+    ) -> None:
+        self.herdr = herdr
+        self.target = target
+        self.poll_seconds = poll_seconds
+        self.env = env
+        self.events = True
+
+    def wait(self, until: Iterable[str], max_s: float) -> None:
+        if max_s <= 0:
+            return
+        if not self.events or not self.target:
+            time.sleep(min(self.poll_seconds, max_s))
+            return
+        if not wait_agent_status_event(
+            self.herdr, self.target, until, max_s, poll_seconds=self.poll_seconds, env=self.env
+        ):
+            self.events = False
+
+    def wait_change(self, current: str | None, max_s: float) -> None:
+        """Wait until the status is no longer *current* (any other status)."""
+        self.wait([s for s in AGENT_STATUSES if s != current], max_s)
+
+
 def wait_agent_settle_event(
     herdr: str,
     pane_id: str | None,
@@ -12927,38 +13034,11 @@ def wait_agent_settle_event(
 ) -> None:
     """Block until *pane_id* leaves working/blocked, or at most *max_s*.
 
-    Uses ``herdr agent wait`` (the server wakes it on the status event) instead
-    of a fixed sleep, so a busy pane is noticed as soon as it settles. Only a
-    hint for the caller's loop: the caller re-reads the status either way. When
-    the wait cannot be used (no pane id, an older herdr, a closed pane) it falls
-    back to the old fixed sleep, so a failing wait never spins.
+    See ``wait_agent_status_event``; falls back to the old fixed sleep.
     """
-    if max_s <= 0:
-        return
-    if not pane_id:
-        time.sleep(min(poll_seconds, max_s))
-        return
-    timeout_ms = max(1, int(min(max_s, ASK_EVENT_WAIT_CHUNK_S) * 1000))
-    started = time.monotonic()
-    try:
-        herdr_run(
-            herdr,
-            [
-                "agent", "wait", pane_id,
-                "--until", "idle", "--until", "done", "--until", "unknown",
-                "--timeout", str(timeout_ms),
-            ],
-            env=env,
-            allow_empty=True,
-            timeout_s=timeout_ms / 1000 + ASK_EVENT_WAIT_GRACE_S,
-        )
-        return
-    except (RuntimeError, OSError):
-        pass
-    # A timeout already spent its time; a quick failure must not busy-loop.
-    left = poll_seconds - (time.monotonic() - started)
-    if left > 0:
-        time.sleep(min(left, max_s))
+    wait_agent_status_event(
+        herdr, pane_id, ("idle", "done", "unknown"), max_s, poll_seconds=poll_seconds, env=env
+    )
 
 
 def wait_turn_ask_sendable(
@@ -13056,21 +13136,27 @@ def send_turn_ask_prompt(
             raise TurnAskNotSent(f"herdr が入力の前に断った（送っていない）: {refused}") from exc
         raise TurnAskDeliveryUnknown(f"prompt が失敗した: {_turn_ask_error_text(exc)}") from exc
 
+    # Between status reads, wait on the server's status events (herdr agent
+    # wait) instead of a fixed sleep; an older herdr falls back to polling.
+    waiter = _StatusWaiter(herdr, None, poll_seconds=poll_seconds, env=env)
+
     def _status() -> str:
-        status, _pane_id = turn_ask_pane_status(herdr, pane, env=env)
+        status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
+        if pane_id:
+            waiter.target = pane_id
         return status
 
     working_deadline = time.monotonic() + (ASK_WORKING_WAIT_MS / 1000.0)
     while time.monotonic() < working_deadline:
         if _status() == "working":
             break
-        time.sleep(poll_seconds)
+        waiter.wait(("working",), working_deadline - time.monotonic())
 
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while time.monotonic() < deadline:
         if _status() in ASK_SETTLED:
             break
-        time.sleep(poll_seconds)
+        waiter.wait(sorted(ASK_SETTLED), deadline - time.monotonic())
 
     if out is None or nonce is None:
         return
@@ -13081,7 +13167,7 @@ def send_turn_ask_prompt(
     while time.monotonic() < settle_deadline:
         if _status() in ASK_SETTLED:
             return
-        time.sleep(poll_seconds)
+        waiter.wait(sorted(ASK_SETTLED), settle_deadline - time.monotonic())
 
 
 def _turn_ask_unfinished(herdr: str, pane: str, body: str, when: str, env=None) -> str:

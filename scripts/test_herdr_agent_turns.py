@@ -18,6 +18,32 @@ from unittest import mock
 
 from scripts import herdr_agent_turns as turns
 
+_REAL_HERDR_RUN = turns.herdr_run
+_NO_AGENT_WAIT = None
+
+
+def _herdr_run_without_agent_wait(herdr, args, *a, **k):
+    # Unit tests must not reach a real herdr server through the status-event
+    # waits (prompt_and_wait, send_turn_ask_prompt). A test that patches
+    # herdr_run itself replaces this guard; here "agent wait" fails like an
+    # older herdr, so the callers fall back to their fixed (mocked) sleep.
+    if list(args[:2]) == ["agent", "wait"]:
+        raise turns.HerdrCommandError(
+            "agent wait is not available in unit tests", returncode=2, stdout="", stderr=""
+        )
+    return _REAL_HERDR_RUN(herdr, args, *a, **k)
+
+
+def setUpModule() -> None:  # noqa: N802 - unittest hook
+    global _NO_AGENT_WAIT
+    _NO_AGENT_WAIT = mock.patch.object(turns, "herdr_run", side_effect=_herdr_run_without_agent_wait)
+    _NO_AGENT_WAIT.start()
+
+
+def tearDownModule() -> None:  # noqa: N802 - unittest hook
+    if _NO_AGENT_WAIT is not None:
+        _NO_AGENT_WAIT.stop()
+
 
 def isolate_nested_work_root(tmp: str):
     # Keep nested launcher tests independent of the host's /var/tmp mount.
@@ -8344,10 +8370,12 @@ class TurnAskTests(unittest.TestCase):
 
             code, payload, calls, _err = self._run_ask(self._argv(out), panes, on_prompt=on_prompt)
         self.assertEqual(code, 0, payload)
-        waits = [c for c in calls if c[:2] == ["agent", "wait"]]
-        self.assertGreaterEqual(len(waits), 1)
         first_prompt = next(i for i, c in enumerate(calls) if c[:2] == ["agent", "prompt"])
-        self.assertLess(calls.index(waits[-1]), first_prompt)
+        # The busy pane was waited on (status events) before the prompt; waits
+        # after the prompt are the post-send waits (see TurnAskPostSendWaitTests).
+        before = [c for c in calls[:first_prompt] if c[:2] == ["agent", "wait"]]
+        self.assertGreaterEqual(len(before), 1)
+        self.assertIn("idle", before[0])
 
     def test_blocked_after_send_does_not_remind(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -8806,6 +8834,162 @@ class TurnAskManyTests(unittest.TestCase):
         code, _lines, prompts, _err = self._run(["turn-ask-many", "-h"])
         self.assertEqual(code, 0)
         self.assertEqual(prompts, [])
+
+
+class PostSendEventWaitTests(unittest.TestCase):
+    """送った後の待ち（prompt_and_wait の後半、send_turn_ask_prompt）を状態イベントで待つ。"""
+
+    @staticmethod
+    def _herdr_error(code=None, *, returncode=1, stderr=None):
+        if stderr is None:
+            stderr = json.dumps({"error": {"code": code, "message": "m"}})
+        return turns.HerdrCommandError("x", returncode=returncode, stdout="", stderr=stderr)
+
+    def _drive(self, statuses, *, wait_reply=None, auto_yes=True, timeout_ms=5000):
+        """prompt_and_wait を回し、(呼び出しの記録, sleep の引数) を返す。"""
+        status_iter = iter(statuses)
+        last = statuses[-1]
+        calls: list[list[str]] = []
+        sleeps: list[float] = []
+
+        def fake_status(*_a, **_k):
+            value = next(status_iter, last)
+            calls.append(["status", value])
+            return value
+
+        def fake_json(_herdr, args, **_k):
+            calls.append(list(args))
+            return {}
+
+        def fake_run(_herdr, args, **_k):
+            calls.append(list(args))
+            if args[:2] != ["agent", "wait"]:
+                raise AssertionError(args)
+            reply = wait_reply(len([c for c in calls if c[:2] == ["agent", "wait"]])) if wait_reply else None
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
+                mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                mock.patch.object(turns, "agent_status", side_effect=fake_status), \
+                mock.patch.object(turns, "try_auto_yes_for_target") as yes, \
+                mock.patch.object(turns.time, "sleep", side_effect=sleeps.append):
+            turns.prompt_and_wait(
+                "herdr", "w1:p1", "x", timeout_ms=timeout_ms, poll_seconds=1.0, auto_yes=auto_yes
+            )
+        self.yes = yes
+        return calls, sleeps
+
+    @staticmethod
+    def _waits(calls):
+        return [c for c in calls if c[:2] == ["agent", "wait"]]
+
+    def _assert_chunk(self, wait, seconds):
+        # The cap is the chunk, less the few microseconds already spent.
+        timeout_ms = int(wait[wait.index("--timeout") + 1])
+        self.assertLessEqual(timeout_ms, int(seconds * 1000))
+        self.assertGreater(timeout_ms, int(seconds * 1000) - 100)
+
+    def test_working_turn_is_waited_on_with_status_events(self) -> None:
+        calls, sleeps = self._drive(["idle", "idle", "working", "idle"])
+        waits = self._waits(calls)
+        self.assertEqual(len(waits), 1)
+        wait = waits[0]
+        self.assertEqual(wait[:3], ["agent", "wait", "w1:p1"])
+        until = [wait[i + 1] for i, v in enumerate(wait) if v == "--until"]
+        self.assertEqual(sorted(until), ["blocked", "done", "idle", "unknown"])
+        # One wait while working is capped at POST_PROMPT_EVENT_CHUNK_S.
+        self._assert_chunk(wait, turns.POST_PROMPT_EVENT_CHUNK_S)
+        prompt = next(i for i, c in enumerate(calls) if c[:2] == ["agent", "prompt"])
+        self.assertGreater(calls.index(wait), prompt)
+        self.assertEqual(sleeps, [])  # no fixed sleep after the prompt
+
+    def test_server_timeout_keeps_using_events(self) -> None:
+        calls, sleeps = self._drive(
+            ["idle", "idle", "working", "working", "idle"],
+            wait_reply=lambda _n: self._herdr_error("timeout"),
+        )
+        self.assertEqual(len(self._waits(calls)), 2)
+        self.assertEqual(sleeps, [])
+
+    def test_older_herdr_falls_back_to_fixed_polling_once(self) -> None:
+        unsupported = self._herdr_error(returncode=2, stderr="error: unrecognized subcommand 'wait'")
+        calls, sleeps = self._drive(
+            ["idle", "idle", "working", "working", "working", "idle"],
+            wait_reply=lambda _n: unsupported,
+        )
+        # Tried once, then the old 1 s sleep for every later tick.
+        self.assertEqual(len(self._waits(calls)), 1)
+        self.assertGreaterEqual(sleeps.count(1.0), 2)
+
+    def test_idle_grace_ticks_stay_one_poll_long(self) -> None:
+        # Never sees work: the grace counts ticks; each tick waits at most one poll.
+        calls, _sleeps = self._drive(["idle"])
+        waits = self._waits(calls)
+        self.assertEqual(len(waits), turns.DEFAULT_IDLE_GRACE - 1)
+        for wait in waits:
+            self._assert_chunk(wait, 1.0)
+            until = [wait[i + 1] for i, v in enumerate(wait) if v == "--until"]
+            self.assertNotIn("idle", until)
+        # The Enter nudge at the eighth idle tick is unchanged.
+        self.assertEqual(sum(1 for c in calls if c[:2] == ["agent", "send-keys"]), 1)
+
+    def test_blocked_with_auto_yes_retries_every_poll(self) -> None:
+        calls, _sleeps = self._drive(["idle", "idle", "blocked", "blocked", "idle"])
+        self.assertEqual(self.yes.call_count, 2)
+        for wait in self._waits(calls):
+            self._assert_chunk(wait, 1.0)
+
+    def test_blocked_without_auto_yes_waits_a_whole_chunk(self) -> None:
+        calls, _sleeps = self._drive(["idle", "idle", "blocked", "idle"], auto_yes=False)
+        self.yes.assert_not_called()
+        wait = self._waits(calls)[0]
+        self._assert_chunk(wait, turns.POST_PROMPT_EVENT_CHUNK_S)
+
+    def test_stop_request_is_noticed_after_an_event_wait(self) -> None:
+        stop = turns.threading.Event()
+
+        def reply(_n):
+            stop.set()
+            return None
+
+        status_iter = iter(["idle", "idle", "working"])
+        with mock.patch.object(turns, "prepare_agent"), \
+                mock.patch.object(turns, "herdr_json", return_value={}), \
+                mock.patch.object(turns, "herdr_run", side_effect=lambda _h, args, **_k: reply(0)), \
+                mock.patch.object(turns, "agent_status", side_effect=lambda *a, **k: next(status_iter, "working")), \
+                mock.patch.object(turns.time, "sleep"):
+            with self.assertRaises(turns.HubStopRequested):
+                turns.prompt_and_wait("herdr", "w1:p1", "x", timeout_ms=5000, poll_seconds=1.0, stop_event=stop)
+
+    def test_turn_ask_post_send_waits_use_events(self) -> None:
+        phases = iter(["idle", "working", "working", "idle"])
+        calls: list[list[str]] = []
+
+        def fake_pane_status(_herdr, _pane, env=None):
+            return next(phases, "idle"), "w1:p1"
+
+        def fake_run(_herdr, args, **_k):
+            calls.append(list(args))
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "a.md"
+            with mock.patch.object(turns, "turn_ask_pane_status", side_effect=fake_pane_status), \
+                    mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                    mock.patch.object(turns, "ASK_WORKING_WAIT_MS", 60_000), \
+                    mock.patch.object(turns.time, "sleep") as sleep:
+                turns.send_turn_ask_prompt("herdr", "w1:p1", "q", 60_000, out=out, nonce="N", poll_seconds=1.0)
+        self.assertEqual(calls[0][:2], ["agent", "prompt"])
+        waits = [c for c in calls if c[:2] == ["agent", "wait"]]
+        self.assertGreaterEqual(len(waits), 2)
+        until = lambda w: sorted(w[i + 1] for i, v in enumerate(w) if v == "--until")  # noqa: E731
+        self.assertEqual(until(waits[0]), ["working"])
+        self.assertEqual(until(waits[-1]), ["blocked", "done", "idle"])
+        self.assertTrue(all(w[2] == "w1:p1" for w in waits))
+        sleep.assert_not_called()
 
 
 class TurnNotifyTests(unittest.TestCase):
