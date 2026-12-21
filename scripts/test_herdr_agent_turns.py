@@ -6932,6 +6932,39 @@ class TurnForumTests(unittest.TestCase):
         self.assertIn("#4（b）→ a（← #1）: a の停止理由は close", unseen)
         self.assertNotIn("#2（c）", unseen)
 
+    def test_result_json_matches_result_md_without_bodies(self) -> None:
+        forum = self._discussion("a", "b", "c", c={"max_posts": 1})
+        self._take(forum, "a", {"TO": "b", "KIND": "question", "body": "本文Q-秘密"})
+        self._take(forum, "c", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "本文R"})
+        self._take(forum, "a", {"KIND": "close", "body": ""}, wake="w003")
+        self._take(forum, "b", {"TO": "a", "KIND": "rebuttal", "IN_REPLY_TO": "1", "body": "R2"}, wake="w004")
+        self._take(forum, "b", {"TO": "*", "KIND": "question", "body": "全員に聞く"}, wake="w005")
+        forum.members["a"].cursor = 2
+        forum.write_result()
+        md = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertTrue(md.startswith("<!-- herdr-turns/forum-result version=1 -->\n# 協議の結果"))
+        self.assertIn("result.json", md)
+        data = json.loads((forum.run_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["format"], data["version"]), ("herdr-turns/forum-result", 1))
+        legacy = forum.result_data()
+
+        def seqs(lines):
+            return [int(re.match(r"#(\d+)（", line).group(1)) for line in lines]
+
+        self.assertEqual([d["target"] for d in data["disputes"]], seqs(legacy["disputes"]))
+        self.assertEqual([u["seq"] for u in data["unanswered"]], seqs(legacy["unanswered"]))
+        self.assertEqual([a["seq"] for a in data["agreements"]], seqs(legacy["agreements"]))
+        self.assertEqual([f["seq"] for f in data["facts"]], seqs(legacy["facts"]))
+        self.assertNotIn(forum.topic, json.dumps(data, ensure_ascii=False))
+        self.assertEqual([u["seq"] for u in data["unseen_rebuttals"]], [4])
+        self.assertEqual(data["unseen_rebuttals"][0]["stop_reason"], "close")
+        self.assertEqual(len(data["unseen_rebuttals"]), len(forum.unseen_rebuttals()))
+        self.assertEqual([r["code"] for r in data["rejections"]], ["star-question"])
+        self.assertEqual({m["name"]: m["stop_reason"] for m in data["members"]}["c"], "発言の上限")
+        text = json.dumps(data, ensure_ascii=False)
+        for body in ("本文Q-秘密", "本文R", "全員に聞く", "の役割"):
+            self.assertNotIn(body, text)
+
     def test_block_rules(self) -> None:
         forum = self._discussion("a", "b", "c")
         self._take(forum, "b", {"TO": "a", "KIND": "question", "body": "Q"})
@@ -7020,6 +7053,12 @@ class TurnForumTests(unittest.TestCase):
         result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
         self.assertIn("sk-api-key", result)
         self.assertIn(str(forum.run_dir / "outbox" / "a" / "w001.md"), result)
+        data = json.loads((forum.run_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["secret_rejections"], [{"member": "a", "wake": "w001", "block": 1, "pattern": "sk-api-key"}]
+        )
+        self.assertNotIn(secret, json.dumps(data, ensure_ascii=False))
+        self.assertNotIn("鍵は", json.dumps(data, ensure_ascii=False))
         # The outbox keeps the value for the moderator to check; nothing deletes it.
         self.assertIn(secret, (forum.run_dir / "outbox" / "a" / "w001.md").read_text(encoding="utf-8"))
 

@@ -10739,6 +10739,13 @@ FORUM_REJECT_LABELS = {
     "other": "その他",
 }
 
+# RESULT.md (first line, an HTML comment) and result.json carry this format
+# and version. Bump the version when a reader could break or misread: a
+# RESULT.md heading or list-line shape changes, or a result.json key is
+# removed, renamed or changes meaning. Adding a new result.json key, or a new
+# RESULT.md section, keeps the version.
+FORUM_RESULT_FORMAT = "herdr-turns/forum-result"
+FORUM_RESULT_VERSION = 1
 FORUM_OUTCOME_TITLES = {
     "quiet": "配達する仕事が無くなった",
     "all-closed": "全員が close または上限に達した",
@@ -12000,9 +12007,117 @@ class ForumRun:
                     )
         return items
 
+    def result_json(self) -> dict[str, Any]:
+        """Machine-readable result (result.json): post numbers, no post bodies.
+
+        Same judgments as RESULT.md (``result_data`` / ``unseen_rebuttals``),
+        with identifiers instead of text, so readers need not parse Markdown.
+        """
+        by_seq = {p.seq: p for p in self.posts}
+        last_by_sender: dict[str, int] = {}
+        for p in self.posts:
+            last_by_sender[p.sender] = p.seq
+        agreements: list[dict[str, Any]] = []
+        close_pass_agrees: list[dict[str, Any]] = []
+        for target in self.posts:
+            agreers = sorted({p.sender for p in self.posts if p.kind == "agree" and p.reply_to == target.seq})
+            if not agreers:
+                continue
+            item = {"seq": target.seq, "sender": target.sender, "kind": target.kind, "agreed_by": agreers}
+            (close_pass_agrees if target.kind in {"close", "pass"} else agreements).append(item)
+        disputes: list[dict[str, Any]] = []
+        for r in self.posts:
+            if r.kind != "rebuttal" or r.reply_to not in by_seq:
+                continue
+            target = by_seq[r.reply_to]
+            settled = any(
+                p.kind == "agree" and p.reply_to == r.seq and p.sender == target.sender for p in self.posts
+            )
+            if not settled:
+                disputes.append(
+                    {
+                        "target": target.seq,
+                        "rebuttal": r.seq,
+                        "last_posts": {
+                            name: last_by_sender[name]
+                            for name in (target.sender, r.sender)
+                            if name in last_by_sender
+                        },
+                    }
+                )
+        unanswered = [
+            {
+                "seq": q.seq,
+                "sender": q.sender,
+                "to": q.to,
+                # Runner wording only (absent, unreachable, wake limit), never post text.
+                "cannot_answer": (self.cannot_answer_reason(q.to) if q.to != FORUM_BROADCAST else "") or None,
+            }
+            for q in self.posts
+            if q.kind == "question" and not self.answered(q)
+        ]
+        facts = [
+            {
+                "seq": f.seq,
+                "sender": f.sender,
+                "unverified": f.source.strip().lower() == "unverified",
+                "disputed_by": [p.seq for p in self.posts if p.kind == "rebuttal" and p.reply_to == f.seq],
+            }
+            for f in self.posts
+            if f.kind == "fact"
+        ]
+        unseen = [
+            {"seq": p.seq, "sender": p.sender, "to": m.name, "reply_to": p.reply_to, "stop_reason": self.stop_reason(m)}
+            for m in self.members.values()
+            for p in self.unread_for(m.name)
+            if p.kind == "rebuttal" and p.to == m.name
+        ]
+        return {
+            "format": FORUM_RESULT_FORMAT,
+            "version": FORUM_RESULT_VERSION,
+            "outcome": self.outcome,
+            "started": self.started,
+            "finished": self.finished,
+            "posts": self.counted_total(),
+            "total_posts": self.total_posts,
+            "board": len(self.posts),
+            "members": [
+                {
+                    "name": m.name,
+                    "pane": m.pane,
+                    "label": m.label,
+                    "state": m.state,
+                    "wakes": m.wakes,
+                    "max_wakes": m.max_wakes,
+                    "posts": m.posts,
+                    "max_posts": m.max_posts,
+                    "star_posts": m.star_posts,
+                    "closed": m.closed,
+                    "stop_reason": self.stop_reason(m),
+                    "opens": [p.seq for p in self.posts if p.sender == m.name and p.kind in {"open", "pass"}],
+                    "unread": len([p for p in self.unread_for(m.name) if p.kind in FORUM_COUNTED_KINDS]),
+                }
+                for m in self.members.values()
+            ],
+            "agreements": agreements,
+            "close_pass_agrees": close_pass_agrees,
+            "disputes": disputes,
+            "unanswered": unanswered,
+            "facts": facts,
+            "rejections": [
+                {k: r[k] for k in ("member", "wake", "block", "code")} for r in self.rejections
+            ],
+            "unseen_rebuttals": unseen,
+            "uncollected": [{"member": name, "wake": wake} for name, wake in self.uncollected.items()],
+            "secret_rejections": [
+                {k: h[k] for k in ("member", "wake", "block", "pattern") if k in h} for h in self.secret_hits
+            ],
+        }
+
     def write_result(self) -> None:
         data = self.result_data()
         lines = [
+            f"<!-- {FORUM_RESULT_FORMAT} version={FORUM_RESULT_VERSION} -->",
             "# 協議の結果（進行役向け）",
             "",
             f"- 議題: {forum_topic_title(self.topic)}",
@@ -12079,6 +12194,7 @@ class ForumRun:
                 f"投稿: {self.run_dir / 'posts'}",
                 f"掲示板: {self.run_dir / 'board.jsonl'}",
                 f"ログ: {self.run_dir / 'forum.log'}",
+                f"機械向けの結果: {self.run_dir / 'result.json'}（{FORUM_RESULT_FORMAT} version {FORUM_RESULT_VERSION}。投稿番号だけで本文は無い）",
             ],
         )
         lines += [
@@ -12089,6 +12205,12 @@ class ForumRun:
             "",
         ]
         (self.run_dir / "RESULT.md").write_text("\n".join(lines), encoding="utf-8")
+        try:
+            tmp = self.run_dir / "result.json.tmp"
+            tmp.write_text(json.dumps(self.result_json(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.run_dir / "result.json")
+        except OSError as err:
+            print(f"turn-forum: result.json に書き込めません: {err}", file=sys.stderr, flush=True)
         draft = self.run_dir / "draft.md"
         if not draft.exists():
             draft.write_text(
