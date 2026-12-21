@@ -3941,7 +3941,7 @@ class LeaderHubOrgAndScheduleTests(unittest.TestCase):
             turns, "prompt_and_wait", side_effect=fake_prompt_and_wait
         ), mock.patch.object(
             turns, "agent_read_text", side_effect=lambda h, t, **k: f"screen-{t}"
-        ):
+        ), mock.patch.object(turns, "interrupt_agent_if_busy"):  # never touch a real herdr
             results = turns.run_hub_assignment_wave(
                 herdr="herdr",
                 assignments=wave,
@@ -4186,7 +4186,8 @@ class LeaderHubOrgAndScheduleTests(unittest.TestCase):
         ), mock.patch.object(turns, "agent_read_text", side_effect=fake_read), \
                 mock.patch.object(
                     turns, "map_hub_slots_to_panes", side_effect=RuntimeError("no panes")
-                ), mock.patch.object(turns, "notify_herdr") as notify:
+                ), mock.patch.object(turns, "interrupt_agent_if_busy"), \
+                mock.patch.object(turns, "notify_herdr") as notify:
             notes = Path(tmp)
             code = turns.run_leader_hub_turns(
                 args, workdir=Path(tmp), notes_dir=notes, start_turn=1,
