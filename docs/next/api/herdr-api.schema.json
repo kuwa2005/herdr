@@ -9325,14 +9325,23 @@
         },
         "QueuedInputState": {
           "description": "State of one queued agent input.",
-          "enum": [
-            "queued",
-            "delivered",
-            "failed",
-            "cancelled",
-            "expired"
-          ],
-          "type": "string"
+          "oneOf": [
+            {
+              "enum": [
+                "queued",
+                "delivered",
+                "failed",
+                "cancelled",
+                "expired"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "delivering",
+              "description": "Text typed, Enter pending: it will arrive; it can no longer be cancelled.",
+              "type": "string"
+            }
+          ]
         },
         "ReadFormat": {
           "enum": [

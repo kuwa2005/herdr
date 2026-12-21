@@ -585,10 +585,13 @@ impl crate::app::App {
                             saw_work: false,
                         },
                     );
-                    self.agent_queue.inflight.push(Inflight {
-                        info: item.info,
-                        completion,
-                    });
+                    let mut info = item.info;
+                    info.state = QueuedInputState::Delivering;
+                    info.position = None;
+                    info.waiting_reason = None;
+                    self.agent_queue
+                        .inflight
+                        .push(Inflight { info, completion });
                 }
                 Err(response) => {
                     let code = super::agents::error_code_of(&response);
@@ -718,6 +721,12 @@ mod tests {
             v["result"]["item"].get("text").is_none(),
             "text is never echoed"
         );
+        assert_eq!(
+            v["result"]["item"]["state"], "delivering",
+            "typed at once, Enter pending"
+        );
+        let refused = f.call(Method::AgentDequeue(AgentDequeueParams { id: id.clone() }));
+        assert_eq!(refused["error"]["code"], "queue_item_not_queued");
         f.settle().await;
         assert!(f.written().contains("hello queue"));
         assert_eq!(f.item(&id)["state"], "delivered");

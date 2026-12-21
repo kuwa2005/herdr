@@ -138,6 +138,8 @@ fn classify_escape(bytes: &[u8]) -> KeyEffect {
         }
         let (shift, alt, ctrl) = (mods & 1 != 0, mods & 2 != 0, mods & 4 != 0);
         return match code {
+            // kitty functional keys (modifiers alone, locks, media) are private-use codes.
+            57344..=63743 => KeyEffect::None,
             13 if !(shift || alt) => KeyEffect::Submit,
             13 | 8 | 9 | 127 => KeyEffect::Edit,
             c if c >= 32 && (!ctrl || alt) => KeyEffect::Edit,
@@ -202,7 +204,10 @@ impl DraftState {
     /// detection flicker) leaves the user's unsent text protected.
     pub fn clear_after_submit(&self) -> bool {
         let last = self.last_submit_ms.load(Ordering::Relaxed);
-        if last != 0 && now_ms().saturating_sub(last) < SUBMIT_TO_WORK_WINDOW_MS {
+        // Text typed after that submit (the next message, started while the
+        // agent had not yet shown work) is a new draft and stays protected.
+        let edited_since = self.last_edit_ms.load(Ordering::Relaxed) > last;
+        if last != 0 && !edited_since && now_ms().saturating_sub(last) < SUBMIT_TO_WORK_WINDOW_MS {
             self.clear();
             true
         } else {
@@ -368,6 +373,29 @@ mod tests {
         d.note_api_submit();
         assert!(d.clear_after_submit());
         assert!(!d.is_drafting(Duration::ZERO));
+    }
+
+    #[test]
+    fn typing_right_after_a_submit_is_kept_when_work_starts() {
+        let d = DraftState::default();
+        d.note(KeyEffect::Submit);
+        std::thread::sleep(Duration::from_millis(3));
+        d.note(KeyEffect::Edit);
+        assert!(
+            !d.clear_after_submit(),
+            "the next message was started after the submit"
+        );
+        assert!(d.is_drafting(Duration::ZERO));
+    }
+
+    #[test]
+    fn kitty_modifier_only_keys_do_not_start_a_draft() {
+        assert_eq!(classify_bytes(b"\x1b[57442u"), KeyEffect::None, "left ctrl");
+        assert_eq!(
+            classify_bytes(b"\x1b[57441;2u"),
+            KeyEffect::None,
+            "left shift"
+        );
     }
 
     #[test]

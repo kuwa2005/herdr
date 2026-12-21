@@ -64,6 +64,8 @@ cli_params! {
 #[serde(rename_all = "snake_case")]
 pub enum QueuedInputState {
     Queued,
+    /// Text typed, Enter pending: it will arrive; it can no longer be cancelled.
+    Delivering,
     Delivered,
     Failed,
     Cancelled,
