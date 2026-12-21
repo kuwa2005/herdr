@@ -12822,14 +12822,14 @@ class TurnAskHelp(Exception):
 
 
 def extract_turn_ask_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-ask --pane ID --out PATH (--prompt TEXT | --prompt-file FILE)``。
+    """``turn-ask --pane ID --out PATH (--prompt TEXT | --prompt-file FILE)``（``--to`` は ``--pane`` の別名）。
 
     turn-ask でなければ None。引数が不正なら RuntimeError。
     """
     if not argv or argv[0] not in {"turn-ask", "/turn-ask"}:
         return None
     parser = argparse.ArgumentParser(prog="herdr-turns turn-ask", allow_abbrev=False)
-    parser.add_argument("--pane", required=True, help="pane_id またはラベル")
+    parser.add_argument("--pane", "--to", dest="pane", required=True, help="pane_id またはラベル（--to は別名）")
     parser.add_argument("--out", required=True, type=Path, help="回答ファイルの絶対パス")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--prompt", help="問いの本文")
@@ -13048,18 +13048,28 @@ def wait_turn_ask_sendable(
     *,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
+    wait_blocked: bool = True,
 ) -> tuple[str, str | None]:
     """idle / done になるまで待つ。unknown・欠落・取得失敗は待たずに返す。
 
     待つ間はサーバーの状態イベント（``herdr agent wait``）で起こしてもらう。
+    ``wait_blocked=False`` なら blocked でも待たずに返す（working の間は待ち、
+    blocked になったら起きて返す）。
     """
     deadline = time.monotonic() + timeout_s
+    busy = ASK_BUSY if wait_blocked else {"working"}
     status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
-    while status in ASK_BUSY:
+    while status in busy:
         left = deadline - time.monotonic()
         if left <= 0:
             break
-        wait_agent_settle_event(herdr, pane_id, left, poll_seconds=poll_seconds, env=env)
+        if wait_blocked:
+            wait_agent_settle_event(herdr, pane_id, left, poll_seconds=poll_seconds, env=env)
+        else:
+            wait_agent_status_event(
+                herdr, pane_id, ("idle", "done", "blocked", "unknown"), left,
+                poll_seconds=poll_seconds, env=env,
+            )
         status, pane_id = turn_ask_pane_status(herdr, pane, env=env)
     return status, pane_id
 
@@ -13369,14 +13379,19 @@ NOTIFY_RESULT_NAMES = {
 }
 # Refusals that only mean "someone else got there first": wait again.
 NOTIFY_RETRY_REFUSALS = {"agent_not_idle", "agent_blocked"}
+# Reason prefix when --skip-blocked gave up on a blocked pane (not sent).
+NOTIFY_SKIPPED_BLOCKED = "agent_blocked"
 
 
 def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
-    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N]``。"""
+    """``turn-notify --pane ID (--text TEXT | --text-file FILE) [--wait-min N] [--skip-blocked]``。
+
+    ``--to`` は ``--pane`` の別名。
+    """
     if not argv or argv[0] not in {"turn-notify", "/turn-notify"}:
         return None
     parser = argparse.ArgumentParser(prog="herdr-turns turn-notify", allow_abbrev=False)
-    parser.add_argument("--pane", required=True, help="pane_id またはラベル")
+    parser.add_argument("--pane", "--to", dest="pane", required=True, help="pane_id またはラベル（--to は別名）")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--text", help="送る本文")
     src.add_argument("--text-file", type=Path, help="送る本文のファイル")
@@ -13385,6 +13400,11 @@ def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
         type=float,
         default=NOTIFY_DEFAULT_WAIT_MIN,
         help="相手が idle / done になるのを待つ上限（分）",
+    )
+    parser.add_argument(
+        "--skip-blocked",
+        action="store_true",
+        help="相手が blocked（確認待ち）なら待たずに送らない（not_sent、reason agent_blocked）",
     )
     parser.add_argument("--herdr", help=argparse.SUPPRESS)
 
@@ -13421,14 +13441,23 @@ def notify_turn_pane(
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     env: dict[str, str | None] | None = None,
     prompt_called: list[bool] | None = None,
+    skip_blocked: bool = False,
 ) -> tuple[int, str | None, str]:
-    """(終了コード, 理由, 解決した pane)。送れたら理由は None。"""
+    """(終了コード, 理由, 解決した pane)。送れたら理由は None。
+
+    *skip_blocked* なら、相手が blocked（確認待ち）のときは待たずに送らない
+    （理由は ``agent_blocked`` で始まる）。
+    """
     deadline = time.monotonic() + wait_s
     target = pane
     while True:
         left = max(deadline - time.monotonic(), 0.0)
-        status, pane_id = wait_turn_ask_sendable(herdr, pane, left, poll_seconds=poll_seconds, env=env)
+        status, pane_id = wait_turn_ask_sendable(
+            herdr, pane, left, poll_seconds=poll_seconds, env=env, wait_blocked=not skip_blocked
+        )
         target = pane_id or pane
+        if skip_blocked and status == "blocked":
+            return ASK_EXIT_NOT_SENT, f"{NOTIFY_SKIPPED_BLOCKED}: {turn_ask_not_sendable_reason(pane, status)}", target
         if status not in ASK_SENDABLE or not pane_id:
             if status in ASK_SENDABLE and not pane_id:
                 status = ASK_STATUS_MISSING
@@ -13452,7 +13481,10 @@ def notify_turn_pane(
                 )
             if prompt_called is not None:
                 prompt_called[0] = False  # refused before typing: nothing was sent
-            if herdr_command_error_code(exc) in NOTIFY_RETRY_REFUSALS and time.monotonic() < deadline:
+            code = herdr_command_error_code(exc)
+            if skip_blocked and code == "agent_blocked":
+                return ASK_EXIT_NOT_SENT, f"{NOTIFY_SKIPPED_BLOCKED}: herdr が入力の前に断った（送っていない）: {refused}", target
+            if code in NOTIFY_RETRY_REFUSALS and time.monotonic() < deadline:
                 # Status raced: the pane got busy between the check and the send.
                 # Pause once so a lasting mismatch cannot turn into a prompt loop.
                 time.sleep(min(poll_seconds, max(deadline - time.monotonic(), 0.0)))
@@ -13490,7 +13522,12 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
         if not text.strip():
             return finish(ASK_EXIT_NOT_SENT, "text is empty")
         code, reason, resolved = notify_turn_pane(
-            herdr, pane, text.rstrip("\r\n"), wait_min * 60, prompt_called=called
+            herdr,
+            pane,
+            text.rstrip("\r\n"),
+            wait_min * 60,
+            prompt_called=called,
+            skip_blocked=bool(opts.get("skip_blocked")),
         )
         return finish(code, reason, resolved)
     except KeyboardInterrupt:

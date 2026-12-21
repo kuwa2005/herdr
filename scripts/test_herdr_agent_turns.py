@@ -7969,6 +7969,9 @@ class TurnAskTests(unittest.TestCase):
         self.assertEqual(opts["prompt"], "hello")
         with self.assertRaises(RuntimeError):
             turns.extract_turn_ask_argv(["turn-ask", "--pane", "w3F:p4"])
+        # --to is an alias of --pane (the same name as turn-ask-many).
+        alias = turns.extract_turn_ask_argv(["turn-ask", "--to", "w3F:p4", "--out", "/tmp/a.md", "--prompt", "hello"])
+        self.assertEqual(alias["pane"], "w3F:p4")
 
     def test_accepts_complete_answer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -9085,6 +9088,63 @@ class TurnNotifyTests(unittest.TestCase):
         sleep.assert_not_called()
         # Nothing is typed while the pane is busy.
         self.assertEqual(calls.index(self._prompts(calls)[0]), len(calls) - 1)
+
+    def test_to_is_an_alias_of_pane(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(["turn-notify", "--to", "worker", "--text", "hi"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self._prompts(calls), [["agent", "prompt", "w1:p1", "hi", "--require-idle"]])
+        self.assertEqual(turns.extract_turn_notify_argv(["turn-notify", "--to", "w1:p1", "--text", "x"])["pane"], "w1:p1")
+        self.assertIs(turns.extract_turn_notify_argv(["turn-notify", "--to", "w1:p1", "--text", "x"])["skip_blocked"], False)
+
+    def test_skip_blocked_does_not_wait_for_a_blocked_pane(self) -> None:
+        code, payload, calls, sleep, err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"], statuses=("blocked", "idle")
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["result"], "not_sent")
+        self.assertTrue(payload["reason"].startswith("agent_blocked"), payload)
+        self.assertEqual(self._prompts(calls), [])
+        self.assertEqual(self._waits(calls), [])
+        sleep.assert_not_called()
+        self.assertIn("agent_blocked", err)
+
+    def test_skip_blocked_stops_when_a_working_pane_turns_blocked(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"],
+            statuses=("working", "blocked", "idle"),
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(payload["reason"].startswith("agent_blocked"), payload)
+        waits = self._waits(calls)
+        self.assertEqual(len(waits), 1)
+        until = [waits[0][i + 1] for i, v in enumerate(waits[0]) if v == "--until"]
+        self.assertIn("blocked", until)  # woken when it turns blocked
+        self.assertEqual(self._prompts(calls), [])
+
+    def test_skip_blocked_still_waits_for_working_and_sends(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"], statuses=("working", "idle")
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["result"], "sent")
+        self.assertEqual(len(self._prompts(calls)), 1)
+
+    def test_skip_blocked_does_not_retry_a_blocked_refusal(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi", "--skip-blocked"],
+            statuses=("idle",),
+            prompt_results=(self._err("agent_blocked"), None),
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(payload["reason"].startswith("agent_blocked"), payload)
+        self.assertEqual(len(self._prompts(calls)), 1)
+
+    def test_default_still_waits_for_a_blocked_pane(self) -> None:
+        code, payload, calls, _sleep, _err = self._run(
+            ["turn-notify", "--pane", "w1:p1", "--text", "hi"], statuses=("blocked", "idle")
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._waits(calls)), 1)
 
     def test_pane_that_stays_busy_is_not_sent(self) -> None:
         code, payload, calls, _sleep, err = self._run(
