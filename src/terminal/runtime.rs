@@ -17,6 +17,11 @@ use crate::layout::PaneId;
 pub struct TerminalRuntime(crate::pane::PaneRuntime);
 
 impl TerminalRuntime {
+    /// Unsent human input in this pane (see `crate::input_draft`).
+    pub fn draft(&self) -> &crate::input_draft::DraftState {
+        self.0.draft()
+    }
+
     pub fn shutdown(self) {
         self.0.shutdown();
     }

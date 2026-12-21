@@ -1,0 +1,737 @@
+//! Per-pane queue of agent input (`agent.enqueue`, `agent.queue`, `agent.dequeue`).
+//!
+//! Senders hand the server a prompt and return at once. The server types it and
+//! presses Enter only when the target agent is idle or done, not blocked, ready,
+//! and the user is not midway through typing in that pane (`crate::input_draft`).
+//! Items for one pane go out in order, one turn at a time: after a delivery the
+//! next item waits until the agent has been seen working and is idle again, or
+//! until `SETTLE_WITHOUT_WORK` passes without any work (commands such as `/clear`
+//! never show a working state).
+//!
+//! The queue lives in server memory. It does not survive a server restart or a
+//! live handoff; callers that must not lose a message check `agent.queue`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::responses::{encode_error, encode_success};
+use crate::api::schema::{
+    AgentDequeueParams, AgentEnqueueParams, AgentPromptParams, AgentQueueParams, QueuedInputInfo,
+    QueuedInputState, ResponseResult,
+};
+
+/// Items waiting per pane before `agent.enqueue` refuses with `queue_full`.
+pub(crate) const MAX_QUEUED_PER_PANE: usize = 32;
+/// Largest accepted text, in bytes.
+pub(crate) const MAX_QUEUED_TEXT_BYTES: usize = 256 * 1024;
+/// Finished items kept for `agent.queue`.
+const MAX_FINISHED: usize = 256;
+/// After a delivery that never showed work, release the pane after this long.
+pub(crate) const SETTLE_WITHOUT_WORK: Duration = Duration::from_secs(20);
+/// Minimum spacing between queue pumps driven by the server loop.
+const PUMP_INTERVAL: Duration = Duration::from_millis(100);
+
+struct QueuedItem {
+    info: QueuedInputInfo,
+    text: String,
+    deadline: Option<Instant>,
+}
+
+struct Inflight {
+    info: QueuedInputInfo,
+    completion: Receiver<std::io::Result<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct PaneGate {
+    delivered_at: Instant,
+    saw_work: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentInputQueue {
+    next_id: u64,
+    queued: VecDeque<QueuedItem>,
+    inflight: Vec<Inflight>,
+    finished: VecDeque<QueuedInputInfo>,
+    gates: HashMap<String, PaneGate>,
+    last_pump: Option<Instant>,
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl AgentInputQueue {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.queued.is_empty() && self.inflight.is_empty()
+    }
+
+    fn finish(
+        &mut self,
+        mut info: QueuedInputInfo,
+        state: QueuedInputState,
+        error: Option<String>,
+    ) {
+        info.state = state;
+        info.position = None;
+        info.waiting_reason = None;
+        info.finished_unix_ms = Some(unix_ms());
+        info.error = error;
+        self.finished.push_back(info);
+        while self.finished.len() > MAX_FINISHED {
+            self.finished.pop_front();
+        }
+    }
+
+    /// The agent in `pane_id` started working: release its one-turn gate once idle.
+    pub(crate) fn note_agent_working(&mut self, pane_id: &str) {
+        if let Some(gate) = self.gates.get_mut(pane_id) {
+            gate.saw_work = true;
+        }
+    }
+
+    fn queued_count(&self, pane_id: &str) -> usize {
+        self.queued
+            .iter()
+            .filter(|item| item.info.pane_id == pane_id)
+            .count()
+    }
+
+    fn gate_open(&self, pane_id: &str, now: Instant) -> bool {
+        if self.inflight.iter().any(|f| f.info.pane_id == pane_id) {
+            return false;
+        }
+        match self.gates.get(pane_id) {
+            None => true,
+            Some(gate) => {
+                gate.saw_work || now.duration_since(gate.delivered_at) >= SETTLE_WITHOUT_WORK
+            }
+        }
+    }
+}
+
+fn waiting_reason_from_code(code: Option<&str>) -> &'static str {
+    match code {
+        Some("agent_blocked") => "agent_blocked",
+        Some("agent_not_idle") => "agent_working",
+        Some("agent_user_drafting") => "user_drafting",
+        Some("agent_not_ready") => "agent_not_ready",
+        _ => "agent_not_found",
+    }
+}
+
+impl crate::app::App {
+    fn prompt_params(pane_id: &str, text: &str) -> AgentPromptParams {
+        AgentPromptParams {
+            target: pane_id.to_owned(),
+            text: text.to_owned(),
+            wait: None,
+            require_idle: true,
+        }
+    }
+
+    /// Why the next item for `pane_id` cannot go out now, or `None` when it can.
+    fn queue_waiting_reason(&self, pane_id: &str, now: Instant) -> Option<String> {
+        if !self.agent_queue.gate_open(pane_id, now) {
+            return Some("settling".into());
+        }
+        let probe = Self::prompt_params(pane_id, " ");
+        match self.validate_agent_prompt(String::new(), &probe) {
+            Ok(_) => None,
+            Err(response) => Some(
+                waiting_reason_from_code(super::agents::error_code_of(&response).as_deref())
+                    .to_owned(),
+            ),
+        }
+    }
+
+    fn describe_queued(&self, now: Instant) -> Vec<QueuedInputInfo> {
+        let mut positions: HashMap<&str, usize> = HashMap::new();
+        let mut reasons: HashMap<String, Option<String>> = HashMap::new();
+        let mut out = Vec::new();
+        for item in &self.agent_queue.queued {
+            let pane = item.info.pane_id.as_str();
+            let position = positions.entry(pane).or_insert(0);
+            *position += 1;
+            let mut info = item.info.clone();
+            info.position = Some(*position);
+            let reason = reasons
+                .entry(pane.to_owned())
+                .or_insert_with(|| self.queue_waiting_reason(pane, now))
+                .clone();
+            info.waiting_reason = if *position == 1 {
+                reason.or_else(|| Some("ready".into()))
+            } else {
+                Some("behind_earlier_items".into())
+            };
+            out.push(info);
+        }
+        out
+    }
+
+    pub(super) fn handle_agent_enqueue(
+        &mut self,
+        id: String,
+        params: AgentEnqueueParams,
+    ) -> String {
+        if params.text.is_empty() {
+            return encode_error(id, "empty_agent_prompt", "queued input must not be empty");
+        }
+        if params.text.len() > MAX_QUEUED_TEXT_BYTES {
+            return encode_error(
+                id,
+                "queued_input_too_large",
+                format!("queued input is limited to {MAX_QUEUED_TEXT_BYTES} bytes"),
+            );
+        }
+        let resolved = match self.resolve_agent_target(&params.target) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return super::responses::encode_error_body(id, self.agent_target_error_body(err))
+            }
+        };
+        let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
+            return encode_error(
+                id,
+                "agent_not_found",
+                format!("agent {} not found", params.target),
+            );
+        };
+        if self.agent_queue.queued_count(&pane_id) >= MAX_QUEUED_PER_PANE {
+            return encode_error(
+                id,
+                "queue_full",
+                format!("{pane_id} already has {MAX_QUEUED_PER_PANE} queued items"),
+            );
+        }
+        self.agent_queue.next_id += 1;
+        let item_id = format!("q{}", self.agent_queue.next_id);
+        let info = QueuedInputInfo {
+            id: item_id.clone(),
+            target: params.target.clone(),
+            pane_id: pane_id.clone(),
+            state: QueuedInputState::Queued,
+            chars: params.text.chars().count(),
+            position: None,
+            waiting_reason: None,
+            enqueued_unix_ms: unix_ms(),
+            finished_unix_ms: None,
+            error: None,
+        };
+        crate::logging::api_input_target(&crate::logging::InputRoute {
+            request_id: &id,
+            method: "agent.enqueue",
+            input_target: &params.target,
+            pane_id: Some(pane_id.as_str()),
+            text_chars: info.chars,
+            key_count: 0,
+            stage: "enqueued",
+            error_code: None,
+        });
+        self.agent_queue.queued.push_back(QueuedItem {
+            info,
+            text: params.text,
+            deadline: params
+                .ttl_secs
+                .map(|secs| Instant::now() + Duration::from_secs(secs)),
+        });
+        // Deliver at once when the pane is ready, so an idle agent is not kept waiting.
+        self.pump_agent_queue_now();
+        let item = self
+            .find_queue_item(&item_id, Instant::now())
+            .expect("an item just enqueued is queued, inflight or finished");
+        encode_success(id, ResponseResult::AgentEnqueued { item })
+    }
+
+    fn find_queue_item(&self, item_id: &str, now: Instant) -> Option<QueuedInputInfo> {
+        if let Some(info) = self
+            .describe_queued(now)
+            .into_iter()
+            .find(|i| i.id == item_id)
+        {
+            return Some(info);
+        }
+        if let Some(f) = self
+            .agent_queue
+            .inflight
+            .iter()
+            .find(|f| f.info.id == item_id)
+        {
+            return Some(f.info.clone());
+        }
+        self.agent_queue
+            .finished
+            .iter()
+            .rev()
+            .find(|i| i.id == item_id)
+            .cloned()
+    }
+
+    pub(super) fn handle_agent_queue(&mut self, id: String, params: AgentQueueParams) -> String {
+        self.pump_agent_queue_now();
+        let now = Instant::now();
+        let pane_filter = match &params.target {
+            None => None,
+            Some(target) => match self.resolve_agent_target(target) {
+                Ok(resolved) => self.public_pane_id(resolved.ws_idx, resolved.pane_id),
+                // A closed pane can still have finished items under its old id.
+                Err(_) => Some(target.clone()),
+            },
+        };
+        let mut items = self.describe_queued(now);
+        items.extend(self.agent_queue.inflight.iter().map(|f| f.info.clone()));
+        items.extend(self.agent_queue.finished.iter().rev().cloned());
+        items.retain(|item| {
+            pane_filter
+                .as_ref()
+                .is_none_or(|pane| &item.pane_id == pane)
+                && params.id.as_ref().is_none_or(|wanted| &item.id == wanted)
+        });
+        encode_success(id, ResponseResult::AgentQueue { items })
+    }
+
+    pub(super) fn handle_agent_dequeue(
+        &mut self,
+        id: String,
+        params: AgentDequeueParams,
+    ) -> String {
+        let Some(index) = self
+            .agent_queue
+            .queued
+            .iter()
+            .position(|item| item.info.id == params.id)
+        else {
+            let code = if self.find_queue_item(&params.id, Instant::now()).is_some() {
+                "queue_item_not_queued"
+            } else {
+                "queue_item_not_found"
+            };
+            return encode_error(
+                id,
+                code,
+                format!("{} is not waiting in the queue", params.id),
+            );
+        };
+        let item = self
+            .agent_queue
+            .queued
+            .remove(index)
+            .expect("index from position");
+        self.agent_queue
+            .finish(item.info.clone(), QueuedInputState::Cancelled, None);
+        let item = self
+            .agent_queue
+            .finished
+            .back()
+            .cloned()
+            .expect("just finished");
+        encode_success(id, ResponseResult::AgentDequeued { item })
+    }
+
+    /// Called from the server loop. Cheap when the queue is empty.
+    pub(crate) fn pump_agent_queue(&mut self) {
+        if self.agent_queue.is_idle() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .agent_queue
+            .last_pump
+            .is_some_and(|last| now.duration_since(last) < PUMP_INTERVAL)
+        {
+            return;
+        }
+        self.pump_agent_queue_now();
+    }
+
+    pub(crate) fn pump_agent_queue_now(&mut self) {
+        let now = Instant::now();
+        self.agent_queue.last_pump = Some(now);
+
+        // 1. Settle finished submissions.
+        let mut still = Vec::new();
+        for inflight in std::mem::take(&mut self.agent_queue.inflight) {
+            match inflight.completion.try_recv() {
+                Err(TryRecvError::Empty) => still.push(inflight),
+                Ok(Ok(())) => {
+                    crate::logging::api_input_completed(
+                        &inflight.info.id,
+                        "agent.enqueue",
+                        &inflight.info.pane_id,
+                        "completed",
+                    );
+                    self.agent_queue
+                        .finish(inflight.info, QueuedInputState::Delivered, None);
+                }
+                Ok(Err(err)) => {
+                    self.agent_queue.finish(
+                        inflight.info,
+                        QueuedInputState::Failed,
+                        Some(err.to_string()),
+                    );
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.agent_queue.finish(
+                        inflight.info,
+                        QueuedInputState::Failed,
+                        Some("pty actor closed".into()),
+                    );
+                }
+            }
+        }
+        self.agent_queue.inflight = still;
+
+        // 2. Expire items past their ttl.
+        let mut kept = VecDeque::new();
+        for item in std::mem::take(&mut self.agent_queue.queued) {
+            if item.deadline.is_some_and(|deadline| now >= deadline) {
+                self.agent_queue
+                    .finish(item.info, QueuedInputState::Expired, None);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.agent_queue.queued = kept;
+
+        // 3. Deliver the first item of each pane whose agent is ready.
+        let mut seen = std::collections::HashSet::new();
+        let mut index = 0;
+        while index < self.agent_queue.queued.len() {
+            let pane_id = self.agent_queue.queued[index].info.pane_id.clone();
+            if !seen.insert(pane_id.clone()) {
+                index += 1;
+                continue;
+            }
+            if self.queue_waiting_reason(&pane_id, now).is_some() {
+                index += 1;
+                continue;
+            }
+            let item = self
+                .agent_queue
+                .queued
+                .remove(index)
+                .expect("index within queue");
+            let params = Self::prompt_params(&pane_id, &item.text);
+            let validated = match self.validate_agent_prompt(item.info.id.clone(), &params) {
+                Ok(validated) => validated,
+                Err(_) => {
+                    // The state changed between the check and now; try again later.
+                    self.agent_queue.queued.insert(index, item);
+                    index += 1;
+                    continue;
+                }
+            };
+            match self.submit_agent_prompt(validated, &params) {
+                Ok((_, _, completion)) => {
+                    crate::logging::api_input_target(&crate::logging::InputRoute {
+                        request_id: &item.info.id,
+                        method: "agent.enqueue",
+                        input_target: &item.info.target,
+                        pane_id: Some(pane_id.as_str()),
+                        text_chars: item.info.chars,
+                        key_count: 0,
+                        stage: "queued",
+                        error_code: None,
+                    });
+                    crate::session_journal::record_instruction(
+                        self.state.session_journal,
+                        &item.info.target,
+                        Some(pane_id.as_str()),
+                        &item.text,
+                    );
+                    self.agent_queue.gates.insert(
+                        pane_id,
+                        PaneGate {
+                            delivered_at: now,
+                            saw_work: false,
+                        },
+                    );
+                    self.agent_queue.inflight.push(Inflight {
+                        info: item.info,
+                        completion,
+                    });
+                }
+                Err(response) => {
+                    let code = super::agents::error_code_of(&response);
+                    self.agent_queue.finish(
+                        item.info,
+                        QueuedInputState::Failed,
+                        Some(code.unwrap_or_else(|| "agent_prompt_failed".into())),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::{Method, Request};
+    use crate::app::{App, Mode};
+    use crate::config::Config;
+    use crate::detect::{Agent, AgentState};
+    use crate::input_draft::KeyEffect;
+    use crate::workspace::Workspace;
+
+    struct Fixture {
+        app: App,
+        rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+        pane: String,
+    }
+
+    fn fixture(state: AgentState) -> Fixture {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("agent")];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::OpenCode), state);
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        let pane = app.public_pane_id(0, pane_id).unwrap();
+        Fixture { app, rx, pane }
+    }
+
+    impl Fixture {
+        fn set_state(&mut self, state: AgentState) {
+            let pane_id = self.app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = self.app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            self.app
+                .state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_detected_state(Some(Agent::OpenCode), state);
+        }
+
+        fn runtime(&self) -> &crate::terminal::TerminalRuntime {
+            let pane_id = self.app.state.workspaces[0].tabs[0].root_pane;
+            self.app.lookup_runtime_sender(0, pane_id).unwrap()
+        }
+
+        fn call(&mut self, method: Method) -> serde_json::Value {
+            let response = self.app.handle_api_request(Request {
+                id: "t".into(),
+                method,
+            });
+            serde_json::from_str(&response).unwrap()
+        }
+
+        fn enqueue(&mut self, text: &str, ttl_secs: Option<u64>) -> serde_json::Value {
+            self.call(Method::AgentEnqueue(AgentEnqueueParams {
+                target: "reviewer".into(),
+                text: text.into(),
+                ttl_secs,
+            }))
+        }
+
+        fn item(&mut self, id: &str) -> serde_json::Value {
+            let v = self.call(Method::AgentQueue(AgentQueueParams {
+                target: None,
+                id: Some(id.into()),
+            }));
+            v["result"]["items"][0].clone()
+        }
+
+        fn written(&mut self) -> String {
+            let mut out = Vec::new();
+            while let Ok(bytes) = self.rx.try_recv() {
+                out.extend_from_slice(&bytes);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        /// Lets the delayed Enter go out, then settles the submission.
+        async fn settle(&mut self) {
+            tokio::time::sleep(
+                crate::app::api::agents::AGENT_PROMPT_SUBMIT_DELAY + Duration::from_millis(200),
+            )
+            .await;
+            self.app.pump_agent_queue_now();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_gets_the_item_at_once() {
+        let mut f = fixture(AgentState::Idle);
+        let v = f.enqueue("hello queue", None);
+        assert_eq!(v["result"]["type"], "agent_enqueued", "{v}");
+        let id = v["result"]["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(v["result"]["item"]["pane_id"], f.pane.as_str());
+        assert!(
+            v["result"]["item"].get("text").is_none(),
+            "text is never echoed"
+        );
+        f.settle().await;
+        assert!(f.written().contains("hello queue"));
+        assert_eq!(f.item(&id)["state"], "delivered");
+    }
+
+    #[tokio::test]
+    async fn a_working_agent_holds_the_item_until_idle() {
+        let mut f = fixture(AgentState::Working);
+        let v = f.enqueue("later", None);
+        let id = v["result"]["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(v["result"]["item"]["state"], "queued");
+        assert_eq!(v["result"]["item"]["waiting_reason"], "agent_working");
+        f.app.pump_agent_queue_now();
+        assert_eq!(f.written(), "", "nothing is typed while working");
+        f.set_state(AgentState::Idle);
+        f.app.pump_agent_queue_now();
+        f.settle().await;
+        assert!(f.written().contains("later"));
+        assert_eq!(f.item(&id)["state"], "delivered");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_agent_holds_the_item() {
+        let mut f = fixture(AgentState::Blocked);
+        let v = f.enqueue("x", None);
+        assert_eq!(v["result"]["item"]["waiting_reason"], "agent_blocked");
+        f.app.pump_agent_queue_now();
+        assert_eq!(f.written(), "");
+    }
+
+    #[tokio::test]
+    async fn a_user_draft_holds_the_item_and_the_require_idle_prompt() {
+        let mut f = fixture(AgentState::Idle);
+        f.runtime().draft().note(KeyEffect::Edit);
+        let v = f.enqueue("reply", None);
+        let id = v["result"]["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(v["result"]["item"]["waiting_reason"], "user_drafting");
+        let prompt = f.app.validate_agent_prompt(
+            "p".into(),
+            &AgentPromptParams {
+                target: "reviewer".into(),
+                text: "x".into(),
+                wait: None,
+                require_idle: true,
+            },
+        );
+        let code = super::super::agents::error_code_of(&prompt.err().expect("refused"));
+        assert_eq!(code.as_deref(), Some("agent_user_drafting"));
+        f.app.pump_agent_queue_now();
+        assert_eq!(f.written(), "", "the draft is not appended to");
+        f.runtime().draft().note(KeyEffect::Submit);
+        f.app.pump_agent_queue_now();
+        f.settle().await;
+        assert!(f.written().contains("reply"));
+        assert_eq!(f.item(&id)["state"], "delivered");
+    }
+
+    #[tokio::test]
+    async fn items_for_one_pane_go_out_one_turn_at_a_time() {
+        let mut f = fixture(AgentState::Idle);
+        let first = f.enqueue("first", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second = f.enqueue("second", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.settle().await;
+        let out = f.written();
+        assert!(out.contains("first") && !out.contains("second"), "{out}");
+        let waiting = f.item(&second);
+        assert_eq!(waiting["state"], "queued");
+        assert_eq!(waiting["position"], 1);
+        assert_eq!(waiting["waiting_reason"], "settling");
+        // The agent works on the first item, then becomes idle again.
+        f.app.agent_queue.note_agent_working(&f.pane.clone());
+        f.app.pump_agent_queue_now();
+        f.settle().await;
+        assert!(f.written().contains("second"));
+        assert_eq!(f.item(&first)["state"], "delivered");
+        assert_eq!(f.item(&second)["state"], "delivered");
+    }
+
+    #[tokio::test]
+    async fn dequeue_cancels_only_waiting_items() {
+        let mut f = fixture(AgentState::Working);
+        let id = f.enqueue("drop me", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let v = f.call(Method::AgentDequeue(AgentDequeueParams { id: id.clone() }));
+        assert_eq!(v["result"]["item"]["state"], "cancelled", "{v}");
+        let again = f.call(Method::AgentDequeue(AgentDequeueParams { id }));
+        assert_eq!(again["error"]["code"], "queue_item_not_queued");
+        let missing = f.call(Method::AgentDequeue(AgentDequeueParams {
+            id: "q999".into(),
+        }));
+        assert_eq!(missing["error"]["code"], "queue_item_not_found");
+        f.set_state(AgentState::Idle);
+        f.app.pump_agent_queue_now();
+        f.settle().await;
+        assert_eq!(f.written(), "");
+    }
+
+    #[tokio::test]
+    async fn ttl_expires_undelivered_items() {
+        let mut f = fixture(AgentState::Working);
+        let id = f.enqueue("old", Some(0))["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.app.pump_agent_queue_now();
+        assert_eq!(f.item(&id)["state"], "expired");
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_refused_without_queueing() {
+        let mut f = fixture(AgentState::Working);
+        assert_eq!(f.enqueue("", None)["error"]["code"], "empty_agent_prompt");
+        let big = "x".repeat(MAX_QUEUED_TEXT_BYTES + 1);
+        assert_eq!(
+            f.enqueue(&big, None)["error"]["code"],
+            "queued_input_too_large"
+        );
+        let v = f.call(Method::AgentEnqueue(AgentEnqueueParams {
+            target: "nobody".into(),
+            text: "x".into(),
+            ttl_secs: None,
+        }));
+        assert!(v.get("error").is_some(), "{v}");
+        for _ in 0..MAX_QUEUED_PER_PANE {
+            assert!(f.enqueue("x", None).get("result").is_some());
+        }
+        assert_eq!(f.enqueue("x", None)["error"]["code"], "queue_full");
+    }
+
+    #[tokio::test]
+    async fn pane_move_is_disabled_unless_configured() {
+        let mut f = fixture(AgentState::Idle);
+        let move_params: crate::api::schema::PaneMoveParams = serde_json::from_value(
+            serde_json::json!({"pane_id": f.pane, "destination": {"type": "new_tab"}}),
+        )
+        .expect("pane move params");
+        let v = f.call(Method::PaneMove(move_params.clone()));
+        assert_eq!(v["error"]["code"], "pane_move_disabled", "{v}");
+        f.app.state.pane_move_enabled = true;
+        let v = f.call(Method::PaneMove(move_params));
+        assert_ne!(v["error"]["code"], "pane_move_disabled", "{v}");
+    }
+}

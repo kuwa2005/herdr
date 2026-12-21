@@ -851,6 +851,10 @@ pub struct AppState {
     pub shell_mode: crate::config::ShellModeConfig,
     pub new_terminal_cwd: NewTerminalCwdConfig,
     pub pane_scrollback_limit_bytes: usize,
+    /// `advanced.pane_move`: whether `pane.move` requests are accepted.
+    pub pane_move_enabled: bool,
+    /// `advanced.draft_timeout_secs`: how long unsent typed input holds back agent input.
+    pub draft_timeout: std::time::Duration,
     pub sound: SoundConfig,
     pub toast_config: ToastConfig,
     /// When true, append instructions and completion reports to `herdrlog.md`.
@@ -1090,6 +1094,10 @@ impl AppState {
             shell_mode: crate::config::ShellModeConfig::Auto,
             new_terminal_cwd: NewTerminalCwdConfig::Follow,
             pane_scrollback_limit_bytes: crate::config::DEFAULT_SCROLLBACK_LIMIT_BYTES,
+            pane_move_enabled: false,
+            draft_timeout: std::time::Duration::from_secs(
+                crate::config::DEFAULT_DRAFT_TIMEOUT_SECS,
+            ),
             sound: SoundConfig {
                 enabled: false,
                 ..SoundConfig::default()

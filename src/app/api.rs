@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+pub(crate) mod agent_queue;
 mod agent_view;
 mod agents;
 mod env;
@@ -709,6 +710,16 @@ impl App {
             });
         }
 
+        if update.state == crate::detect::AgentState::Working
+            && update.previous_state != crate::detect::AgentState::Working
+        {
+            // The input line was submitted (by the user or by us): no draft remains.
+            if let Some(runtime) = self.lookup_runtime_sender(update.ws_idx, update.pane_id) {
+                runtime.draft().clear();
+            }
+            self.agent_queue.note_agent_working(&pane_id);
+        }
+
         let previous_agent_status = pane_agent_status(update.previous_state, update.previous_seen);
         let agent_status = self
             .state
@@ -1140,9 +1151,21 @@ impl App {
             Method::AgentSendKeys(params) => {
                 return self.handle_agent_send_keys(request.id, params);
             }
+            Method::AgentEnqueue(params) => return self.handle_agent_enqueue(request.id, params),
+            Method::AgentQueue(params) => return self.handle_agent_queue(request.id, params),
+            Method::AgentDequeue(params) => return self.handle_agent_dequeue(request.id, params),
             Method::PaneSplit(params) => return self.handle_pane_split(request.id, params),
             Method::PaneSwap(params) => return self.handle_pane_swap(request.id, params),
-            Method::PaneMove(params) => return self.handle_pane_move(request.id, params),
+            Method::PaneMove(params) => {
+                if !self.state.pane_move_enabled {
+                    return responses::encode_error(
+                        request.id,
+                        "pane_move_disabled",
+                        "pane move is disabled; set `pane_move = true` under [advanced] in the herdr config to allow it",
+                    );
+                }
+                return self.handle_pane_move(request.id, params);
+            }
             Method::PaneZoom(params) => return self.handle_pane_zoom(request.id, params),
             Method::PaneLayout(params) => return self.handle_pane_layout(request.id, params),
             Method::PaneProcessInfo(params) => {

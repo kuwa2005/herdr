@@ -3732,6 +3732,8 @@ command = ["sh", "-c", "echo ok"]
     fn plugin_pane_record_survives_pane_move() {
         let mut app = test_app();
         app.state.workspaces = vec![crate::workspace::Workspace::test_new("plugin-move")];
+        // pane.move is off by default in this fork (advanced.pane_move).
+        app.state.pane_move_enabled = true;
         app.state.ensure_test_terminals();
         app.state.active = Some(0);
         app.state.selected = 0;

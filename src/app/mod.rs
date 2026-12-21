@@ -103,6 +103,8 @@ impl AppPolicy {
 }
 
 pub struct App {
+    /// Agent input held until the target is idle and the user is not typing.
+    pub(crate) agent_queue: api::agent_queue::AgentInputQueue,
     pub state: AppState,
     pub(crate) pixel_mouse_available: bool,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
@@ -554,6 +556,8 @@ impl App {
             shell_mode: config.terminal.shell_mode,
             new_terminal_cwd: config.terminal.new_cwd.clone(),
             pane_scrollback_limit_bytes: config.advanced.scrollback_limit_bytes,
+            pane_move_enabled: config.advanced.pane_move,
+            draft_timeout: std::time::Duration::from_secs(config.advanced.draft_timeout_secs),
             sound: config.ui.sound.clone(),
             toast_config: config.ui.toast.clone(),
             session_journal: config.session.journal,
@@ -682,6 +686,7 @@ impl App {
             full_redraw_pending: false,
             overlay_panes: HashMap::new(),
             config_reloaded_from_disk: false,
+            agent_queue: Default::default(),
             client_shell_keybindings_profile,
             endpoint_commands,
         };
@@ -974,6 +979,9 @@ impl App {
 
         if !invalid_section("advanced") {
             self.state.pane_scrollback_limit_bytes = config.advanced.scrollback_limit_bytes;
+            self.state.pane_move_enabled = config.advanced.pane_move;
+            self.state.draft_timeout =
+                std::time::Duration::from_secs(config.advanced.draft_timeout_secs);
         }
 
         if !invalid_section("update") {

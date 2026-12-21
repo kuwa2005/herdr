@@ -1,12 +1,14 @@
 use clap::{ArgGroup, ArgMatches, Command};
 
 use crate::api::schema::agents::{
-    AgentPromptProjection, AgentPromptWaitProjection, AgentReadProjection, AgentRenameProjection,
+    AgentDequeueProjection, AgentEnqueueProjection, AgentPromptProjection,
+    AgentPromptWaitProjection, AgentQueueProjection, AgentReadProjection, AgentRenameProjection,
     AgentSendKeysProjection, AgentStartProjection, AgentWaitProjection,
 };
 use crate::api::schema::{
-    AgentPromptParams, AgentReadParams, AgentRenameParams, AgentSendKeysParams, AgentStartParams,
-    AgentStatus, AgentTarget, AgentWaitParams, ReadFormat, ReadSource, READ_FORMATS, READ_SOURCES,
+    AgentDequeueParams, AgentEnqueueParams, AgentPromptParams, AgentQueueParams, AgentReadParams,
+    AgentRenameParams, AgentSendKeysParams, AgentStartParams, AgentStatus, AgentTarget,
+    AgentWaitParams, ReadFormat, ReadSource, READ_FORMATS, READ_SOURCES,
 };
 pub(crate) use crate::cli::projection::optional_text;
 use crate::cli::projection::{
@@ -58,6 +60,31 @@ fn validate_timeout(value: &str) -> Result<String, String> {
     super::super::parse_u64_flag("--timeout", value)
         .map(|_| value.to_owned())
         .map_err(|error| error.to_string())
+}
+
+pub(crate) fn ttl() -> Input<Option<u64>> {
+    Input::value("ttl", "SECS", |slot, value| {
+        *slot = Some(super::super::parse_u64_flag("--ttl", value)?);
+        Ok(())
+    })
+    .help("Drop the item if it is not delivered within this many seconds")
+}
+
+pub(crate) fn optional_target() -> Input<Option<String>> {
+    Input::positional("target", 0, |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .value_name("TARGET")
+    .configure(|arg| arg.required(false))
+}
+
+pub(crate) fn queue_id_option() -> Input<Option<String>> {
+    Input::value("id", "ID", |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .help("Only the item with this id")
 }
 
 pub(crate) fn source() -> Input<ReadSource> {
@@ -233,6 +260,9 @@ pub(crate) enum Operation {
     Rename(AgentRenameParams),
     Wait(AgentWaitParams),
     Prompt(AgentPromptParams),
+    Enqueue(AgentEnqueueParams),
+    Queue(AgentQueueParams),
+    Dequeue(AgentDequeueParams),
     Start(AgentStartParams),
     Attach(Attach),
     Explain(Explain),
@@ -263,6 +293,14 @@ pub(crate) fn command() -> Command {
             .args(AgentPromptWaitProjection::arguments().into_iter().map(|arg| arg.requires("wait")))
             .override_usage("herdr agent prompt <TARGET> <TEXT> [OPTIONS]")
             .after_help("If the agent is already blocked, submission is rejected with agent_blocked before any input is sent. When an accepted submission starts from another non-working state, --wait requires an observed working or blocked state within 5000ms; otherwise it returns agent_prompt_stalled. A caller timeout that expires first returns timeout. It then matches idle, done, or blocked by default, or any exact --until state. It does not track turns: if the agent is already working, that active turn's completion may match."))
+        .subcommand(leaf("enqueue", AgentEnqueueProjection::arguments(), "Queue input for an agent and return at once")
+            .override_usage("herdr agent enqueue <TARGET> <TEXT> [--ttl SECS]")
+            .after_help("The server types the text and presses Enter when the agent is idle or done, not blocked, and the user is not midway through typing in that pane (advanced.draft_timeout_secs). Items for one pane are delivered in order, one turn at a time. Check progress with `herdr agent queue --id <ID>`."))
+        .subcommand(leaf("queue", AgentQueueProjection::arguments(), "Show queued agent input")
+            .override_usage("herdr agent queue [TARGET] [--id ID]")
+            .after_help("Lists queued items and recently finished ones (delivered, failed, cancelled, expired). Text is not shown."))
+        .subcommand(leaf("dequeue", AgentDequeueProjection::arguments(), "Cancel a queued agent input")
+            .override_usage("herdr agent dequeue <ID>"))
         .subcommand(leaf("start", AgentStartProjection::arguments(), "Start a supported interactive agent in an existing pane")
             .override_usage("herdr agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]")
             .after_help("The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait"))
@@ -295,6 +333,9 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError
             }
             Operation::Prompt(params)
         }
+        "enqueue" => Operation::Enqueue(AgentEnqueueProjection::from_matches(matches)?),
+        "queue" => Operation::Queue(AgentQueueProjection::from_matches(matches)?),
+        "dequeue" => Operation::Dequeue(AgentDequeueProjection::from_matches(matches)?),
         "start" => Operation::Start(AgentStartProjection::from_matches(matches)?),
         "attach" => Operation::Attach(AttachProjection::from_matches(matches)?),
         "explain" => Operation::Explain(ExplainProjection::from_matches(matches)?),

@@ -27,6 +27,7 @@ use ghostty_vt as ghostty;
 mod handoff_runtime;
 mod i18n;
 mod input;
+mod input_draft;
 mod integration;
 mod ipc;
 mod kitty_graphics;
@@ -457,6 +458,11 @@ pane_history = false
 # Maximum scrollback buffer size in bytes retained per pane terminal.
 # Matches Ghostty's default scrollback-limit behavior.
 # scrollback_limit_bytes = 10000000
+# Allow `herdr pane move` (it can switch every attached client's view).
+# pane_move = false
+# Seconds after the last keystroke during which unsent typed input in a pane
+# holds back queued agent input and `agent prompt --require-idle`.
+# draft_timeout_secs = 180
 "##;
 
 // Bundled at build time so the printed skill always matches this binary's release.

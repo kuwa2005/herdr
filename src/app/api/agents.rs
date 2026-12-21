@@ -195,7 +195,7 @@ impl App {
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
-    fn validate_agent_prompt(
+    pub(super) fn validate_agent_prompt(
         &self,
         id: String,
         params: &AgentPromptParams,
@@ -254,6 +254,16 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        if params.require_idle && runtime.draft().is_drafting(self.state.draft_timeout) {
+            return Err(encode_error(
+                id,
+                "agent_user_drafting",
+                format!(
+                    "the user is typing unsent input in {} (require_idle waits for Enter or advanced.draft_timeout_secs)",
+                    params.target
+                ),
+            ));
+        }
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
@@ -276,7 +286,7 @@ impl App {
         })
     }
 
-    fn submit_agent_prompt(
+    pub(super) fn submit_agent_prompt(
         &mut self,
         validated: ValidatedAgentPrompt,
         params: &AgentPromptParams,
@@ -518,7 +528,7 @@ impl App {
     }
 }
 
-struct ValidatedAgentPrompt {
+pub(super) struct ValidatedAgentPrompt {
     id: String,
     ws_idx: usize,
     pane_id: crate::layout::PaneId,

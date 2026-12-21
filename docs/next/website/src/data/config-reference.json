@@ -1488,6 +1488,18 @@
           "type": "integer",
           "default": "10000000",
           "description": "Maximum scrollback buffer size in bytes retained per pane terminal. The legacy key name `scrollback_lines` is accepted as an alias."
+        },
+        {
+          "key": "advanced.pane_move",
+          "type": "boolean",
+          "default": "false",
+          "description": "Allow `herdr pane move` and the `pane.move` API. Off by default because a move can switch every attached client's view; while off the request fails with `pane_move_disabled` and nothing moves."
+        },
+        {
+          "key": "advanced.draft_timeout_secs",
+          "type": "integer",
+          "default": "180",
+          "description": "Seconds after the last keystroke during which unsent typed input in a pane counts as a draft. Queued agent input (`agent enqueue`) and `agent prompt --require-idle` wait instead of appending to the draft. Enter, or the agent starting work, ends the draft."
         }
       ]
     },
