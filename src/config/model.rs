@@ -1094,6 +1094,14 @@ pub struct AdvancedConfig {
     /// Maximum scrollback buffer size in bytes retained per pane terminal. Default: 10000000.
     #[serde(alias = "scrollback_lines")]
     pub scrollback_limit_bytes: usize,
+    /// Allow `herdr pane move` / the `pane.move` API. Off by default because a move
+    /// can switch every attached client's view. Default: false.
+    pub pane_move: bool,
+    /// While a pane holds unsent typed input (a draft), queued agent input and
+    /// `agent prompt --require-idle` wait instead of appending to it. A draft ends
+    /// on Enter. 0 keeps a draft until then; a positive value lets it lapse that
+    /// many seconds after the last keystroke. Default: 0.
+    pub draft_timeout_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1368,6 +1376,8 @@ impl Default for AdvancedConfig {
     fn default() -> Self {
         Self {
             scrollback_limit_bytes: DEFAULT_SCROLLBACK_LIMIT_BYTES,
+            pane_move: false,
+            draft_timeout_secs: crate::config::DEFAULT_DRAFT_TIMEOUT_SECS,
         }
     }
 }

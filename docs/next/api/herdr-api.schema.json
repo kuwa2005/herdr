@@ -1228,6 +1228,41 @@
     },
     "request": {
       "$defs": {
+        "AgentDequeueParams": {
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "AgentEnqueueParams": {
+          "properties": {
+            "target": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "ttl_secs": {
+              "description": "Drop the item if it has not been delivered within this many seconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "text"
+          ],
+          "type": "object"
+        },
         "AgentPromptParams": {
           "properties": {
             "require_idle": {
@@ -1272,6 +1307,25 @@
                 "$ref": "#/schemas/request/$defs/AgentStatus"
               },
               "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "AgentQueueParams": {
+          "properties": {
+            "id": {
+              "description": "Only the item with this id.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "description": "Only items for this agent target.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": "object"
@@ -5440,6 +5494,54 @@
         {
           "properties": {
             "method": {
+              "const": "agent.enqueue",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentEnqueueParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.queue",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentQueueParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.dequeue",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDequeueParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.split",
               "type": "string"
             },
@@ -9153,6 +9255,94 @@
             }
           ]
         },
+        "QueuedInputInfo": {
+          "description": "One queued agent input. The text itself is never echoed back.",
+          "properties": {
+            "chars": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "enqueued_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "finished_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "description": "The pane resolved when enqueued.",
+              "type": "string"
+            },
+            "position": {
+              "description": "Position among the pane's queued items (1 = next), while queued.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/QueuedInputState"
+            },
+            "target": {
+              "description": "The target as given when enqueued.",
+              "type": "string"
+            },
+            "waiting_reason": {
+              "description": "Why delivery is waiting, while queued: agent_working, agent_blocked,\nagent_not_ready, user_drafting, settling, or agent_not_found.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "target",
+            "pane_id",
+            "state",
+            "chars",
+            "enqueued_unix_ms"
+          ],
+          "type": "object"
+        },
+        "QueuedInputState": {
+          "description": "State of one queued agent input.",
+          "oneOf": [
+            {
+              "enum": [
+                "queued",
+                "delivered",
+                "failed",
+                "cancelled",
+                "expired"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "delivering",
+              "description": "Text typed, Enter pending: it will arrive; it can no longer be cancelled.",
+              "type": "string"
+            }
+          ]
+        },
         "ReadFormat": {
           "enum": [
             "text",
@@ -9493,6 +9683,57 @@
               "required": [
                 "type",
                 "agent"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/success_response/$defs/QueuedInputInfo"
+                },
+                "type": {
+                  "const": "agent_enqueued",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "items": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/QueuedInputInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "agent_queue",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "items"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "item": {
+                  "$ref": "#/schemas/success_response/$defs/QueuedInputInfo"
+                },
+                "type": {
+                  "const": "agent_dequeued",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "item"
               ],
               "type": "object"
             },
@@ -10424,6 +10665,11 @@
         },
         "ServerCapabilities": {
           "properties": {
+            "agent_input_queue": {
+              "default": false,
+              "description": "Supports `agent.enqueue`, `agent.queue` and `agent.dequeue`: input held\nper pane until the agent is idle and the user is not typing.",
+              "type": "boolean"
+            },
             "agent_prompt_require_idle": {
               "default": false,
               "description": "Supports `require_idle` on `agent.prompt`. Clients must not send the\nfield to servers without this capability: older servers ignore it.",

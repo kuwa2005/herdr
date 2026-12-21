@@ -58,6 +58,15 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Operation::Rename(params) => agent_rename(params),
         Operation::Wait(params) => agent_wait(params),
         Operation::Prompt(params) => agent_prompt(params),
+        Operation::Enqueue(params) => {
+            agent_queue_request("cli:agent:enqueue", Method::AgentEnqueue(params))
+        }
+        Operation::Queue(params) => {
+            agent_queue_request("cli:agent:queue", Method::AgentQueue(params))
+        }
+        Operation::Dequeue(params) => {
+            agent_queue_request("cli:agent:dequeue", Method::AgentDequeue(params))
+        }
         Operation::Start(params) => agent_start(params),
         Operation::Attach(params) => agent_attach(params),
         Operation::Explain(params) => agent_explain(params),
@@ -605,6 +614,17 @@ fn agent_prompt(params: AgentPromptParams) -> std::io::Result<i32> {
     } else {
         super::send_request(&request)?
     };
+    super::print_response(&response)
+}
+
+fn agent_queue_request(id: &str, method: Method) -> std::io::Result<i32> {
+    let request = Request {
+        id: id.into(),
+        method,
+    };
+    let response = super::send_request_requiring(&request, "agent_input_queue", |caps| {
+        caps.agent_input_queue
+    })?;
     super::print_response(&response)
 }
 

@@ -31,6 +31,73 @@ cli_params! {
 
 cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct AgentEnqueueParams => AgentEnqueueProjection {
+        pub target: String => Field::new(String::new()).input(bindings::target()),
+        pub text: String => Field::new(String::new()).input(bindings::text_position("text", "TEXT", 1).verbatim()),
+        /// Drop the item if it has not been delivered within this many seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ttl_secs: Option<u64> => Field::new(None).input(bindings::ttl()),
+    }
+}
+
+cli_params! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct AgentQueueParams => AgentQueueProjection {
+        /// Only items for this agent target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub target: Option<String> => Field::new(None).input(bindings::optional_target()),
+        /// Only the item with this id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String> => Field::new(None).input(bindings::queue_id_option()),
+    }
+}
+
+cli_params! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct AgentDequeueParams => AgentDequeueProjection {
+        pub id: String => Field::new(String::new()).input(bindings::text_position("id", "ID", 0)),
+    }
+}
+
+/// State of one queued agent input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedInputState {
+    Queued,
+    /// Text typed, Enter pending: it will arrive; it can no longer be cancelled.
+    Delivering,
+    Delivered,
+    Failed,
+    Cancelled,
+    Expired,
+}
+
+/// One queued agent input. The text itself is never echoed back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QueuedInputInfo {
+    pub id: String,
+    /// The target as given when enqueued.
+    pub target: String,
+    /// The pane resolved when enqueued.
+    pub pane_id: String,
+    pub state: QueuedInputState,
+    pub chars: usize,
+    /// Position among the pane's queued items (1 = next), while queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    /// Why delivery is waiting, while queued: agent_working, agent_blocked,
+    /// agent_not_ready, user_drafting, settling, or agent_not_found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
+    pub enqueued_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+cli_params! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct AgentWaitParams => AgentWaitProjection {
         pub target: String => Field::new(String::new()).input(bindings::target()),
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

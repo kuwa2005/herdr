@@ -59,4 +59,8 @@ pub struct ServerCapabilities {
     /// field to servers without this capability: older servers ignore it.
     #[serde(default)]
     pub agent_prompt_require_idle: bool,
+    /// Supports `agent.enqueue`, `agent.queue` and `agent.dequeue`: input held
+    /// per pane until the agent is idle and the user is not typing.
+    #[serde(default)]
+    pub agent_input_queue: bool,
 }

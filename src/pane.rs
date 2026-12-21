@@ -1515,6 +1515,8 @@ pub struct PaneRuntime {
     self_reported_agent_active: Arc<AtomicBool>,
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
+    /// Unsent human input in this pane (see `crate::input_draft`).
+    draft: Arc<crate::input_draft::DraftState>,
     preserve_processes_on_drop: bool,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
@@ -2659,6 +2661,7 @@ impl PaneRuntime {
         );
 
         Ok(Self {
+            draft: Arc::default(),
             pane_id,
             terminal,
             io,
@@ -3272,6 +3275,7 @@ impl PaneRuntime {
         };
 
         Ok(Self {
+            draft: Arc::default(),
             pane_id,
             terminal,
             io,
@@ -3312,6 +3316,10 @@ impl PaneRuntime {
     #[cfg(test)]
     pub(crate) fn agent_detection_reset_notify_for_test(&self) -> Arc<Notify> {
         self.detect_reset_notify.clone()
+    }
+
+    pub fn draft(&self) -> &crate::input_draft::DraftState {
+        &self.draft
     }
 
     pub fn set_self_reported_agent_active(&self, active: bool) {
@@ -4062,6 +4070,7 @@ impl PaneRuntime {
 
         (
             Self {
+                draft: Arc::default(),
                 pane_id,
                 terminal,
                 io: PaneRuntimeIo::TestChannel {
@@ -5414,6 +5423,7 @@ mod tests {
         ));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
+            draft: Arc::default(),
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),
@@ -5454,6 +5464,7 @@ mod tests {
         ));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let runtime = PaneRuntime {
+            draft: Arc::default(),
             self_reported_agent_active: Arc::new(AtomicBool::new(false)),
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),

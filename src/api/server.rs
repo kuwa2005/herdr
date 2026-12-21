@@ -76,6 +76,7 @@ fn default_capabilities() -> Option<ServerCapabilities> {
         health_check: true,
         ssh_agent_registration: false,
         agent_prompt_require_idle: true,
+        agent_input_queue: true,
     })
 }
 
@@ -1414,6 +1415,7 @@ mod tests {
                 health_check: true,
                 ssh_agent_registration: false,
                 agent_prompt_require_idle: false,
+                agent_input_queue: false,
             }),
             None,
             None,

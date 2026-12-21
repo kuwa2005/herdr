@@ -27,6 +27,29 @@ impl HeadlessServer {
         params: crate::api::schema::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         info!("starting live handoff");
+        // Let queued agent input that is mid-submit (text typed, Enter pending)
+        // finish; a handoff in between would leave the text in the input line.
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        self.app.settle_agent_queue_inflight();
+        while self.app.agent_queue.inflight_count() > 0
+            && std::time::Instant::now() < settle_deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            self.app.settle_agent_queue_inflight();
+        }
+        if self.app.agent_queue.inflight_count() > 0 {
+            self.handoff_in_progress = false;
+            return Err(io::Error::other(
+                "queued agent input is being typed; retry the live handoff",
+            ));
+        }
+        let queued = self.app.agent_queue.queued_total();
+        if queued > 0 {
+            warn!(
+                queued,
+                "live handoff drops queued agent input (not delivered)"
+            );
+        }
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
         let socket_path = crate::server::handoff::handoff_socket_path();
         let token = format!(

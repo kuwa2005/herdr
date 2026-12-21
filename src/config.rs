@@ -74,6 +74,9 @@ pub(crate) fn config_diagnostic_summary_without_keybindings(
     config_diagnostic_summary(&diagnostics)
 }
 pub const DEFAULT_SCROLLBACK_LIMIT_BYTES: usize = 10_000_000;
+/// Seconds after the last keystroke after which unsent typed input stops holding back
+/// agent input. 0 (the default) means a draft never expires.
+pub const DEFAULT_DRAFT_TIMEOUT_SECS: u64 = 0;
 pub const DEFAULT_MOUSE_SCROLL_LINES: usize = 3;
 pub const DEFAULT_MOBILE_WIDTH_THRESHOLD: u16 = 64;
 pub const DEFAULT_HEADLESS_COLS: u16 = 120;

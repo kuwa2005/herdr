@@ -749,6 +749,7 @@ fn success_response_round_trips() {
                 health_check: true,
                 ssh_agent_registration: false,
                 agent_prompt_require_idle: false,
+                agent_input_queue: false,
             }),
         },
     };
