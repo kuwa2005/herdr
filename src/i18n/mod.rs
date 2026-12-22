@@ -124,6 +124,7 @@ pub enum Msg {
     TeamHint,
     TeamNoAgents,
     TeamTooSmall,
+    TeamFormTooSmall,
     TeamStarting,
     TeamStartButton,
     TeamCancelButton,
@@ -247,6 +248,9 @@ fn en(msg: Msg) -> &'static str {
         Msg::TeamHint => "tab field  ←→ change  space read/write  + add  - remove  ↵ start",
         Msg::TeamNoAgents => "no other pane runs an AI agent",
         Msg::TeamTooSmall => "window too small for the team form (esc)",
+        Msg::TeamFormTooSmall => {
+            "members do not fit: press - to remove one, or enlarge the terminal (esc)"
+        }
         Msg::TeamStarting => "starting…",
         Msg::TeamStartButton => " ↵ start ",
         Msg::TeamCancelButton => " esc cancel ",
@@ -367,6 +371,7 @@ fn ja(msg: Msg) -> Option<&'static str> {
         Msg::TeamHint => "tab 移動  ←→ 変更  space 読取/書込  + 追加  - 削除  ↵ 開始",
         Msg::TeamNoAgents => "AI が動いている他のペインがありません",
         Msg::TeamTooSmall => "画面が狭すぎます（esc で閉じる）",
+        Msg::TeamFormTooSmall => "画面が狭い：- キーで減らすか、端末を広げる（esc で閉じる）",
         Msg::TeamStarting => "開始中…",
         Msg::TeamStartButton => " ↵ 開始 ",
         Msg::TeamCancelButton => " esc 取消 ",
@@ -483,6 +488,7 @@ fn zh_cn(msg: Msg) -> Option<&'static str> {
         Msg::TeamHint => "tab 切换  ←→ 更改  space 只读/写入  + 添加  - 删除  ↵ 开始",
         Msg::TeamNoAgents => "没有其他运行 AI 的窗格",
         Msg::TeamTooSmall => "窗口太小（esc 关闭）",
+        Msg::TeamFormTooSmall => "窗口太小：按 - 减少成员，或放大终端（esc 关闭）",
         Msg::TeamStarting => "启动中…",
         Msg::TeamStartButton => " ↵ 开始 ",
         Msg::TeamCancelButton => " esc 取消 ",
@@ -557,6 +563,7 @@ mod tests {
             Msg::TeamHint,
             Msg::TeamNoAgents,
             Msg::TeamTooSmall,
+            Msg::TeamFormTooSmall,
             Msg::TeamStarting,
             Msg::TeamStartButton,
             Msg::TeamCancelButton,

@@ -553,7 +553,7 @@ fn pane_context_menu_offers_team_stop_and_no_dialog_for_team_members() {
         .any(|item| item.action == ClientContextMenuAction::TeamBoard));
 }
 
-/// Leader ``pane_1`` ("boss-1") plus agent panes a/b/c and one plain shell.
+/// Leader ``pane_1`` ("lead") plus agent panes a/b/c/d and one plain shell.
 fn team_snapshot() -> ClientShellSnapshot {
     let mut snap = snapshot();
     snap.panes[0].label = Some("lead".into());
@@ -561,7 +561,8 @@ fn team_snapshot() -> ClientShellSnapshot {
         ("pane_2", "a"),
         ("pane_3", "b"),
         ("pane_4", "c"),
-        ("pane_5", "shell"),
+        ("pane_5", "d"),
+        ("pane_6", "shell"),
     ] {
         let mut pane = snap.panes[0].clone();
         pane.pane_id = id.into();
@@ -575,6 +576,26 @@ fn team_snapshot() -> ClientShellSnapshot {
         }
     }
     snap.agents.push(pane_agent("claude"));
+    snap
+}
+
+/// Leader ``pane_1`` plus *agent_count* named agent panes.
+fn team_snapshot_n(agent_count: usize) -> ClientShellSnapshot {
+    let mut snap = snapshot();
+    snap.panes[0].label = Some("lead".into());
+    snap.agents.push(pane_agent("claude"));
+    for i in 0..agent_count {
+        let id = format!("pane_{}", i + 2);
+        let mut pane = snap.panes[0].clone();
+        pane.pane_id = id.clone();
+        pane.label = Some(format!("m{i}"));
+        pane.focused = false;
+        snap.panes.push(pane);
+        let mut agent = pane_agent("codex");
+        agent.pane_id = id;
+        agent.focused = false;
+        snap.agents.push(agent);
+    }
     snap
 }
 
@@ -772,7 +793,7 @@ fn team_overlay_picks_agent_panes_roles_and_modes() {
     state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
     let overlay = team_overlay(&state);
     assert_eq!(overlay.team_leader, "lead");
-    assert_eq!(overlay.team_candidates, vec!["a", "b", "c"]);
+    assert_eq!(overlay.team_candidates, vec!["a", "b", "c", "d"]);
     assert_eq!(overlay.team.len(), 1);
     assert_eq!(
         (overlay.team[0].pane.as_str(), overlay.team[0].write),
@@ -789,15 +810,17 @@ fn team_overlay_picks_agent_panes_roles_and_modes() {
     state.click_team_hit(ClientTeamHit::Add);
     state.click_team_hit(ClientTeamHit::Add);
     state.click_team_hit(ClientTeamHit::Add);
+    state.click_team_hit(ClientTeamHit::Add);
     let overlay = team_overlay(&state);
     let panes: Vec<_> = overlay.team.iter().map(|row| row.pane.as_str()).collect();
-    assert_eq!(panes, vec!["a", "b", "c"]);
+    assert_eq!(panes, vec!["a", "b", "c", "d"]);
     assert!(overlay
         .error
         .as_deref()
-        .is_some_and(|e| e.contains("at most 3")));
+        .is_some_and(|e| e.contains("no other free AI pane")));
 
     // Cycling skips panes other rows use: only "a" ↔ (taken) so stays put.
+    state.click_team_hit(ClientTeamHit::Remove(3));
     state.click_team_hit(ClientTeamHit::Remove(2));
     state.click_team_hit(ClientTeamHit::PaneNext(0));
     assert_eq!(team_overlay(&state).team[0].pane, "c");
@@ -877,6 +900,84 @@ fn team_overlay_shows_roles_in_the_ui_language() {
 }
 
 #[test]
+fn team_overlay_keeps_control_rows_apart_with_five_members() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(team_snapshot_n(6)));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
+    for _ in 0..4 {
+        state.click_team_hit(ClientTeamHit::Add);
+    }
+    assert_eq!(team_overlay(&state).team.len(), 5);
+    state.compose(106, 24).expect("five-member team overlay");
+    let member_ys: Vec<u16> = state
+        .hits
+        .team_hits
+        .iter()
+        .filter_map(|(rect, hit)| match hit {
+            ClientTeamHit::Pane(_) => Some(rect.y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(member_ys.len(), 5);
+    let add_y = state
+        .hits
+        .team_hits
+        .iter()
+        .find(|(_, hit)| *hit == ClientTeamHit::Add)
+        .map(|(rect, _)| rect.y)
+        .expect("add row");
+    assert!(member_ys.iter().all(|y| *y < add_y));
+    assert!(state.hits.overlay_primary.y > add_y);
+    assert!(state.hits.start_turns_goal.y < member_ys[0]);
+}
+
+#[test]
+fn team_overlay_scrolls_members_when_the_window_is_short() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(team_snapshot_n(7)));
+    state.set_pane_surface(surface());
+    state.open_start_turns_overlay("pane_1".into(), ClientStartTurnsMode::Team);
+    for _ in 0..5 {
+        state.click_team_hit(ClientTeamHit::Add);
+    }
+    assert_eq!(team_overlay(&state).team.len(), 6);
+    // Height 18 cannot grow the form for 6 members; the list must scroll
+    // instead of collapsing to the too-small message.
+    let frame = state.compose(106, 18).expect("short team overlay");
+    let buffer = frame.to_ratatui_buffer().expect("buffer");
+    let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+    assert!(
+        !text.contains("too small") && !text.contains("do not fit"),
+        "form stayed operable: {text}"
+    );
+    assert!(state.hits.overlay_primary.width > 0);
+    assert!(state
+        .hits
+        .team_hits
+        .iter()
+        .any(|(_, hit)| matches!(hit, ClientTeamHit::Pane(_))));
+    assert!(state
+        .hits
+        .team_hits
+        .iter()
+        .any(|(_, hit)| *hit == ClientTeamHit::Add));
+
+    state.focus_start_turns_field(ClientStartTurnsField::MemberPane(5));
+    state.compose(106, 18).expect("focused last member");
+    assert!(state
+        .hits
+        .team_hits
+        .iter()
+        .any(|(_, hit)| *hit == ClientTeamHit::Pane(5)));
+    state.scroll_team_members(-1);
+    assert_eq!(
+        team_overlay(&state).focused,
+        ClientStartTurnsField::MemberPane(4)
+    );
+}
+
+#[test]
 fn team_overlay_without_other_agents_cannot_start() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut snap = snapshot();
@@ -942,12 +1043,12 @@ fn turn_spawn_overlay_has_reports_field_and_validates_it() {
     state.focus_start_turns_field(ClientStartTurnsField::Reports);
     if let Some(ClientShellOverlay::StartTurns(overlay)) = state.overlay.as_mut() {
         assert_eq!(overlay.focused, ClientStartTurnsField::Reports);
-        overlay.reports = TextEditor::new("9", true);
+        overlay.reports = TextEditor::new("0", true);
     }
     state.submit_start_turns(&mut ClientShellInput::default());
     match state.overlay.as_ref() {
         Some(ClientShellOverlay::StartTurns(overlay)) => {
-            assert_eq!(overlay.error.as_deref(), Some("reports must be 1-7"));
+            assert_eq!(overlay.error.as_deref(), Some("reports must be at least 1"));
             assert!(!overlay.starting);
         }
         other => panic!("expected reports validation error, got {other:?}"),

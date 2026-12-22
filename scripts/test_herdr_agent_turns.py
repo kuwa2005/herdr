@@ -2914,29 +2914,30 @@ class LeaderHubRoutingTests(unittest.TestCase):
             setattr(ns, key, value)
         return ns
 
-    def test_resolve_leader_hub_allows_up_to_seven_flexible_reports(self) -> None:
+    def test_resolve_leader_hub_allows_flexible_reports_without_a_cap(self) -> None:
         route = turns.resolve_leader_hub_route(
             self._ns(leader="lead", participants=["alpha", "beta", "gamma"])
         )
         self.assertEqual(route.leader, "lead")
         self.assertEqual(route.workers, ["alpha", "beta", "gamma"])
         self.assertEqual(route.order, ["alpha", "beta", "gamma"])
-        self.assertEqual(turns.MAX_HUB_WORKERS, 7)
         seven = [f"w{i}" for i in range(7)]
         route7 = turns.resolve_leader_hub_route(
             self._ns(leader="lead", participants=seven)
         )
         self.assertEqual(route7.workers, seven)
+        eight = [f"w{i}" for i in range(8)]
+        route8 = turns.resolve_leader_hub_route(
+            self._ns(leader="lead", participants=eight)
+        )
+        self.assertEqual(route8.workers, eight)
         # Legacy planner/coder/reviewer multiparty cap is unchanged.
         self.assertEqual(turns.MAX_PARTICIPANTS, 4)
 
-    def test_resolve_leader_hub_rejects_eight_reports_and_leader_in_pool(self) -> None:
+    def test_resolve_leader_hub_rejects_empty_pool_and_leader_in_pool(self) -> None:
         with self.assertRaises(RuntimeError):
             turns.resolve_leader_hub_route(
-                self._ns(
-                    leader="lead",
-                    participants=[f"w{i}" for i in range(8)],
-                )
+                self._ns(leader="lead", participants=[])
             )
         with self.assertRaises(RuntimeError):
             turns.resolve_leader_hub_route(
@@ -3391,14 +3392,18 @@ class TurnInitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             turns.parse_turn_init_names("only-one")
         self.assertEqual(len(turns.parse_turn_init_names("a,b,c,d,e")), 5)
-        with self.assertRaises(ValueError):
-            turns.parse_turn_init_names("a,b,c,d,e,f,g,h,i")
+        self.assertEqual(len(turns.parse_turn_init_names("a,b,c,d,e,f,g,h,i")), 9)
         self.assertEqual(
             turns.parse_turn_init_names("6"),
             ["boss", "agent-a", "agent-b", "agent-c", "agent-d", "agent-e"],
         )
+        self.assertEqual(len(turns.parse_turn_init_names("9")), 9)
+        self.assertEqual(
+            turns.default_turn_init_names(28)[-1],
+            "agent-aa",
+        )
         with self.assertRaises(ValueError):
-            turns.parse_turn_init_names("9")
+            turns.parse_turn_init_names("1")
         with self.assertRaises(ValueError):
             turns.parse_turn_init_names("a,a")
 
@@ -4067,6 +4072,36 @@ class LeaderHubOrgAndScheduleTests(unittest.TestCase):
         self.assertIn("MODE `read`", summary)
         self.assertLess(len(summary), 4_500)
 
+    def test_wave_summary_total_stays_within_cap_for_large_waves(self) -> None:
+        for n in (8, 20):
+            results = [
+                (
+                    turns.HubAssignment(
+                        f"w{i}", "dev.implement", "x", mode="write"
+                    ),
+                    "X" * 20_000,
+                )
+                for i in range(n)
+            ]
+            summary = turns.format_wave_prior_summary(
+                results, max_chars=turns.HUB_LEADER_EVIDENCE_MAX_CHARS
+            )
+            bodies = []
+            for block in summary.split("\n\n"):
+                body = block.split("\n", 1)[1] if "\n" in block else ""
+                bodies.append(body)
+            self.assertEqual(len(bodies), n)
+            # Screen tails share the 9_000 budget. Truncation markers add a
+            # few characters per worker; a 1_200 floor would make 20 workers
+            # exceed 24_000 characters.
+            marker = len("…(truncated)\n")
+            self.assertLessEqual(
+                sum(len(body) for body in bodies),
+                turns.HUB_LEADER_EVIDENCE_MAX_CHARS + n * marker,
+            )
+            self.assertLess(sum(len(body) for body in bodies), n * 1_200)
+            self.assertTrue(all(body for body in bodies))
+
     def test_worker_prompt_mode_contract(self) -> None:
         common = dict(
             turn=1, turns=2, step=1, steps=4, worker="b", leader="boss",
@@ -4101,14 +4136,22 @@ class LeaderHubOrgAndScheduleTests(unittest.TestCase):
     def test_steps_per_turn_resolution(self) -> None:
         self.assertEqual(turns.resolve_hub_steps_per_turn(None, 3), 4)
         self.assertEqual(turns.resolve_hub_steps_per_turn(None, 6), 6)
+        self.assertEqual(turns.resolve_hub_steps_per_turn(None, 13), 13)
         self.assertEqual(turns.resolve_hub_steps_per_turn(2, 6), 2)
+        self.assertEqual(turns.resolve_hub_steps_per_turn(13, 13), 13)
         with self.assertRaises(RuntimeError):
             turns.resolve_hub_steps_per_turn(13, 3)
         with self.assertRaises(RuntimeError):
             turns.resolve_hub_steps_per_turn(0, 3)
 
     def test_split_tab_for_turn_init_grids(self) -> None:
-        for count, expected_splits in [(2, 1), (3, 2), (4, 3), (6, 5), (8, 7)]:
+        self.assertEqual(turns.turn_init_grid_columns(2), 2)
+        self.assertEqual(turns.turn_init_grid_columns(5), 3)
+        self.assertEqual(turns.turn_init_grid_columns(8), 4)
+        self.assertEqual(turns.turn_init_grid_columns(9), 5)
+        for count, expected_splits in [
+            (2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (8, 7), (9, 8),
+        ]:
             calls: list[tuple[str, str, float | None]] = []
             counter = [0]
 
@@ -4118,18 +4161,49 @@ class LeaderHubOrgAndScheduleTests(unittest.TestCase):
                 calls.append((pane_id, direction, ratio))
                 return f"p{counter[0]}"
 
-            with mock.patch.object(turns, "split_pane", side_effect=fake_split):
+            with mock.patch.object(
+                turns,
+                "read_current_tab_layout",
+                return_value={"area": {"width": 200, "height": 48}, "panes": []},
+            ), mock.patch.object(turns, "split_pane", side_effect=fake_split):
                 turns.split_tab_for_turn_init("herdr", "root", count)
             self.assertEqual(len(calls), expected_splits, count)
             cols = turns.turn_init_grid_columns(count)
             rights = [c for c in calls if c[1] == "right"]
+            downs = [c for c in calls if c[1] == "down"]
             self.assertEqual(len(rights), cols - 1)
+            self.assertEqual(len(downs), count - cols)
             if cols == 4:
                 self.assertAlmostEqual(rights[0][2], 0.25)
                 self.assertAlmostEqual(rights[1][2], 1 / 3)
                 self.assertIsNone(rights[2][2])
-        with self.assertRaises(ValueError):
-            turns.split_tab_for_turn_init("herdr", "root", 9)
+            if cols == 5:
+                self.assertAlmostEqual(rights[0][2], 0.2)
+                self.assertAlmostEqual(rights[1][2], 0.25)
+                self.assertAlmostEqual(rights[2][2], 1 / 3)
+                self.assertIsNone(rights[3][2])
+
+    def test_split_tab_for_turn_init_refuses_narrow_or_short_tab(self) -> None:
+        with mock.patch.object(
+            turns,
+            "read_current_tab_layout",
+            return_value={"area": {"width": 80, "height": 40}, "panes": []},
+        ), mock.patch.object(turns, "split_pane") as split:
+            with self.assertRaises(ValueError) as raised:
+                turns.split_tab_for_turn_init("herdr", "root", 9)
+            self.assertIn("20", str(raised.exception))
+            split.assert_not_called()
+        with mock.patch.object(
+            turns,
+            "read_current_tab_layout",
+            return_value={"area": {"width": 200, "height": 12}, "panes": []},
+        ), mock.patch.object(turns, "split_pane") as split:
+            with self.assertRaises(ValueError) as raised:
+                turns.split_tab_for_turn_init("herdr", "root", 4)
+            self.assertIn("tall", str(raised.exception))
+            split.assert_not_called()
+        self.assertIsNone(turns.turn_init_split_size_error(200, 48, 9))
+        self.assertIsNotNone(turns.turn_init_split_size_error(80, 40, 9))
 
     def test_run_leader_hub_turns_end_to_end_mock(self) -> None:
         leader_replies = [
@@ -4331,7 +4405,8 @@ class TurnSpawnTests(unittest.TestCase):
     def test_reports_and_default_args(self) -> None:
         self.assertEqual(turns.parse_turn_spawn_reports(None), 3)
         self.assertEqual(turns.parse_turn_spawn_reports("7"), 7)
-        for bad in ("0", "8", "x"):
+        self.assertEqual(turns.parse_turn_spawn_reports("8"), 8)
+        for bad in ("0", "x"):
             with self.assertRaises(ValueError):
                 turns.parse_turn_spawn_reports(bad)
         self.assertEqual(turns.hub_spawn_agent_args("cursor", None), ["--yolo"])
@@ -5363,13 +5438,23 @@ class TeamStage0Tests(unittest.TestCase):
             [m.title for m in presets], ["リーダー", "実装", "レビュー", "legal"]
         )
         self.assertIn("- 実装（role: impl、", turns.team_roster_text(presets))
+        five = turns.build_team(
+            [{"pane": f"p{i}", "role": r} for i, r in enumerate(
+                ["leader", "impl", "review", "test", "research"]
+            )]
+        )
+        self.assertEqual(len(five), 5)
+        eight = turns.build_team(
+            [{"pane": f"p{i}", "role": ("leader" if i == 0 else f"m{i}")} for i in range(8)]
+        )
+        self.assertEqual([m.role for m in eight][0], "leader")
+        self.assertEqual(len(eight), 8)
         bad = [
-            ([{"pane": "a", "role": "leader"}], "2-4 panes"),
+            ([{"pane": "a", "role": "leader"}], "at least 2 panes"),
             ([{"pane": "a", "role": "impl"}, {"pane": "b", "role": "qa"}], "exactly one"),
             ([{"pane": "a", "role": "leader"}, {"pane": "a", "role": "qa"}], "used twice"),
             ([{"pane": "a", "role": "leader"}, {"pane": "b", "role": "Bad"}], "must match"),
             ([{"pane": "a", "role": "leader"}, {"pane": "b", "role": "qa", "mode": "x"}], "read or write"),
-            ([{"pane": str(i), "role": r} for i, r in enumerate(["leader", "a", "b", "c", "d"])], "2-4 panes"),
         ]
         for raw, message in bad:
             with self.subTest(message=message):

@@ -28,9 +28,9 @@ session (use ``--keep-nested`` to leave it).
 Use ``--self`` to keep the old single-pane self-review mode. Explicit
 ``--coder`` / ``--reviewer`` (without ``--from-here``) targets existing agents.
 
-Manual multi-party (2–4 already-running named agents, no nest/split):
+Manual multi-party (already-running named agents, no nest/split):
 
-* **Leader hub** (preferred): ``--leader NAME`` plus up to 7
+* **Leader hub** (preferred): ``--leader NAME`` plus one or more
   ``--participant`` reports (subordinates). Roles are **not fixed** —
   the leader assigns a duty from a company org chart
   (``HUB_ROLE_CATALOG``) per step via ``NEXT`` / ``ROLE`` / ``MODE`` /
@@ -40,8 +40,8 @@ Manual multi-party (2–4 already-running named agents, no nest/split):
   ``resolve_leader_hub_route`` / ``run_hub_assignment_wave`` /
   ``run_leader_hub_turns``.
 * **Init names**: ``herdr-turns /turn-init`` (defaults to
-  ``boss,agent-a,agent-b,agent-c``; ``turn-init 6`` for a 6-pane grid, up
-  to 8) only on a **single-pane** tab; it splits to a two-row grid then
+  ``boss,agent-a,agent-b,agent-c``; ``turn-init 6`` for a 6-pane grid)
+  only on a **single-pane** tab; it splits to a two-row grid then
   renames panes in visual order.
 * **Spawn team**: from a single pane already running an agent,
   ``herdr-turns turn-spawn 3,"goal" --reports N`` splits the tab, starts the
@@ -98,12 +98,11 @@ DEFAULT_TURNS = 10
 # Manual multi-party conversation (already-running named agents; no nest/split).
 MIN_PARTICIPANTS = 2
 MAX_PARTICIPANTS = 4
-# Leader hub: 1 leader + 1..7 workers (independent of the legacy
-# planner/coder/reviewer multiparty cap above).
+# Leader hub: 1 leader + one or more workers (independent of the legacy
+# planner/coder/reviewer multiparty cap above). No upper bound: the
+# operator decides how many reports to run. turn-init / turn-spawn grow
+# a two-row grid whose column count follows the pane count.
 MIN_HUB_WORKERS = 1
-MAX_HUB_WORKERS = 7
-# turn-init grid: leader + reports (2..8 panes).
-MAX_TURN_INIT_PANES = MAX_HUB_WORKERS + 1
 HUB_READ_LINES = 80
 HUB_READ_MAX_CHARS = 6_000
 # Leader steps per turn. Default: max(report count, this floor) so a turn is
@@ -196,7 +195,7 @@ class MultipartyRoute:
 class LeaderHubRoute:
     """Leader-hub routing for already-running named agents (no nest/split).
 
-    ``leader`` may command at most three ``workers`` (reports). Worker
+    ``leader`` commands one or more ``workers`` (reports). Worker
     **roles are not fixed** — names are only identities; the leader assigns
     duties per goal through ``NEXT`` / ``INSTRUCTION`` / ``STATUS``.
     ``order`` is an optional default visitation hint among the pool
@@ -328,8 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME",
         help=(
-            "Named already-running leader for hub mode. May command up to "
-            f"{MAX_HUB_WORKERS} --participant reports (roles not fixed; "
+            "Named already-running leader for hub mode. May command one or more "
+            "--participant reports (roles not fixed; "
             "leader assigns duties per goal). Does not nest or split. "
             "Each step: read report TUI → prompt leader → prompt NEXT"
         ),
@@ -342,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help=(
             "Named already-running agent (repeatable). With --leader: "
-            f"report pool only ({MIN_HUB_WORKERS}–{MAX_HUB_WORKERS}; "
+            f"report pool only (at least {MIN_HUB_WORKERS}; "
             "roles not fixed). Without --leader: "
             f"{MIN_PARTICIPANTS}–{MAX_PARTICIPANTS} agents mapped onto "
             "planner/coder/reviewer. Does not nest or split. "
@@ -1131,7 +1130,7 @@ def resolve_leader_hub_route(args: argparse.Namespace) -> LeaderHubRoute:
     if not workers:
         raise RuntimeError(
             "--leader requires --participant for worker agents "
-            f"({MIN_HUB_WORKERS}–{MAX_HUB_WORKERS})"
+            f"(at least {MIN_HUB_WORKERS})"
         )
     if any(w.casefold() == leader.casefold() for w in workers):
         raise RuntimeError(
@@ -1143,11 +1142,6 @@ def resolve_leader_hub_route(args: argparse.Namespace) -> LeaderHubRoute:
         raise RuntimeError(
             f"--leader needs at least {MIN_HUB_WORKERS} --participant "
             f"(got {n})"
-        )
-    if n > MAX_HUB_WORKERS:
-        raise RuntimeError(
-            f"--leader accepts at most {MAX_HUB_WORKERS} --participant "
-            f"workers (got {n})"
         )
     try:
         parsed_order = parse_order_names(getattr(args, "order", None))
@@ -1548,9 +1542,12 @@ def resolve_hub_steps_per_turn(requested: int | None, order_len: int) -> int:
         steps = int(requested)
     if steps < 1:
         raise RuntimeError("--steps-per-turn must be >= 1")
-    if steps > HUB_MAX_STEPS_PER_TURN:
+    # Keep the historical 12-step ceiling, but never below the report count
+    # so a larger roster can still visit every worker once per turn.
+    cap = max(HUB_MAX_STEPS_PER_TURN, order_len)
+    if steps > cap:
         raise RuntimeError(
-            f"--steps-per-turn must be <= {HUB_MAX_STEPS_PER_TURN} (hard cap)"
+            f"--steps-per-turn must be <= {cap} (hard cap)"
         )
     return steps
 
@@ -1827,17 +1824,20 @@ def format_wave_prior_summary(
 ) -> str:
     """Combine wave worker screens into one blob for the leader / next step.
 
-    With *max_chars*, each worker keeps an equal share (at least
-    ``HUB_LEADER_EVIDENCE_MIN_PER_WORKER``) of its screen tail, so a parallel
-    wave cannot crowd out earlier members or blow up the next prompt.
+    With *max_chars*, each worker keeps an equal share of its screen tail
+    so a parallel wave cannot crowd out earlier members or blow up the
+    next prompt. The per-worker floor
+    ``HUB_LEADER_EVIDENCE_MIN_PER_WORKER`` applies only when that floor
+    still fits in *max_chars*; larger waves shrink the share so the
+    combined tails stay within the cap.
     """
     if not results:
         return "_(empty wave)_"
     per_worker: int | None = None
     if max_chars is not None:
-        per_worker = max(
-            HUB_LEADER_EVIDENCE_MIN_PER_WORKER, max_chars // len(results)
-        )
+        share = max(1, max_chars // len(results))
+        floor = min(HUB_LEADER_EVIDENCE_MIN_PER_WORKER, share)
+        per_worker = max(floor, share)
 
     def _body(screen: str) -> str:
         text = (screen or "").strip()
@@ -1901,11 +1901,6 @@ def canonicalize_hub_assignments(
         )
     if not out:
         raise RuntimeError("leader hub step has no worker assignments")
-    if len(out) > MAX_HUB_WORKERS:
-        raise RuntimeError(
-            f"leader hub wave accepts at most {MAX_HUB_WORKERS} workers "
-            f"(got {len(out)})"
-        )
     return out
 
 
@@ -2579,9 +2574,7 @@ def run_leader_hub_turns(
         + route.leader
         + " reports="
         + ",".join(route.workers)
-        + " (max "
-        + str(MAX_HUB_WORKERS)
-        + "; roles from org chart) order="
+        + " (roles from org chart) order="
         + "→".join(route.order)
         + f" steps/turn={steps} (manual layout; no nest/split)",
         flush=True,
@@ -6409,14 +6402,26 @@ def run_turns(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def turn_init_report_suffix(index: int) -> str:
+    """0 → a, 25 → z, 26 → aa, … (spreadsheet-style labels)."""
+    n = index + 1
+    letters: list[str] = []
+    while n:
+        n, rem = divmod(n - 1, 26)
+        letters.append(chr(ord("a") + rem))
+    return "".join(reversed(letters))
+
+
 def default_turn_init_names(count: int) -> list[str]:
     """``boss`` plus ``agent-a``… for a *count*-pane grid."""
-    reports = [f"agent-{chr(ord('a') + i)}" for i in range(max(count - 1, 0))]
+    reports = [
+        f"agent-{turn_init_report_suffix(i)}" for i in range(max(count - 1, 0))
+    ]
     return ["boss", *reports]
 
 
 def parse_turn_init_names(raw: str) -> list[str]:
-    """Parse ``boss,agent-a,agent-b`` into a unique name list (2–4).
+    """Parse ``boss,agent-a,agent-b`` into a unique name list (at least 2).
 
     Raises ``ValueError`` with a CLI-oriented message on bad input.
     """
@@ -6432,10 +6437,10 @@ def parse_turn_init_names(raw: str) -> list[str]:
     if re.fullmatch(r"\d+", text):
         # ``turn-init 6`` → boss + agent-a..agent-e (total pane count).
         count = int(text)
-        if not MIN_PARTICIPANTS <= count <= MAX_TURN_INIT_PANES:
+        if count < MIN_PARTICIPANTS:
             raise ValueError(
-                f"turn-init pane count must be {MIN_PARTICIPANTS}–"
-                f"{MAX_TURN_INIT_PANES} (got {count})"
+                f"turn-init pane count must be at least {MIN_PARTICIPANTS} "
+                f"(got {count})"
             )
         return default_turn_init_names(count)
     names: list[str] = []
@@ -6454,11 +6459,6 @@ def parse_turn_init_names(raw: str) -> list[str]:
             f"turn-init needs at least {MIN_PARTICIPANTS} names "
             f"(leader + reports; got {len(names)})"
         )
-    if len(names) > MAX_TURN_INIT_PANES:
-        raise ValueError(
-            f"turn-init accepts at most {MAX_TURN_INIT_PANES} names "
-            f"(leader + up to {MAX_HUB_WORKERS} reports; got {len(names)})"
-        )
     return names
 
 
@@ -6471,12 +6471,12 @@ def pane_sort_key(pane: dict[str, Any]) -> tuple[int, int, str]:
     return (y, x, pane_id)
 
 
-def list_current_tab_panes_visual(
+def read_current_tab_layout(
     herdr: str,
     *,
     env: dict[str, str | None] | None = None,
-) -> list[dict[str, Any]]:
-    """Return current-tab panes ordered visually (top-left → bottom-right)."""
+) -> dict[str, Any]:
+    """Return the current-tab layout object from ``pane layout --current``."""
     payload = herdr_json(herdr, ["pane", "layout", "--current"], env=env)
     result = payload.get("result") if isinstance(payload, dict) else None
     layout = None
@@ -6484,6 +6484,39 @@ def list_current_tab_panes_visual(
         layout = result.get("layout") if isinstance(result.get("layout"), dict) else result
     if not isinstance(layout, dict):
         raise RuntimeError("pane layout: missing layout object")
+    return layout
+
+
+def current_tab_area_size(layout: dict[str, Any]) -> tuple[int, int]:
+    """Return ``(width, height)`` of the tab, or ``(0, 0)`` if unknown."""
+    area = layout.get("area") if isinstance(layout.get("area"), dict) else {}
+    width = int(area.get("width") or 0)
+    height = int(area.get("height") or 0)
+    if width > 0 and height > 0:
+        return width, height
+    panes = layout.get("panes") or []
+    if not isinstance(panes, list):
+        return 0, 0
+    max_right = 0
+    max_bottom = 0
+    for pane in panes:
+        if not isinstance(pane, dict):
+            continue
+        rect = pane.get("rect") if isinstance(pane.get("rect"), dict) else {}
+        x = int(rect.get("x") or 0)
+        y = int(rect.get("y") or 0)
+        max_right = max(max_right, x + int(rect.get("width") or 0))
+        max_bottom = max(max_bottom, y + int(rect.get("height") or 0))
+    return max_right, max_bottom
+
+
+def list_current_tab_panes_visual(
+    herdr: str,
+    *,
+    env: dict[str, str | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Return current-tab panes ordered visually (top-left → bottom-right)."""
+    layout = read_current_tab_layout(herdr, env=env)
     panes = layout.get("panes") or []
     if not isinstance(panes, list) or not panes:
         raise RuntimeError("pane layout: no panes in the current tab")
@@ -6837,6 +6870,43 @@ def turn_init_grid_columns(pane_count: int) -> int:
     return max(2, (pane_count + 1) // 2)
 
 
+# Refuse a split when a column (or a two-row cell) would be unreadably small.
+TURN_INIT_MIN_COLUMN_WIDTH = 20
+TURN_INIT_MIN_ROW_HEIGHT = 8
+
+
+def turn_init_split_size_error(
+    width: int, height: int, pane_count: int
+) -> str | None:
+    """Return why *pane_count* cannot fit in *width*×*height*, or None."""
+    if pane_count < 2:
+        return None
+    if width <= 0 or height <= 0:
+        return (
+            "turn-init cannot read the tab size before splitting; "
+            "refusing to split"
+        )
+    cols = turn_init_grid_columns(pane_count)
+    rows = 1 if pane_count <= 2 else 2
+    col_width = width // cols
+    row_height = height // rows
+    if col_width < TURN_INIT_MIN_COLUMN_WIDTH:
+        return (
+            f"turn-init cannot split into {pane_count} panes: "
+            f"each of {cols} columns would be {col_width} wide "
+            f"(need at least {TURN_INIT_MIN_COLUMN_WIDTH}). "
+            "Widen the tab or use fewer panes."
+        )
+    if row_height < TURN_INIT_MIN_ROW_HEIGHT:
+        return (
+            f"turn-init cannot split into {pane_count} panes: "
+            f"each of {rows} rows would be {row_height} tall "
+            f"(need at least {TURN_INIT_MIN_ROW_HEIGHT}). "
+            "Make the tab taller or use fewer panes."
+        )
+    return None
+
+
 def split_tab_for_turn_init(
     herdr: str,
     root_pane_id: str,
@@ -6844,7 +6914,7 @@ def split_tab_for_turn_init(
     *,
     env: dict[str, str | None] | None = None,
 ) -> None:
-    """Grow a single-pane tab into *pane_count* panes (2–8), two rows max.
+    """Grow a single-pane tab into *pane_count* panes, two rows max.
 
     Columns are created first with equal widths, then the leftmost columns
     are split down until the count is reached. Visual order (top row
@@ -6853,15 +6923,16 @@ def split_tab_for_turn_init(
     - 2: left | right
     - 3: top-left / bottom-left | right
     - 4: 2x2
-    - 5–8: 3–4 columns, top row full, bottom row filled from the left
+    - 5+: N columns (ceil(count/2)), top row full, bottom row filled
+      from the left
     """
     if pane_count < 2:
         return
-    if pane_count > MAX_TURN_INIT_PANES:
-        raise ValueError(
-            f"turn-init cannot split into {pane_count} panes "
-            f"(max {MAX_TURN_INIT_PANES})"
-        )
+    layout = read_current_tab_layout(herdr, env=env)
+    width, height = current_tab_area_size(layout)
+    size_error = turn_init_split_size_error(width, height, pane_count)
+    if size_error:
+        raise ValueError(size_error)
     cols = turn_init_grid_columns(pane_count)
     columns = [root_pane_id]
     current = root_pane_id
@@ -7221,11 +7292,6 @@ def resolve_hub_targets_from_current_tab(
             "turn-run: no other named agents or labeled panes in this tab — "
             "split panes, turn-init (labels), then start agents"
         )
-    if len(reports) > MAX_HUB_WORKERS:
-        raise RuntimeError(
-            f"turn-run: at most {MAX_HUB_WORKERS} reports under a leader "
-            f"(found {len(reports)}: {', '.join(reports)})"
-        )
     return leader, reports
 
 
@@ -7437,9 +7503,9 @@ def parse_turn_spawn_reports(raw: str | int | None) -> int:
         count = int(str(raw).strip())
     except ValueError as err:
         raise ValueError(f"turn-spawn --reports must be a number (got {raw!r})") from err
-    if not MIN_HUB_WORKERS <= count <= MAX_HUB_WORKERS:
+    if count < MIN_HUB_WORKERS:
         raise ValueError(
-            f"turn-spawn --reports must be {MIN_HUB_WORKERS}–{MAX_HUB_WORKERS} "
+            f"turn-spawn --reports must be at least {MIN_HUB_WORKERS} "
             f"(got {count})"
         )
     return count
@@ -8851,11 +8917,12 @@ def run_turn_dialog_stop(*, herdr: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# turn-team (stage 0): one leader + up to 3 members, one case, no deps.
+# turn-team: one leader + one or more members, one case, no deps.
 # The leader only plans and judges; this runner dispatches, waits, records.
+# No upper bound on panes: the operator decides how many members to add.
 # ---------------------------------------------------------------------------
 
-TEAM_MAX_PANES = 4
+TEAM_MIN_PANES = 2
 TEAM_LEADER_ROLE = "leader"
 TEAM_CASE = "main"
 TEAM_METADATA_SOURCE = "user:herdr-team"
@@ -9030,9 +9097,9 @@ def parse_team_brief_ack(body: str) -> set[str]:
 
 def build_team(raw_members: list[dict[str, Any]]) -> list[TeamMember]:
     """Validate a team definition (leader first in the result)."""
-    if not 2 <= len(raw_members) <= TEAM_MAX_PANES:
+    if len(raw_members) < TEAM_MIN_PANES:
         raise RuntimeError(
-            f"a team needs 2-{TEAM_MAX_PANES} panes (one leader), got {len(raw_members)}"
+            f"a team needs at least {TEAM_MIN_PANES} panes (one leader), got {len(raw_members)}"
         )
     members: list[TeamMember] = []
     roles: set[str] = {

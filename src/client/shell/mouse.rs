@@ -1470,6 +1470,30 @@ impl ClientShellState {
                     self.move_worktree_open_selection(1);
                     outcome.repaint = true;
                 }
+                MouseEventKind::ScrollUp
+                    if matches!(
+                        self.overlay,
+                        Some(ClientShellOverlay::StartTurns(ClientStartTurnsOverlay {
+                            mode: ClientStartTurnsMode::Team,
+                            ..
+                        }))
+                    ) =>
+                {
+                    self.scroll_team_members(-1);
+                    outcome.repaint = true;
+                }
+                MouseEventKind::ScrollDown
+                    if matches!(
+                        self.overlay,
+                        Some(ClientShellOverlay::StartTurns(ClientStartTurnsOverlay {
+                            mode: ClientStartTurnsMode::Team,
+                            ..
+                        }))
+                    ) =>
+                {
+                    self.scroll_team_members(1);
+                    outcome.repaint = true;
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if super::contains(self.hits.overlay_cancel, point) {
                         let busy =
