@@ -10730,7 +10730,11 @@ FORUM_REJECT_LABELS = {
     "per-wake": "1 回の起床で受理する数を超えた",
     "from-mismatch": "FROM が本人の名前と違う",
     "kind-unknown": "KIND が不明",
-    "opening-only": "独立意見の段階に open・pass 以外を出した",
+    "opening-only": "独立意見の段階に open・pass・fact 以外を出した",
+    "opening-fact": "独立意見の段階の fact を open・pass なしで出した",
+    "opening-fact-to": "独立意見の段階の fact の TO が * でない",
+    "opening-fact-reply": "独立意見の段階の fact に IN_REPLY_TO を付けた",
+    "opening-fact-unverified": "独立意見の段階の fact の SOURCE が unverified",
     "open-late": "独立意見の段階の後に open を出した",
     "closing": "終了処理の段階に question・rebuttal を出した",
     "to-invalid": "TO が参加者でも * でもない",
@@ -11441,14 +11445,23 @@ class ForumRun:
         kind = headers.get("KIND", "").strip().lower()
         if kind not in FORUM_KINDS:
             return f"KIND は {' / '.join(FORUM_KINDS)} のどれかです", None, {"code": "kind-unknown"}
-        if self.phase == FORUM_PHASE_OPENING and kind not in {"open", "pass"}:
-            return "独立意見の段階では open か pass だけを受け付けます", None, {"code": "opening-only"}
+        if self.phase == FORUM_PHASE_OPENING and kind not in {"open", "pass", "fact"}:
+            return (
+                "独立意見の段階では open・pass、または出典つきの fact"
+                "（同じ起床の open か pass と一緒、TO: *）だけを受け付けます",
+                None,
+                {"code": "opening-only"},
+            )
         if self.phase != FORUM_PHASE_OPENING and kind == "open":
             return "open は独立意見の段階だけです", None, {"code": "open-late"}
         if self.phase == FORUM_PHASE_CLOSING and kind in {"question", "rebuttal"}:
             return "終了処理の段階では question と rebuttal を受け付けません", None, {"code": "closing"}
         to_raw = headers.get("TO", "").strip()
         if not to_raw and kind in {"pass", "close", "open"}:
+            to_raw = FORUM_BROADCAST
+        # Round 0 has not shown anyone else's posts, so a fact is for everyone
+        # or it is not accepted. Empty TO is treated as * like open.
+        if not to_raw and kind == "fact" and self.phase == FORUM_PHASE_OPENING:
             to_raw = FORUM_BROADCAST
         to = self.resolve_to(to_raw) if to_raw else None
         if to is None:
@@ -11457,6 +11470,8 @@ class ForumRun:
             return "自分宛てには送れません", None, {"code": "to-self"}
         if kind == "open" and to != FORUM_BROADCAST:
             return "open は TO: * で書きます", None, {"code": "open-to"}
+        if self.phase == FORUM_PHASE_OPENING and kind == "fact" and to != FORUM_BROADCAST:
+            return "独立意見の段階の fact は TO: * で書きます", None, {"code": "opening-fact-to"}
         if kind == "question" and to == FORUM_BROADCAST:
             return "全員宛て（*）の質問は受け付けません。全員に聞きたいときは、名指しで 1 人ずつ聞いてください", None, {"code": "star-question"}
         reply_raw = headers.get("IN_REPLY_TO", "").strip().lstrip("#")
@@ -11470,9 +11485,33 @@ class ForumRun:
                 return f"IN_REPLY_TO の投稿 #{reply_to} はありません", None, {"code": "reply-missing-post"}
         if kind in FORUM_REPLY_KINDS and reply_to is None:
             return f"{kind} には IN_REPLY_TO（応答先の投稿番号）が必要です", None, {"code": "reply-required"}
+        if self.phase == FORUM_PHASE_OPENING and kind == "fact" and reply_to is not None:
+            return "独立意見の段階の fact に IN_REPLY_TO は付けません", None, {"code": "opening-fact-reply"}
         source = headers.get("SOURCE", "").strip()
         if kind == "fact" and not source:
             return "fact には SOURCE（出典、または unverified）が必要です", None, {"code": "source-missing"}
+        # Round 0 facts must be checked claims. unverified stays allowed later.
+        if (
+            self.phase == FORUM_PHASE_OPENING
+            and kind == "fact"
+            and source.lower() == "unverified"
+        ):
+            return (
+                "独立意見の段階の fact は、確かめた事実だけです。SOURCE に出典を書いてください",
+                None,
+                {"code": "opening-fact-unverified"},
+            )
+        # take_reply accepts open/pass first in round 0, so a fact in the same
+        # reply sees opened=True. A fact alone does not finish round 0.
+        # Members who already opened are not woken again in round 0
+        # (forum_member_needs_work), so opened here can only have been set
+        # during this wake.
+        if self.phase == FORUM_PHASE_OPENING and kind == "fact" and not member.opened:
+            return (
+                "独立意見の段階の fact は、同じ起床で open か pass を出したあとに書いてください",
+                None,
+                {"code": "opening-fact"},
+            )
         if kind in FORUM_COUNTED_KINDS and not body:
             return "本文がありません", None, {"code": "empty"}
         if len(body) > self.max_chars:
@@ -11591,7 +11630,7 @@ class ForumRun:
                 return 0
             if upto is not None:
                 member.cursor = max(member.cursor, upto)
-            for index, block in enumerate(blocks, 1):
+            for index, block in self._reply_block_order(blocks):
                 reason, pattern, fields = self.check_block(member, block, accepted)
                 if reason:
                     record = {
@@ -11613,6 +11652,25 @@ class ForumRun:
                 accepted += 1
         self.save()
         return accepted
+
+    def _reply_block_order(self, blocks: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+        """``(original 1-based index, block)`` pairs to check.
+
+        Round 0 accepts open/pass before fact so a fact written first in the
+        same reply still sees the member as opened. Rejection records keep
+        the original block numbers.
+        """
+        indexed = list(enumerate(blocks, 1))
+        if self.phase != FORUM_PHASE_OPENING:
+            return indexed
+
+        def kind_of(block: dict[str, Any]) -> str:
+            headers = block.get("headers") or {}
+            return str(headers.get("KIND", "")).strip().lower()
+
+        first = [(i, b) for i, b in indexed if kind_of(b) in {"open", "pass"}]
+        rest = [(i, b) for i, b in indexed if kind_of(b) not in {"open", "pass"}]
+        return first + rest
 
     # -- delivery --------------------------------------------------------
     def roster_text(self) -> str:
@@ -11643,8 +11701,11 @@ class ForumRun:
                 "",
                 "他の参加者の意見はまだ見せません。議題についてのあなたの独立した意見を、"
                 "KIND: open（TO: *）で 1 通書いてください。言うことがなければ KIND: pass。",
-                "この段階では open と pass 以外（fact・question など）は受理しません。"
-                "確かめた事実や出典は open の本文に書いてください。fact は次の段階から出せます。",
+                "確かめた事実だけを、同じ返信で open か pass を書いたうえで、"
+                "KIND: fact（TO: *、SOURCE に出典）として出せます。"
+                "この段階では SOURCE: unverified は受理しません。"
+                "この段階では他の参加者の投稿は見えないので、他人宛てや IN_REPLY_TO つきの fact、"
+                "question などは受理しません。fact だけでは独立意見は終わりません。",
                 "",
             ]
         else:

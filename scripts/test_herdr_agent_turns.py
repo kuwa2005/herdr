@@ -6958,15 +6958,159 @@ class TurnForumTests(unittest.TestCase):
         self.assertNotIn("zz-secret-name", result)
         self.assertTrue(all(code in turns.FORUM_REJECT_LABELS for code in ("other", "opening-only")))
 
-    def test_opening_rejects_fact_with_code_and_note_says_so(self) -> None:
+    def test_opening_accepts_sourced_fact_with_open(self) -> None:
         forum = self._forum(self._members("a", "b"))
         forum.prepare()
         note = forum.note_text(forum.members["a"], "w001", 0, forum.run_dir / "o.md", "n")
-        self.assertIn("確かめた事実や出典は open の本文に書いてください", note)
-        self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "https://example.org", "body": "F"},
-                   {"TO": "*", "KIND": "open", "body": "意見"})
-        self.assertEqual([r["code"] for r in forum.rejections], ["opening-only"])
+        self.assertIn("確かめた事実だけ", note)
+        self.assertIn("KIND: fact（TO: *、SOURCE に出典）", note)
+        self.assertIn("SOURCE: unverified は受理しません", note)
+        self.assertNotIn("確かめた事実や出典は open の本文に書いてください", note)
+        self.assertNotIn("posts/", note)
+        # fact を先に書いても、同じ起床の open を先に受理するので fact も通る。
+        accepted = self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "fact", "SOURCE": "https://example.org", "body": "F"},
+            {"TO": "*", "KIND": "open", "body": "意見"},
+        )
+        self.assertEqual(accepted, 2)
+        self.assertEqual([p.kind for p in forum.posts], ["open", "fact"])
+        self.assertEqual(forum.posts[1].source, "https://example.org")
+        self.assertEqual(forum.posts[1].to, "*")
+        self.assertTrue(forum.members["a"].opened)
+        self.assertEqual(forum.rejections, [])
+        self.assertTrue(all(code in turns.FORUM_REJECT_LABELS for code in (
+            "opening-only", "opening-fact", "opening-fact-to", "opening-fact-reply",
+            "opening-fact-unverified",
+        )))
+
+    def test_opening_fact_without_source_is_still_rejected(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "open", "body": "意見"},
+            {"TO": "*", "KIND": "fact", "body": "出典なし"},
+        )
         self.assertEqual([p.kind for p in forum.posts], ["open"])
+        self.assertEqual([r["code"] for r in forum.rejections], ["source-missing"])
+
+    def test_opening_fact_unverified_is_rejected(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "open", "body": "意見"},
+            {"TO": "*", "KIND": "fact", "SOURCE": "unverified", "body": "未確認"},
+        )
+        self.assertEqual([p.kind for p in forum.posts], ["open"])
+        self.assertEqual([r["code"] for r in forum.rejections], ["opening-fact-unverified"])
+        self.assertEqual(forum.rejections[0]["block"], 2)
+        # 大文字小文字は区別しない。
+        self._take(
+            forum, "b",
+            {"TO": "*", "KIND": "pass", "body": ""},
+            {"TO": "*", "KIND": "fact", "SOURCE": "Unverified", "body": "未確認"},
+            wake="w002",
+        )
+        self.assertEqual([p.kind for p in forum.posts], ["open", "pass"])
+        self.assertEqual(
+            [r["code"] for r in forum.rejections],
+            ["opening-fact-unverified", "opening-fact-unverified"],
+        )
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        self.assertIn("独立意見の段階の fact の SOURCE が unverified（opening-fact-unverified）", result)
+
+    def test_discussion_still_accepts_unverified_fact(self) -> None:
+        forum = self._discussion("a", "b")
+        self.assertEqual(
+            self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "unverified", "body": "F"}),
+            1,
+        )
+        self.assertEqual(forum.posts[0].source, "unverified")
+        self.assertEqual(forum.rejections, [])
+
+    def test_opening_fact_addressed_to_others_is_rejected(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "open", "body": "意見"},
+            {"TO": "b", "KIND": "fact", "SOURCE": "https://example.org", "body": "他人宛て"},
+        )
+        self.assertEqual([p.kind for p in forum.posts], ["open"])
+        self.assertEqual([r["code"] for r in forum.rejections], ["opening-fact-to"])
+        self.assertEqual(forum.rejections[0]["block"], 2)
+
+    def test_opening_fact_alone_does_not_finish_round_zero(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self.assertEqual(
+            self._take(forum, "a", {"TO": "*", "KIND": "fact", "SOURCE": "s", "body": "F"}),
+            0,
+        )
+        self.assertEqual(forum.posts, [])
+        self.assertFalse(forum.members["a"].opened)
+        self.assertEqual([r["code"] for r in forum.rejections], ["opening-fact"])
+        # pass と一緒なら受理し、独立意見は終わる。
+        self.assertEqual(
+            self._take(
+                forum, "a",
+                {"KIND": "pass", "body": ""},
+                {"KIND": "fact", "SOURCE": "s", "body": "F"},
+                wake="w002",
+            ),
+            2,
+        )
+        self.assertEqual([p.kind for p in forum.posts], ["pass", "fact"])
+        self.assertTrue(forum.members["a"].opened)
+
+    def test_opening_fact_with_reply_to_is_rejected(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self._take(forum, "b", {"TO": "*", "KIND": "open", "body": "B"})
+        self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "open", "body": "意見"},
+            {"TO": "*", "KIND": "fact", "SOURCE": "s", "IN_REPLY_TO": "1", "body": "参照"},
+        )
+        self.assertEqual([p.kind for p in forum.posts], ["open", "open"])
+        self.assertEqual([r["code"] for r in forum.rejections], ["opening-fact-reply"])
+
+    def test_opening_still_rejects_question(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "open", "body": "意見"},
+            {"TO": "b", "KIND": "question", "body": "Q"},
+        )
+        self.assertEqual([p.kind for p in forum.posts], ["open"])
+        self.assertEqual([r["code"] for r in forum.rejections], ["opening-only"])
+
+    def test_opening_fact_appears_in_result_facts(self) -> None:
+        forum = self._forum(self._members("a", "b"))
+        forum.prepare()
+        self._take(
+            forum, "a",
+            {"TO": "*", "KIND": "open", "body": "意見"},
+            {"TO": "*", "KIND": "fact", "SOURCE": "労働基準法第32条", "body": "週40時間"},
+        )
+        self._take(forum, "b", {"TO": "*", "KIND": "pass", "body": ""}, wake="w002")
+        forum.advance_phase()
+        self.assertEqual(forum.phase, turns.FORUM_PHASE_DISCUSSION)
+        # 独立意見の fact は、議論の配達で全員宛てとして見える。
+        unread = forum.unread_for("b")
+        self.assertEqual([(p.kind, p.sender) for p in unread], [("open", "a"), ("fact", "a")])
+        forum.outcome = "quiet"
+        forum.write_result()
+        result = (forum.run_dir / "RESULT.md").read_text(encoding="utf-8")
+        facts = result.split("## 事実の一覧", 1)[1].split("##", 1)[0]
+        self.assertIn("#2（a） 週40時間（出典: 労働基準法第32条）", facts)
+        data = json.loads((forum.run_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual([f["seq"] for f in data["facts"]], [2])
+        self.assertEqual(data["version"], 1)
 
     def test_note_lists_own_accepted_posts(self) -> None:
         forum = self._discussion("a", "b")
