@@ -34,8 +34,8 @@ This repository ([`kuwa2005/herdr`](https://github.com/kuwa2005/herdr)) is a **J
 features for running several agents as a team, not available upstream (details in [`独自改良.md`](./独自改良.md#独自機能の使い方), Japanese):
 
 - **call panes by number** — unnamed panes get server-unique names `pane-1`, `pane-2`, …; people and agents can target `herdr agent prompt pane-38 "…"` without looking up ids like `w3F:p2`.
-- **team mode** — a leader and up to 3 members work through steps; the leader writes `plan.json`, members write `reply.md`, so conclusions never scroll off screen. automatic rework on `VERDICT: REVISE`, `ASK` for owner decisions, resume, and a status board.
-- **leader hub** — the leader assigns roles from an org chart each step to up to 7 reports; writers run one at a time, readers in parallel.
+- **team mode** — a leader and one or more members work through steps; the leader writes `plan.json`, members write `reply.md`, so conclusions never scroll off screen. automatic rework on `VERDICT: REVISE`, `ASK` for owner decisions, resume, and a status board.
+- **leader hub** — the leader assigns roles from an org chart each step to one or more reports; writers run one at a time, readers in parallel.
 - **pane-to-pane dialog** — two agents talk on a topic for a set number of round trips, with a transcript.
 - **prompt and completion journal** — prompts sent with `herdr agent prompt` and each agent's finished output are kept in `herdrlog.md`.
 - **auto-yes for confirmations** — answers yes to agents stuck at a confirmation (off by default; dangerous operations such as `rm -rf` are never auto-approved).

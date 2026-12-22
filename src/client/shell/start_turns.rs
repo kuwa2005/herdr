@@ -12,7 +12,6 @@ pub(super) const START_TURNS_MIN: u32 = 1;
 pub(super) const START_TURNS_MAX: u32 = 10;
 pub(super) const SPAWN_REPORTS_DEFAULT: u32 = 3;
 pub(super) const SPAWN_REPORTS_MIN: u32 = 1;
-pub(super) const SPAWN_REPORTS_MAX: u32 = 7;
 pub(super) const DIALOG_ROUNDS_DEFAULT: u32 = 3;
 pub(super) const DIALOG_ROUNDS_MIN: u32 = 1;
 pub(super) const DIALOG_ROUNDS_MAX: u32 = 20;
@@ -29,8 +28,6 @@ const TEAM_RESUME_SCAN_LIMIT: usize = 20;
 const TEAM_RECORD_SCHEMA_VERSIONS: [u32; 2] = [1, 2];
 pub(super) const TEAM_STEPS_MIN: u32 = 1;
 pub(super) const TEAM_STEPS_MAX: u32 = 20;
-/// Members besides the leader (the runner allows 4 panes in total).
-pub(super) const TEAM_MEMBERS_MAX: usize = 3;
 /// Role presets for team members: ``(role key, writes files)``. ``auto``
 /// (the default) lets the leader assign any kind of work; it may repeat, and
 /// ``herdr-turns`` gives each auto member a unique key.
@@ -74,9 +71,9 @@ pub(super) fn validate_start_turns_form(goal: &str, turns: &str) -> Result<(Stri
 }
 
 pub(super) fn validate_spawn_reports(reports: &str) -> Result<u32, String> {
-    let message = || format!("reports must be {SPAWN_REPORTS_MIN}-{SPAWN_REPORTS_MAX}");
+    let message = || format!("reports must be at least {SPAWN_REPORTS_MIN}");
     let parsed: u32 = reports.trim().parse().map_err(|_| message())?;
-    if !(SPAWN_REPORTS_MIN..=SPAWN_REPORTS_MAX).contains(&parsed) {
+    if parsed < SPAWN_REPORTS_MIN {
         return Err(message());
     }
     Ok(parsed)
@@ -478,9 +475,6 @@ pub(super) fn validate_team_form(
         .ok_or_else(|| format!("steps must be {TEAM_STEPS_MIN}-{TEAM_STEPS_MAX}"))?;
     if candidates.is_empty() || rows.is_empty() {
         return Err("no other pane runs an AI agent; start one first".into());
-    }
-    if rows.len() > TEAM_MEMBERS_MAX {
-        return Err(format!("at most {TEAM_MEMBERS_MAX} members"));
     }
     let mut specs = Vec::new();
     let mut roles: Vec<String> = Vec::new();
@@ -1017,16 +1011,12 @@ impl ClientShellState {
         }
     }
 
-    /// Add a member row with the first free agent pane (no-op at the limit).
+    /// Add a member row with the first free agent pane.
     pub(super) fn add_team_member(&mut self) {
         let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
             return;
         };
         if start.starting || start.mode != ClientStartTurnsMode::Team {
-            return;
-        }
-        if start.team.len() >= TEAM_MEMBERS_MAX {
-            start.error = Some(format!("at most {TEAM_MEMBERS_MAX} members"));
             return;
         }
         let free = start
@@ -1054,6 +1044,26 @@ impl ClientShellState {
         start.team.remove(index);
         start.focused = ClientStartTurnsField::MemberPane(index.min(start.team.len() - 1));
         start.error = None;
+    }
+
+    /// Move the team-form focus by *delta* member rows (mouse wheel).
+    pub(super) fn scroll_team_members(&mut self, delta: isize) {
+        let Some(ClientShellOverlay::StartTurns(start)) = self.overlay.as_mut() else {
+            return;
+        };
+        if start.starting || start.mode != ClientStartTurnsMode::Team || start.team.is_empty() {
+            return;
+        }
+        let last = start.team.len() as isize - 1;
+        let current = match start.focused {
+            ClientStartTurnsField::MemberPane(i)
+            | ClientStartTurnsField::MemberRole(i)
+            | ClientStartTurnsField::MemberMode(i) => i as isize,
+            _ if delta > 0 => -1,
+            _ => start.team.len() as isize,
+        };
+        let next = (current + delta).clamp(0, last) as usize;
+        start.focused = ClientStartTurnsField::MemberPane(next);
     }
 
     /// Apply a click on the team form.
@@ -1617,8 +1627,8 @@ mod tests {
     fn spawn_reports_validation_and_launch_args() {
         assert_eq!(validate_spawn_reports("3"), Ok(3));
         assert_eq!(validate_spawn_reports(" 7 "), Ok(7));
+        assert_eq!(validate_spawn_reports("8"), Ok(8));
         assert!(validate_spawn_reports("0").is_err());
-        assert!(validate_spawn_reports("8").is_err());
         assert!(validate_spawn_reports("x").is_err());
         let launch =
             build_turn_spawn_launch("w1:p1", Path::new("/repo"), "ship, it", 2, 5, "herdr-turns");

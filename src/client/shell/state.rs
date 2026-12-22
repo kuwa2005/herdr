@@ -498,7 +498,7 @@ pub(super) enum ClientStartTurnsMode {
     /// Two agents talk back and forth for N round trips; the other side is
     /// addressed by its pane name (``herdr-turns turn-dialog``).
     Dialog,
-    /// This pane leads a team of up to three other agent panes, each with a
+    /// This pane leads a team of one or more other agent panes, each with a
     /// role and read/write mode (``herdr-turns turn-team start``).
     Team,
     TeamResume,

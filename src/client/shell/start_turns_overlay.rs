@@ -100,7 +100,7 @@ pub(super) fn render_start_turns_overlay(
         let (wide_label, narrow_label, field_cap) = if dialog {
             (" to (pane name)", " to", 32)
         } else {
-            (" reports (1-7, same AI as this pane)", " reports", 12)
+            (" reports (1+, same AI as this pane)", " reports", 12)
         };
         let (label_x, label_y, label, field_x, field_y) = if wide {
             let x = inner.x.saturating_add(20);
@@ -278,6 +278,19 @@ fn team_buttons(
     Some((*primary, *cancel))
 }
 
+/// First visible member index so *focused* stays on screen.
+fn team_member_scroll(count: usize, visible: usize, focused: Option<usize>) -> usize {
+    if count <= visible || visible == 0 {
+        return 0;
+    }
+    let max_scroll = count - visible;
+    match focused {
+        Some(i) if i >= visible => (i + 1 - visible).min(max_scroll),
+        Some(i) if i >= max_scroll => max_scroll.min(i),
+        _ => 0,
+    }
+}
+
 /// ``◀ value ▶`` picker; returns the hit rects (prev, body, next).
 fn picker(
     b: &mut Buffer,
@@ -299,7 +312,7 @@ fn picker(
     )
 }
 
-/// The team form: goal, steps, then up to three member rows
+/// The team form: goal, steps, then one row per member
 /// ``◀ pane ▶  ◀ role ▶  [write]  [−]`` and ``[+ add]``.
 fn render_team_start_overlay(
     b: &mut Buffer,
@@ -307,7 +320,7 @@ fn render_team_start_overlay(
     language: crate::config::UiLanguage,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    use super::start_turns::{team_role_label, TEAM_MEMBERS_MAX, TEAM_ROLE_CUSTOM};
+    use super::start_turns::{team_role_label, TEAM_ROLE_CUSTOM};
     use crate::i18n::Msg;
     let tr = |msg: Msg| crate::i18n::t(language, msg);
     let resume = start.team_resume.as_ref();
@@ -318,26 +331,49 @@ fn render_team_start_overlay(
     })
     .trim_end_matches("...")
     .trim_end_matches('…');
+    // Start form: 3 member rows fit in height 17; extra members grow it
+    // until the terminal clips the popup, then the member list scrolls.
+    let extra_member_rows = if resume.is_some() {
+        0
+    } else {
+        (start.team.len().max(1) as u16).saturating_sub(3)
+    };
     let (width, base_height, min_width): (u16, u16, u16) = match resume {
         Some(resume) => (64, if resume.is_asking() { 12 } else { 10 }, 30),
-        None => (72, 17, 63),
+        None => (72, 17 + extra_member_rows, 63),
     };
     let error_lines = if resume.is_some() && start.error.is_some() {
         1 + b.area.height.saturating_sub(base_height + 2).min(2)
     } else {
         1
     };
-    let height = base_height + error_lines - 1;
+    let wanted_height = base_height + error_lines - 1;
+    let height = if resume.is_some() {
+        wanted_height
+    } else {
+        wanted_height.min(b.area.height.saturating_sub(2)).max(4)
+    };
     let popup = popup(b.area, width, height)?;
     let inner = panel(b, popup, p.accent, p.panel_bg)?;
     let label = Style::default().fg(p.overlay0).bg(p.panel_bg);
-    if inner.width < min_width || inner.height < height - 2 {
+    let too_small = if resume.is_some() {
+        inner.width < min_width || inner.height < wanted_height.saturating_sub(2)
+    } else {
+        // heading through headers (7) + one member + cwd/hint/buttons (3)
+        inner.width < min_width || inner.height < 12
+    };
+    if too_small {
+        let message = if resume.is_some() {
+            format!(" {}", tr(Msg::TeamTooSmall))
+        } else {
+            format!(" {} · {}", start.team.len(), tr(Msg::TeamFormTooSmall))
+        };
         put_text(
             b,
             inner.x,
             inner.y,
             inner.width,
-            &format!(" {}", tr(Msg::TeamTooSmall)),
+            &message,
             Style::default().fg(p.red).bg(p.panel_bg),
         );
         return Some(OverlayRender {
@@ -510,8 +546,45 @@ fn render_team_start_overlay(
     }
     let mut hits = Vec::new();
     let mut role_cursor = None;
-    for (i, row) in start.team.iter().enumerate() {
-        let y = inner.y + 7 + i as u16;
+    let show_add = !start.team.is_empty() && start.team.len() < start.team_candidates.len();
+    let button_off = inner.height.saturating_sub(1);
+    let (cwd_off, hint_off) = if inner.height >= 15 {
+        (inner.height - 4, inner.height - 3)
+    } else {
+        (
+            inner.height.saturating_sub(3),
+            inner.height.saturating_sub(2),
+        )
+    };
+    let member_slots = if show_add {
+        cwd_off.saturating_sub(8)
+    } else {
+        cwd_off.saturating_sub(7)
+    }
+    .max(1);
+    let visible = usize::from(member_slots);
+    let focused_member = match start.focused {
+        ClientStartTurnsField::MemberPane(i)
+        | ClientStartTurnsField::MemberRole(i)
+        | ClientStartTurnsField::MemberMode(i) => Some(i),
+        _ => None,
+    };
+    let scroll = team_member_scroll(start.team.len(), visible, focused_member);
+    let shown = start.team.len().saturating_sub(scroll).min(visible);
+    if start.team.len() > visible {
+        let first = scroll + 1;
+        let last = scroll + shown;
+        put_text(
+            b,
+            inner.x + inner.width.saturating_sub(12),
+            inner.y + 6,
+            12,
+            &format!("{first}-{last}/{}", start.team.len()),
+            label,
+        );
+    }
+    for (i, row) in start.team.iter().enumerate().skip(scroll).take(shown) {
+        let y = inner.y + 7 + (i - scroll) as u16;
         put_text(b, inner.x, y, 4, &format!("  {}", i + 1), label);
         let pane_focus = start.focused == ClientStartTurnsField::MemberPane(i);
         let (prev, body, next) = picker(
@@ -597,9 +670,8 @@ fn render_team_start_overlay(
             &format!("  {}", tr(Msg::TeamNoAgents)),
             Style::default().fg(p.red).bg(p.panel_bg),
         );
-    } else if start.team.len() < TEAM_MEMBERS_MAX && start.team.len() < start.team_candidates.len()
-    {
-        let add = Rect::new(inner.x + 16, inner.y + 7 + start.team.len() as u16, 9, 1);
+    } else if show_add {
+        let add = Rect::new(inner.x + 16, inner.y + 7 + shown as u16, 9, 1);
         button(
             b,
             add,
@@ -611,7 +683,7 @@ fn render_team_start_overlay(
     put_text(
         b,
         inner.x,
-        inner.y + 11,
+        inner.y + cwd_off,
         inner.width,
         &format!(" cwd {}", start.workdir),
         Style::default().fg(p.subtext0).bg(p.panel_bg),
@@ -629,11 +701,11 @@ fn render_team_start_overlay(
     } else {
         (format!(" {}", tr(Msg::TeamHint)), label)
     };
-    put_text(b, inner.x, inner.y + 12, inner.width, &message, style);
+    put_text(b, inner.x, inner.y + hint_off, inner.width, &message, style);
     let (primary, cancel) = team_buttons(
         b,
         inner,
-        14,
+        button_off,
         tr(Msg::TeamStartButton),
         tr(Msg::TeamCancelButton),
         p,
