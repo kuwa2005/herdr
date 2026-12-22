@@ -6855,8 +6855,25 @@ class TurnForumTests(unittest.TestCase):
         )
         self.assertEqual([(m.max_posts, m.max_wakes) for m in members], [(3, 6), (8, 12), (7, 4)])
         self.assertEqual(members[0].role, "法務")
-        with self.assertRaisesRegex(RuntimeError, "2-4 members"):
+        with self.assertRaisesRegex(RuntimeError, "at least 2 members"):
             turns.build_forum_members([{"pane": "p1", "name": "a"}], {})
+        seven = turns.build_forum_members(
+            [{"pane": f"p{i}", "name": f"m{i}"} for i in range(1, 8)], {}
+        )
+        self.assertEqual(len(seven), 7)
+        self.assertEqual(turns.forum_default_total_posts(2), 40)
+        self.assertEqual(turns.forum_default_total_posts(4), 40)
+        self.assertEqual(turns.forum_default_total_posts(7), 70)
+        five = ["turn-forum", "start", "--topic", "t"] + [f"--member=p{i}=m{i}" for i in range(1, 6)]
+        opts = turns.extract_turn_forum_argv(five)
+        members, _ = turns._forum_options(opts)
+        self.assertEqual((len(members), opts["max_posts"]), (5, 50))
+        opts = turns.extract_turn_forum_argv(five + ["--max-posts", "12"])
+        turns._forum_options(opts)
+        self.assertEqual(opts["max_posts"], 12)
+        opts = turns.extract_turn_forum_argv(five + ["--max-posts", "0"])
+        with self.assertRaisesRegex(RuntimeError, "max-posts"):
+            turns._forum_options(opts)
         with self.assertRaisesRegex(RuntimeError, "twice"):
             turns.build_forum_members([{"pane": "p1", "name": "a"}, {"pane": "p2", "name": "a"}], {})
         with self.assertRaisesRegex(RuntimeError, "non-member"):
@@ -6872,7 +6889,7 @@ class TurnForumTests(unittest.TestCase):
         )
         self.assertEqual(opts["member"], ["p1=a", "p2=b:posts=3"])
         self.assertEqual(opts["minutes"], 5.0)
-        self.assertEqual(opts["max_posts"], turns.FORUM_DEFAULT_TOTAL_POSTS)
+        self.assertIsNone(opts["max_posts"])  # resolved from the roster size later
         self.assertFalse(opts["foreground"])
         with self.assertRaises(RuntimeError):
             turns.extract_turn_forum_argv(["turn-forum", "--bogus"])

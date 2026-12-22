@@ -10674,7 +10674,7 @@ def run_turn_team_stop(*, herdr: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# turn-forum: 2-4 agents discuss by addressed posts, without a relaying hub.
+# turn-forum: two or more agents discuss by addressed posts, without a relaying hub.
 # This runner is the only courier and the only writer of the board: members
 # write their posts to a file and wait; the runner checks each post (roster,
 # limits, format, secrets), numbers it, and delivers unread posts (as file
@@ -10683,9 +10683,11 @@ def run_turn_team_stop(*, herdr: str) -> int:
 # ---------------------------------------------------------------------------
 
 FORUM_MIN_MEMBERS = 2
-FORUM_MAX_MEMBERS = 4
+# No upper bound on members: the moderator decides how many panes to use.
+# The default total-post cap grows with the roster (see forum_default_total_posts).
 FORUM_DEFAULT_POSTS_PER_MEMBER = 8
 FORUM_DEFAULT_TOTAL_POSTS = 40
+FORUM_DEFAULT_TOTAL_POSTS_PER_MEMBER = 10
 FORUM_DEFAULT_WAKES_PER_MEMBER = 12
 FORUM_DEFAULT_MINUTES = 45.0
 FORUM_DEFAULT_IDLE_WAIT_MIN = 10.0
@@ -11026,9 +11028,9 @@ def build_forum_members(
     posts_per_member: int = FORUM_DEFAULT_POSTS_PER_MEMBER,
     wakes_per_member: int = FORUM_DEFAULT_WAKES_PER_MEMBER,
 ) -> list[ForumMember]:
-    if not FORUM_MIN_MEMBERS <= len(raw_members) <= FORUM_MAX_MEMBERS:
+    if len(raw_members) < FORUM_MIN_MEMBERS:
         raise RuntimeError(
-            f"turn-forum needs {FORUM_MIN_MEMBERS}-{FORUM_MAX_MEMBERS} members, got {len(raw_members)}"
+            f"turn-forum needs at least {FORUM_MIN_MEMBERS} members, got {len(raw_members)}"
         )
     members: list[ForumMember] = []
     seen_names: set[str] = set()
@@ -12297,7 +12299,12 @@ def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     parser.add_argument("--topic-file", type=Path)
     parser.add_argument("--posts-per-member", type=int, default=FORUM_DEFAULT_POSTS_PER_MEMBER)
     parser.add_argument("--wakes-per-member", type=int, default=FORUM_DEFAULT_WAKES_PER_MEMBER)
-    parser.add_argument("--max-posts", type=int, default=FORUM_DEFAULT_TOTAL_POSTS)
+    parser.add_argument(
+        "--max-posts",
+        type=int,
+        default=None,
+        help="total accepted posts (default: the larger of 40 and 10 per member)",
+    )
     parser.add_argument("--star-per-member", type=int, default=FORUM_DEFAULT_STAR_PER_MEMBER)
     parser.add_argument("--max-chars", type=int, default=FORUM_DEFAULT_MAX_CHARS)
     parser.add_argument("--minutes", type=float, default=FORUM_DEFAULT_MINUTES)
@@ -12337,7 +12344,7 @@ def _forum_options(opts: dict[str, Any]) -> tuple[list[ForumMember], str]:
         if not sep or not name.strip() or not text.strip():
             raise RuntimeError(f"--role must be NAME=TEXT, got {spec!r}")
         roles[name.strip()] = text.strip()
-    for key in ("posts_per_member", "wakes_per_member", "max_posts", "star_per_member", "max_chars"):
+    for key in ("posts_per_member", "wakes_per_member", "star_per_member", "max_chars"):
         if int(opts.get(key) or 0) < 1:
             raise RuntimeError(f"--{key.replace('_', '-')} must be at least 1")
     for key in ("minutes", "idle_wait_min", "timeout_min"):
@@ -12349,7 +12356,16 @@ def _forum_options(opts: dict[str, Any]) -> tuple[list[ForumMember], str]:
         posts_per_member=int(opts["posts_per_member"]),
         wakes_per_member=int(opts["wakes_per_member"]),
     )
+    if opts.get("max_posts") is None:
+        opts["max_posts"] = forum_default_total_posts(len(members))
+    if int(opts["max_posts"]) < 1:
+        raise RuntimeError("--max-posts must be at least 1")
     return members, topic
+
+
+def forum_default_total_posts(member_count: int) -> int:
+    """Total-post cap when --max-posts is not given; grows with the roster."""
+    return max(FORUM_DEFAULT_TOTAL_POSTS, FORUM_DEFAULT_TOTAL_POSTS_PER_MEMBER * member_count)
 
 
 def check_forum_panes_free(panes: list[tuple[str, str]]) -> None:
