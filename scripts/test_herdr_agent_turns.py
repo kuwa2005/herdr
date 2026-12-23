@@ -6979,6 +6979,41 @@ class TurnForumTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             turns.extract_turn_forum_argv(["turn-forum", "--bogus"])
 
+    def test_role_file_is_delivered_only_to_its_member(self) -> None:
+        path = Path(self._tmp.name) / "role = long.md"
+        content = "詳細な役割\n独立した着眼点"
+        path.write_text(content, encoding="utf-8")
+        opts = turns.extract_turn_forum_argv(
+            ["turn-forum", "--member=p1=a", "--member=p2=b", "--topic=t",
+             "--role=a=summary", f"--role-file=a={path}"]
+        )
+        members, _ = turns._forum_options(opts)
+        self.assertEqual(members[0].role_file, path.resolve())
+        self.assertEqual(members[0].role_file_text, content)
+        digest = turns.hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(members[0].role_file_sha256, digest)
+        forum = self._forum(members)
+        path.write_text("changed", encoding="utf-8")
+        for name, expected in (("a", True), ("b", False)):
+            note = forum.note_text(forum.members[name], "w001", 0, forum.run_dir / "o.md", "n")
+            self.assertEqual(content in note, expected)
+            self.assertEqual(digest in note, expected)
+        self.assertNotIn(content, forum.roster_text())
+
+    def test_role_file_rejects_bad_assignments_and_content(self) -> None:
+        path = Path(self._tmp.name) / "role.md"
+        path.write_text("role", encoding="utf-8")
+        for specs in ([f"missing={path}"], ["a"], [f"a={path}", f"a={path}"],
+                      [f"a={path.parent}"], [f"a={path.parent / 'missing'}"]):
+            with self.subTest(specs=specs), self.assertRaises(RuntimeError):
+                turns.load_forum_role_files(self._members("a", "b"), specs)
+        for data in (b"", b"\xff", b"\0", b"x" * (turns.FORUM_ROLE_FILE_MAX_BYTES + 1),
+                     b"-----BEGIN OPENSSH PRIVATE KEY-----"):
+            with self.subTest(size=len(data)):
+                path.write_bytes(data)
+                with self.assertRaises(RuntimeError):
+                    turns.load_forum_role_files(self._members("a", "b"), [f"a={path}"])
+
     def test_secret_patterns_are_narrow(self) -> None:
         self.assertEqual(turns.forum_secret_match("key sk-" + "a" * 40), "sk-api-key")
         self.assertEqual(turns.forum_secret_match("-----BEGIN OPENSSH PRIVATE KEY-----"), "pem-private-key")
@@ -7659,6 +7694,26 @@ class TurnForumTests(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
         reparsed = turns.extract_turn_forum_argv(child[2:])
         self.assertEqual(reparsed["member"], ["w1:p2=law:posts=3:wakes=6", "w1:p3=ops:posts=8:wakes=12"])
+
+    def test_role_file_daemon_forwards_path_not_text(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        panes = [{"pane_id": f"w1:p{i}", "label": f"pane-{i}"} for i in range(1, 4)]
+        agents = [{"pane_id": f"w1:p{i}", "agent": "claude"} for i in range(1, 4)]
+        run_dir = Path(self._tmp.name) / "r"
+        role_file = Path(self._tmp.name) / "role.md"
+        role_file.write_text("long document content", encoding="utf-8")
+        argv = ["turn-forum", "start", "--member=pane-2=law", "--member=pane-3=ops",
+                "--topic=t", f"--run-dir={run_dir}", f"--role-file=law={role_file}"]
+        with mock.patch.object(turns.subprocess, "Popen") as popen:
+            popen.return_value.pid = 99
+            code, _, _ = self._cli(argv, panes, agents)
+        self.assertEqual(code, 0)
+        child = popen.call_args.args[0]
+        self.assertIn(f"--role-file=law={role_file.resolve()}", child)
+        self.assertFalse(any("long document content" in arg for arg in child))
+        reparsed = turns.extract_turn_forum_argv(child[2:])
+        members, _ = turns._forum_options(reparsed)
+        self.assertEqual(members[0].role_file_text, "long document content")
 
     def test_ledger_out_is_passed_to_the_daemon_child_and_must_be_absolute(self) -> None:
         os.environ["HERDR_PANE_ID"] = "w1:p1"

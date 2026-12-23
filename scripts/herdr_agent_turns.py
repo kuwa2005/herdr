@@ -10760,6 +10760,7 @@ FORUM_DEFAULT_MINUTES = 45.0
 FORUM_DEFAULT_IDLE_WAIT_MIN = 10.0
 FORUM_DEFAULT_TIMEOUT_MIN = 15.0
 FORUM_DEFAULT_MAX_CHARS = 8000
+FORUM_ROLE_FILE_MAX_BYTES = 64 * 1024
 FORUM_DEFAULT_STAR_PER_MEMBER = 5
 FORUM_ACCEPT_PER_WAKE = 3
 FORUM_MAX_CONSECUTIVE_WAKES = 2
@@ -10883,6 +10884,10 @@ class ForumMember:
     status_errors: int = 0
     # Seqs of named rebuttals answered past the member's own post limit.
     rebuttal_replies: list[int] = field(default_factory=list)
+    # A long, explicit role document is delivered only in this member's note.
+    role_file: Path | None = None
+    role_file_text: str = ""
+    role_file_sha256: str = ""
 
     def reachable(self) -> bool:
         return self.state in {"active", "stalled"}
@@ -11303,6 +11308,7 @@ class ForumRun:
                         "pane": m.pane,
                         "label": m.label,
                         "role": m.role,
+                        **({"role_file_sha256": m.role_file_sha256} if m.role_file_sha256 else {}),
                         "state": m.state,
                         "stalls": m.stalls,
                         "wakes": m.wakes,
@@ -11762,6 +11768,15 @@ class ForumRun:
             self.roster_text(),
             "",
         ]
+        if member.role_file_text:
+            lines += [
+                "## あなたの詳細な役割（他の参加者の役割ではない）",
+                "",
+                f"SHA-256: {member.role_file_sha256}",
+                "",
+                member.role_file_text,
+                "",
+            ]
         if self.phase == FORUM_PHASE_OPENING:
             lines += [
                 "## 今回の依頼",
@@ -12423,6 +12438,10 @@ def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     parser = argparse.ArgumentParser(prog="herdr-turns turn-forum start", allow_abbrev=False)
     parser.add_argument("--member", action="append", default=[])
     parser.add_argument("--role", action="append", default=[])
+    parser.add_argument(
+        "--role-file", action="append", default=[], metavar="NAME=PATH",
+        help="UTF-8 role document for this member only (max 64 KiB; recorded in its notes)",
+    )
     parser.add_argument("--topic", default="")
     parser.add_argument("--topic-file", type=Path)
     parser.add_argument("--posts-per-member", type=int, default=FORUM_DEFAULT_POSTS_PER_MEMBER)
@@ -12456,6 +12475,42 @@ def extract_turn_forum_argv(argv: list[str]) -> dict[str, Any] | None:
     return opts
 
 
+def load_forum_role_files(members: list[ForumMember], specs: Iterable[str]) -> None:
+    """Validate explicit role-file assignments and read each bounded document once."""
+    by_name = {member.name: member for member in members}
+    paths: dict[str, Path] = {}
+    for spec in specs:
+        name, sep, value = spec.partition("=")
+        name = name.strip()
+        if not sep or not name or not value.strip():
+            raise RuntimeError("--role-file must be NAME=PATH")
+        if name not in by_name:
+            raise RuntimeError(f"--role-file names a non-member: {name}")
+        if name in paths:
+            raise RuntimeError(f"--role-file for {name} is used twice")
+        paths[name] = Path(value).expanduser().resolve()
+    for name, path in paths.items():
+        try:
+            if not path.is_file():
+                raise RuntimeError(f"--role-file for {name} must be a regular file")
+            with path.open("rb") as handle:
+                raw = handle.read(FORUM_ROLE_FILE_MAX_BYTES + 1)
+            if len(raw) > FORUM_ROLE_FILE_MAX_BYTES:
+                raise RuntimeError(f"--role-file for {name} exceeds 64 KiB")
+            text = raw.decode("utf-8").strip()
+        except (OSError, UnicodeError) as err:
+            # Do not echo document content or path details into notifications.
+            raise RuntimeError(f"cannot read --role-file for {name} as UTF-8") from err
+        if not text or "\x00" in text:
+            raise RuntimeError(f"--role-file for {name} must be nonempty text")
+        if forum_secret_match(text):
+            raise RuntimeError(f"--role-file for {name} resembles a credential")
+        member = by_name[name]
+        member.role_file = path
+        member.role_file_text = text
+        member.role_file_sha256 = hashlib.sha256(raw).hexdigest()
+
+
 def _forum_options(opts: dict[str, Any]) -> tuple[list[ForumMember], str]:
     topic = str(opts.get("topic") or "").strip()
     topic_file = opts.get("topic_file")
@@ -12484,6 +12539,7 @@ def _forum_options(opts: dict[str, Any]) -> tuple[list[ForumMember], str]:
         posts_per_member=int(opts["posts_per_member"]),
         wakes_per_member=int(opts["wakes_per_member"]),
     )
+    load_forum_role_files(members, opts.get("role_file") or [])
     if opts.get("max_posts") is None:
         opts["max_posts"] = forum_default_total_posts(len(members))
     if int(opts["max_posts"]) < 1:
@@ -12630,6 +12686,9 @@ def run_turn_forum(*, herdr: str, opts: dict[str, Any]) -> int:
         child = [sys.executable, str(Path(__file__).resolve()), "turn-forum", "start", "--foreground"]
         child += [f"--member={m.pane}={m.name}:posts={m.max_posts}:wakes={m.max_wakes}" for m in members]
         child += [f"--role={m.name}={m.role}" for m in members if m.role]
+        # Forward resolved paths, not document text. The foreground runner
+        # reads each document once at startup and records the actual digest.
+        child += [f"--role-file={m.name}={m.role_file}" for m in members if m.role_file]
         child += [
             f"--topic={topic}",
             f"--run-dir={run_dir}",
