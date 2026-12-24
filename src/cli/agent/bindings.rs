@@ -70,6 +70,14 @@ pub(crate) fn ttl() -> Input<Option<u64>> {
     .help("Drop the item if it is not delivered within this many seconds")
 }
 
+pub(crate) fn notify_failure() -> Input<Option<String>> {
+    Input::value("notify-failure", "TARGET", |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .help("Queue a short message for this agent if the item expires or fails")
+}
+
 pub(crate) fn optional_target() -> Input<Option<String>> {
     Input::positional("target", 0, |slot, value| {
         *slot = Some(value.to_owned());
@@ -295,7 +303,7 @@ pub(crate) fn command() -> Command {
             .after_help("If the agent is already blocked, submission is rejected with agent_blocked before any input is sent. When an accepted submission starts from another non-working state, --wait requires an observed working or blocked state within 5000ms; otherwise it returns agent_prompt_stalled. A caller timeout that expires first returns timeout. It then matches idle, done, or blocked by default, or any exact --until state. It does not track turns: if the agent is already working, that active turn's completion may match."))
         .subcommand(leaf("enqueue", AgentEnqueueProjection::arguments(), "Queue input for an agent and return at once")
             .override_usage("herdr agent enqueue <TARGET> <TEXT> [--ttl SECS]")
-            .after_help("The server types the text and presses Enter when the agent is idle or done, not blocked, and the user is not midway through typing in that pane (advanced.draft_timeout_secs). Items for one pane are delivered in order, one turn at a time. Check progress with `herdr agent queue --id <ID>`."))
+            .after_help("The server types the text and presses Enter when the agent is idle or done, not blocked, and the user is not midway through typing in that pane (advanced.draft_timeout_secs). Items for one pane are delivered in order, one turn at a time. With --notify-failure, that agent is told when the item expires or fails; the text itself is not repeated. Check progress with `herdr agent queue --id <ID>`."))
         .subcommand(leaf("queue", AgentQueueProjection::arguments(), "Show queued agent input")
             .override_usage("herdr agent queue [TARGET] [--id ID]")
             .after_help("Lists queued items and recently finished ones (delivered, failed, cancelled, expired). Text is not shown."))

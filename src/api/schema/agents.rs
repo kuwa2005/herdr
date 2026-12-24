@@ -37,6 +37,10 @@ cli_params! {
         /// Drop the item if it has not been delivered within this many seconds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ttl_secs: Option<u64> => Field::new(None).input(bindings::ttl()),
+        /// Agent target (usually the sender) that gets a short queued message
+        /// when the item expires or fails. Requires `agent_queue_failure_notice`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub notify_failure: Option<String> => Field::new(None).input(bindings::notify_failure()),
     }
 }
 

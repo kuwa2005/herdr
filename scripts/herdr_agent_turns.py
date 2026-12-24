@@ -13022,11 +13022,13 @@ ASK_RESULT_NAMES = {
 # wording changes between CLI versions, so it never changes an exit code or
 # triggers a resend, restart or role change. Seen in this environment:
 # Claude Code "You've hit your 5-hour limit · resets …" and "Usage limit
-# reached · set to continue automatically at …". The others are common
-# phrasings, not verified here.
+# reached · set to continue automatically at …"; Cursor "Monthly additional usage
+# limit reached" and "Your team's prepaid balance is used up". The others are
+# common phrasings, not verified here.
 ASK_USAGE_LIMIT_PATTERNS = (
-    re.compile(r"hit your (?:[\w-]+ )?(?:usage )?limit", re.I),
-    re.compile(r"usage limit (?:reached|exceeded)", re.I),
+    re.compile(r"(?:hit|reached|exceeded) your (?:[\w'’-]+ ){0,4}(?:limit|quota)", re.I),
+    re.compile(r"(?:usage|weekly|monthly|session|hour) limit (?:reached|exceeded)", re.I),
+    re.compile(r"\bbalance is (?:used up|depleted|too low)\b", re.I),
     re.compile(r"\b(?:rate|usage) limit(?:ed)?\b.*\b(?:try again|resets?|upgrade)\b", re.I),
     re.compile(r"\bout of (?:usage )?credits?\b", re.I),
 )
@@ -13616,6 +13618,9 @@ def run_turn_ask(*, herdr: str, opts: dict[str, Any]) -> int:
 # ---------------------------------------------------------------------------
 
 NOTIFY_DEFAULT_WAIT_MIN = 30.0
+# Handing text to the server queue does not block the caller, so it can wait for a
+# busy agent much longer than a caller that stands by.
+NOTIFY_DEFAULT_QUEUE_MIN = 480.0
 NOTIFY_RESULT_NAMES = {
     ASK_EXIT_OK: "sent",
     ASK_EXIT_NOT_SENT: "not_sent",
@@ -13645,8 +13650,9 @@ def extract_turn_notify_argv(argv: list[str]) -> dict[str, Any] | None:
     parser.add_argument(
         "--wait-min",
         type=float,
-        default=NOTIFY_DEFAULT_WAIT_MIN,
-        help="相手が idle / done になるのを待つ上限（分）",
+        default=None,
+        help="相手が idle / done になるのを待つ上限（分）。"
+        f"既定はキューに預けるだけなら {NOTIFY_DEFAULT_QUEUE_MIN:g}、待つときは {NOTIFY_DEFAULT_WAIT_MIN:g}",
     )
     parser.add_argument(
         "--skip-blocked",
@@ -13766,6 +13772,19 @@ NOTIFY_QUEUE_POLL_S = 2.0
 NOTIFY_QUEUE_FINAL = {"delivered", "failed", "cancelled", "expired"}
 
 
+def queue_failure_notice_target(herdr: str, *, env: dict[str, str | None] | None = None) -> str | None:
+    """届かなかったときに知らせてもらうペイン（送り主の自分）。サーバーが未対応なら None。"""
+    sender = os.environ.get("HERDR_PANE_ID", "").strip()
+    if not sender:
+        return None
+    try:
+        payload = herdr_json(herdr, ["status", "--json"], env=env)
+    except (RuntimeError, OSError, ValueError):
+        return None
+    caps = ((payload.get("server") or {}).get("capabilities")) or {}
+    return sender if caps.get("agent_queue_failure_notice") else None
+
+
 def herdr_server_supports_queue(herdr: str, *, env: dict[str, str | None] | None = None) -> bool:
     """`herdr status --json` のサーバーが受信キュー（agent_input_queue）を持つか。"""
     try:
@@ -13813,10 +13832,18 @@ def notify_via_queue(
     args = ["agent", "enqueue", pane, text]
     if wait_s > 0:
         args += ["--ttl", str(max(int(math.ceil(wait_s)), 1))]
+    notify = None if wait_delivered else queue_failure_notice_target(herdr, env=env)
     if prompt_called is not None:
         prompt_called[0] = True
     try:
-        payload = herdr_json(herdr, args, env=env)
+        try:
+            payload = herdr_json(herdr, args + (["--notify-failure", notify] if notify else []), env=env)
+        except RuntimeError as exc:
+            # The sender's pane is not an agent (a plain shell): queue without the notice.
+            if not notify or herdr_command_error_code(exc) != "notify_target_not_found":
+                raise
+            notify = None
+            payload = herdr_json(herdr, args, env=env)
     except FileNotFoundError as exc:
         if prompt_called is not None:
             prompt_called[0] = False
@@ -13833,6 +13860,8 @@ def notify_via_queue(
     queue_id = str(item.get("id") or "")
     target = str(item.get("pane_id") or pane)
     extra["queue_id"] = queue_id
+    if notify:
+        extra["notify_failure"] = notify
     state = str(item.get("state") or "queued")
     deadline = time.monotonic() + max(wait_s, 0.0)
     while wait_delivered and state not in NOTIFY_QUEUE_FINAL and time.monotonic() < deadline:
@@ -13882,6 +13911,8 @@ def notify_via_queue(
 def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
     pane = str(opts.get("pane") or "").strip()
     raw_wait = opts.get("wait_min")
+    # The CLI always sets --via (default auto). Direct callers without it keep the prompt path.
+    via = str(opts.get("via") or "prompt")
     wait_min = NOTIFY_DEFAULT_WAIT_MIN if raw_wait is None else float(raw_wait)
     started = time.monotonic()
     called = [False]
@@ -13910,9 +13941,14 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
             return finish(ASK_EXIT_NOT_SENT, f"cannot read --text-file: {err}")
         if not text.strip():
             return finish(ASK_EXIT_NOT_SENT, "text is empty")
-        # The CLI always sets --via (default auto). Direct callers without it keep the prompt path.
-        via = str(opts.get("via") or "prompt")
+        # An agent stopped on its usage limit looks idle, so the text would be typed
+        # there and get no answer. Read before sending: our own text must not match.
+        hint = turn_ask_usage_limit_hint(herdr, pane)
+        if hint:
+            print(f"turn-notify: 相手が使用量の上限で止まっているかもしれない（送りはする）: {hint}", file=sys.stderr)
         if via == "queue" or (via == "auto" and herdr_server_supports_queue(herdr)):
+            if raw_wait is None and not opts.get("wait_delivered"):
+                wait_min = NOTIFY_DEFAULT_QUEUE_MIN
             code, reason, resolved, extra = notify_via_queue(
                 herdr,
                 pane,
@@ -13922,6 +13958,8 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
                 skip_blocked=bool(opts.get("skip_blocked")),
                 prompt_called=called,
             )
+            if hint:
+                extra["usage_limit_hint"] = hint
             return finish(code, reason, resolved, extra)
         if opts.get("wait_delivered"):
             print("turn-notify: --wait-delivered はキューのときだけ効く（prompt では送れたら終わる）", file=sys.stderr)
@@ -13933,7 +13971,7 @@ def run_turn_notify(*, herdr: str, opts: dict[str, Any]) -> int:
             prompt_called=called,
             skip_blocked=bool(opts.get("skip_blocked")),
         )
-        return finish(code, reason, resolved)
+        return finish(code, reason, resolved, {"usage_limit_hint": hint})
     except KeyboardInterrupt:
         code = ASK_EXIT_DELIVERY_UNKNOWN if called[0] else ASK_EXIT_NOT_SENT
         return finish(code, "turn-notify interrupted")

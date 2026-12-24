@@ -8611,6 +8611,9 @@ class TurnAskTests(unittest.TestCase):
             "You've hit your 5-hour limit · resets 4:10pm (Asia/Tokyo) · out of usage credits",
             "● Usage limit reached · set to continue automatically at 4:10pm",
             "■ You've hit your usage limit. Upgrade to Pro or try again in 2 days.",
+            "Error: Monthly additional usage limit reached",
+            "Your team's prepaid balance is used up",
+            "You've reached your org's monthly usage limit",
         ]
         for line in seen:
             with self.subTest(line=line):
@@ -9469,7 +9472,7 @@ class TurnNotifyTests(unittest.TestCase):
 
     def _run(self, argv, *, statuses=("idle",), prompt_results=(None,), wait_error=None, pane_id="w1:p1",
              queue=False, enqueue_result=None, queue_states=("queued",), agent_get="idle",
-             dequeue_refused=False):
+             dequeue_refused=False, notice=False, sender=None, screen=""):
         """``statuses`` is read one per ``pane list`` (the last repeats).
 
         ``prompt_results`` are raised (exceptions) or ignored, one per prompt.
@@ -9503,10 +9506,12 @@ class TurnNotifyTests(unittest.TestCase):
             if args[:2] == ["status", "--json"]:
                 if queue in ("unlisted", "unlisted-old"):
                     return {"server": {"capabilities": {"agent_prompt_require_idle": True}}}
-                return {"server": {"capabilities": {"agent_input_queue": queue}}}
+                return {"server": {"capabilities": {"agent_input_queue": queue, "agent_queue_failure_notice": notice}}}
             if args[:2] == ["agent", "get"]:
                 return {"result": {"agent": {"agent_status": agent_get}}}
             if args[:2] == ["agent", "enqueue"]:
+                if notice == "not-an-agent" and "--notify-failure" in args:
+                    raise self._err("notify_target_not_found")
                 if isinstance(enqueue_result, BaseException):
                     raise enqueue_result
                 state = enqueue_result or "queued"
@@ -9548,6 +9553,8 @@ class TurnNotifyTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(turns, "herdr_json", side_effect=fake_json), \
                 mock.patch.object(turns, "herdr_run", side_effect=fake_run), \
+                mock.patch.object(turns, "agent_read_text", return_value=screen), \
+                mock.patch.dict(os.environ, {"HERDR_PANE_ID": sender or ""}), \
                 mock.patch.object(turns.time, "sleep") as sleep, \
                 redirect_stdout(out), redirect_stderr(err):
             code = turns.main(argv)
@@ -9578,6 +9585,44 @@ class TurnNotifyTests(unittest.TestCase):
         self.assertEqual(self._prompts(calls), [])
         self.assertEqual(self._waits(calls), [])
         sleep.assert_not_called()
+
+    def test_queue_default_wait_is_long_but_standing_by_is_not(self) -> None:
+        argv = ["turn-notify", "--pane", "worker", "--text", "x"]
+        _code, _payload, calls, *_ = self._run(argv, queue=True)
+        self.assertEqual(self._enqueues(calls)[0][-2:], ["--ttl", "28800"])
+        _code, _payload, calls, *_ = self._run(argv + ["--wait-delivered"], queue=True, queue_states=("delivered",))
+        self.assertEqual(self._enqueues(calls)[0][-2:], ["--ttl", "1800"])
+
+    def test_sender_is_named_for_the_failure_notice_when_supported(self) -> None:
+        argv = ["turn-notify", "--pane", "worker", "--text", "x"]
+        _code, payload, calls, *_ = self._run(argv, queue=True, notice=True, sender="w9:p9")
+        self.assertEqual(self._enqueues(calls)[0][-2:], ["--notify-failure", "w9:p9"])
+        self.assertEqual(payload["notify_failure"], "w9:p9")
+        for kwargs, extra in (({"notice": False, "sender": "w9:p9"}, []), ({"notice": True}, []),
+                              ({"notice": True, "sender": "w9:p9", "queue_states": ("delivered",)}, ["--wait-delivered"])):
+            with self.subTest(kwargs=kwargs):
+                _code, payload, calls, *_ = self._run(argv + extra, queue=True, **kwargs)
+                self.assertNotIn("--notify-failure", self._enqueues(calls)[0])
+                self.assertNotIn("notify_failure", payload)
+
+    def test_sender_that_is_not_an_agent_still_gets_its_text_queued(self) -> None:
+        code, payload, calls, *_ = self._run(
+            ["turn-notify", "--pane", "worker", "--text", "x"], queue=True, notice="not-an-agent", sender="w9:p9"
+        )
+        self.assertEqual((code, payload["result"]), (0, "queued"))
+        self.assertNotIn("notify_failure", payload)
+        self.assertNotIn("--notify-failure", self._enqueues(calls)[-1])
+
+    def test_target_that_looks_out_of_usage_is_reported_but_still_sent(self) -> None:
+        screen = "Error: Monthly additional usage limit reached\n"
+        for queue, result in ((True, "queued"), (False, "sent")):
+            with self.subTest(queue=queue):
+                code, payload, _calls, _sleep, err = self._run(
+                    ["turn-notify", "--pane", "worker", "--text", "x"], queue=queue, screen=screen
+                )
+                self.assertEqual((code, payload["result"]), (0, result))
+                self.assertEqual(payload["usage_limit_hint"], screen.strip())
+                self.assertIn("上限", err)
 
     def test_capability_missing_from_status_is_probed_with_a_read_only_queue_call(self) -> None:
         _code, payload, calls, *_ = self._run(["turn-notify", "--pane", "worker", "--text", "x"], queue="unlisted")

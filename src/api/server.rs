@@ -77,6 +77,7 @@ fn default_capabilities() -> Option<ServerCapabilities> {
         ssh_agent_registration: false,
         agent_prompt_require_idle: true,
         agent_input_queue: true,
+        agent_queue_failure_notice: true,
     })
 }
 
@@ -1416,6 +1417,7 @@ mod tests {
                 ssh_agent_registration: false,
                 agent_prompt_require_idle: false,
                 agent_input_queue: false,
+                agent_queue_failure_notice: false,
             }),
             None,
             None,

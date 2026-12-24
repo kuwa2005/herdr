@@ -750,6 +750,7 @@ fn success_response_round_trips() {
                 ssh_agent_registration: false,
                 agent_prompt_require_idle: false,
                 agent_input_queue: false,
+                agent_queue_failure_notice: false,
             }),
         },
     };
