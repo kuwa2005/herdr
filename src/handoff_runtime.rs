@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 /// Handoff preserves server-owned session state such as PTYs, processes, agent
 /// identity, and durable plugin/session metadata. It intentionally does not
 /// preserve transient coordination such as in-flight requests, waits,
-/// subscriptions, client sockets, or pane-to-pane messages; clients reconnect
-/// and retry those operations after replacement.
+/// subscriptions, or client sockets; clients reconnect and retry those
+/// operations after replacement. Queued agent input travels separately in the
+/// manifest (`HandoffManifest::agent_queue`).
 #[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HandoffRuntimeState {

@@ -120,7 +120,9 @@ Live handoff is for update and remote attach flows that need to replace a runnin
 
 Unlike snapshot restore, pane history replay, and native agent session restore, handoff tries to keep the current processes alive rather than reconstructing state after the old server stops.
 
-A successful handoff preserves long-lived server-owned session state: pane PTYs and processes, agent identity and durable metadata, and plugin/session state needed by the replacement server. It does not preserve transient coordination across the replacement boundary. In-flight CLI or API requests, waits, subscription streams, client sockets, and pane-to-pane messages may be interrupted; clients should reconnect and retry them.
+A successful handoff preserves long-lived server-owned session state: pane PTYs and processes, agent identity and durable metadata, and plugin/session state needed by the replacement server. It does not preserve transient coordination across the replacement boundary. In-flight CLI or API requests, waits, subscription streams, and client sockets may be interrupted; clients should reconnect and retry them.
+
+Agent input queued with `herdr agent enqueue` is carried to the new server with its ids, order, and remaining time. The new server waits about 10 seconds before delivering it, so agent states can be detected again. The queued text only passes over the private handoff socket and is not written to disk. Both servers must contain this support: when either one is older, queued input is dropped, so check `herdr agent queue` first. A normal server restart also drops it.
 
 Updated Unix servers can send more than 64 panes in one handoff by transferring them in batches. The sending server must already contain this support: an older running server still enforces its 64-pane limit on the first upgrade. That limit may require a normal server restart, which ends pane processes. Batching does not change update installation order or remove other handoff compatibility requirements.
 

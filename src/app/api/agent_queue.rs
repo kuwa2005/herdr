@@ -21,10 +21,13 @@
 //!
 //! The text is not echoed in responses or written to herdr's tracing log. Like
 //! `agent prompt`, a delivered text is recorded in the session journal when that
-//! is enabled. The queue lives in server memory: it does not survive a server
-//! restart or a live handoff. Item ids carry a per-server-start token, so an id
-//! from before a restart is reported as `queue_item_not_found` instead of being
-//! confused with a new item.
+//! is enabled. The queue lives in server memory. A live handoff carries it to the
+//! new server (see `handoff`); a server restart loses it. Item ids carry a
+//! per-server-start token, so an id from before a restart is reported as
+//! `queue_item_not_found` instead of being confused with a new item.
+
+#[cfg(unix)]
+mod handoff;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -109,6 +112,8 @@ pub(crate) struct AgentInputQueue {
     /// Failure notices not queued yet.
     notices: Vec<(NoticeTarget, String)>,
     last_pump: Option<Instant>,
+    /// Nothing is delivered before this instant (set after a live handoff).
+    hold_until: Option<Instant>,
 }
 
 fn unix_ms() -> u64 {
@@ -227,7 +232,8 @@ impl crate::app::App {
 
     /// Why the next item for `pane_id` cannot go out now, or `None` when it can.
     fn queue_waiting_reason(&self, pane_id: &str, now: Instant) -> Option<String> {
-        if !self.agent_queue.gate_open(pane_id, now) {
+        let held = self.agent_queue.hold_until.is_some_and(|until| now < until);
+        if held || !self.agent_queue.gate_open(pane_id, now) {
             return Some("settling".into());
         }
         let probe = Self::prompt_params(pane_id, " ");
@@ -1316,6 +1322,161 @@ mod tests {
         f.app.settle_agent_queue_inflight();
         assert_eq!(f.app.agent_queue.queued_total(), 1);
         assert_eq!(f.written(), "");
+    }
+
+    /// Exports the queue of `old` through JSON into a fresh server, as a live handoff does.
+    #[cfg(unix)]
+    fn hand_over(old: &mut Fixture, state: AgentState) -> Fixture {
+        let value = old.app.export_agent_queue().expect("queue exports");
+        let encoded = serde_json::to_string(&value).unwrap();
+        let mut new = fixture(state);
+        // The replacement keeps public pane ids but allocates new terminal ids.
+        let encoded = encoded.replace(&old.pane, &new.pane);
+        assert_ne!(
+            old.app.queue_target_identity(&old.pane).unwrap().0,
+            new.app.queue_target_identity(&new.pane).unwrap().0
+        );
+        new.app
+            .import_agent_queue(serde_json::from_str(&encoded).unwrap());
+        new
+    }
+
+    #[cfg(unix)]
+    impl Fixture {
+        fn end_import_hold(&mut self) {
+            assert!(self.app.agent_queue.hold_until.take().is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handoff_carries_waiting_items_in_order_and_holds_them_first() {
+        let mut old = fixture(AgentState::Working);
+        let first = old.enqueue("first", Some(600))["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second = old.enqueue("second", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut new = hand_over(&mut old, AgentState::Idle);
+        new.app.pump_agent_queue_now();
+        assert_eq!(
+            new.written(),
+            "",
+            "a restored agent can look idle too early"
+        );
+        assert_eq!(new.item(&first)["waiting_reason"], "settling");
+        assert_eq!(new.item(&second)["position"], 2);
+        assert!(new.app.agent_queue.queued[0].deadline.is_some());
+        assert!(new.app.agent_queue.queued[1].deadline.is_none());
+
+        new.end_import_hold();
+        new.app.pump_agent_queue_now();
+        new.settle().await;
+        let written = new.written();
+        assert!(written.contains("first") && !written.contains("second"));
+        assert_eq!(new.item(&first)["state"], "delivered");
+        assert_eq!(old.written(), "", "the old server typed nothing");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handoff_keeps_finished_items_and_the_turn_gate() {
+        let mut old = fixture(AgentState::Idle);
+        let done = old.enqueue("done", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        old.settle().await;
+        old.enqueue("next", None);
+        let mut new = hand_over(&mut old, AgentState::Idle);
+        assert_eq!(new.item(&done)["state"], "delivered");
+        new.end_import_hold();
+        new.app.pump_agent_queue_now();
+        assert_eq!(
+            new.written(),
+            "",
+            "the turn before the handoff still settles"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handoff_keeps_the_users_draft_apart_from_queued_input() {
+        let mut old = fixture(AgentState::Idle);
+        old.runtime().draft().note(KeyEffect::Edit);
+        let id = old.enqueue("reply", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut new = hand_over(&mut old, AgentState::Idle);
+        new.end_import_hold();
+        new.app.pump_agent_queue_now();
+        assert_eq!(new.written(), "");
+        assert_eq!(new.item(&id)["waiting_reason"], "user_drafting");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handoff_does_not_rebind_items_whose_target_changed() {
+        let mut old = fixture(AgentState::Working);
+        let id = old.enqueue("for the earlier agent", None)["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        old.app.agent_queue.queued[0].terminal_id = Some("earlier-terminal".into());
+        let mut new = hand_over(&mut old, AgentState::Idle);
+        new.end_import_hold();
+        new.app.pump_agent_queue_now();
+        assert_eq!(new.written(), "");
+        assert_eq!(new.item(&id)["error"], "agent_changed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failure_after_the_handoff_still_reaches_the_sender() {
+        let mut old = fixture(AgentState::Working);
+        let pane = old.pane.clone();
+        old.enqueue_expired(&pane);
+        let mut new = hand_over(&mut old, AgentState::Working);
+        new.app.pump_agent_queue_now();
+        let waiting = new.waiting();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert!(new.app.agent_queue.queued[0].text.contains("expired"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_that_does_not_fit_fails_visibly_instead_of_failing_the_handoff() {
+        let mut old = fixture(AgentState::Working);
+        let big = "x".repeat(MAX_QUEUED_TEXT_BYTES);
+        let ids: Vec<String> = (0..9)
+            .map(|_| {
+                old.enqueue(&big, None)["result"]["item"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let mut new = hand_over(&mut old, AgentState::Working);
+        assert_eq!(new.item(&ids[0])["state"], "queued");
+        assert_eq!(new.item(&ids[8])["error"], "handoff_queue_too_large");
+        assert_eq!(
+            old.item(&ids[8])["state"],
+            "queued",
+            "a rollback loses nothing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_queue_is_dropped_without_a_panic() {
+        let mut f = fixture(AgentState::Idle);
+        f.app
+            .import_agent_queue(serde_json::json!({"items": [{"unknown": 1}]}));
+        assert!(f.app.agent_queue.is_idle());
     }
 
     #[tokio::test]
