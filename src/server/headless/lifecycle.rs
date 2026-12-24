@@ -43,13 +43,6 @@ impl HeadlessServer {
                 "queued agent input is being typed; retry the live handoff",
             ));
         }
-        let queued = self.app.agent_queue.queued_total();
-        if queued > 0 {
-            warn!(
-                queued,
-                "live handoff drops queued agent input (not delivered)"
-            );
-        }
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
         let socket_path = crate::server::handoff::handoff_socket_path();
         let token = format!(
@@ -128,7 +121,7 @@ impl HeadlessServer {
             .iter()
             .map(|(_, runtime)| runtime.clone())
             .collect();
-        let manifest = crate::server::handoff::manifest_for(
+        let mut manifest = crate::server::handoff::manifest_for(
             snapshot,
             panes,
             params.expected_protocol,
@@ -136,6 +129,14 @@ impl HeadlessServer {
             self.api_window_title.clone(),
             self.host_shutdown_intent.get(),
         );
+        manifest.agent_queue = self.app.export_agent_queue();
+        let queued = self.app.agent_queue.queued_total();
+        if queued > 0 {
+            info!(
+                queued,
+                "live handoff sends queued agent input; servers before 0.9.31 ignore it"
+            );
+        }
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,
@@ -235,6 +236,8 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        // The new server owns the queue now; never deliver an item twice.
+        self.app.agent_queue = Default::default();
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;

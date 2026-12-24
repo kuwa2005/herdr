@@ -51,6 +51,11 @@ pub(crate) struct HandoffManifest {
     /// committed. Absent from manifests written before this field existed.
     #[serde(default)]
     pub host_shutdown_intent: Option<crate::platform::HostShutdownIntent>,
+    /// Agent input still queued (`App::export_agent_queue`). Kept as a plain
+    /// value so a queue the importer cannot read never fails the handoff.
+    /// Absent from manifests written before this field existed.
+    #[serde(default)]
+    pub agent_queue: Option<serde_json::Value>,
 }
 
 #[cfg(unix)]
@@ -323,6 +328,7 @@ pub(crate) fn manifest_for(
         panes,
         api_window_title,
         host_shutdown_intent,
+        agent_queue: None,
     }
 }
 
@@ -636,6 +642,21 @@ mod tests {
 
         assert_eq!(older.version, HANDOFF_VERSION);
         assert_eq!(older.api_window_title.as_deref(), Some("deploying"));
+    }
+
+    #[test]
+    fn a_manifest_written_before_the_agent_queue_field_still_loads() {
+        let manifest = manifest_for(empty_snapshot(), Vec::new(), None, None, None, None);
+        let mut value = serde_json::to_value(&manifest).expect("manifest should serialize");
+        value
+            .as_object_mut()
+            .expect("manifest should be a json object")
+            .remove("agent_queue");
+
+        let older: HandoffManifest =
+            serde_json::from_value(value).expect("an older manifest should still load");
+
+        assert!(older.agent_queue.is_none());
     }
 
     #[test]

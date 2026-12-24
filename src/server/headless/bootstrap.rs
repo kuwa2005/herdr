@@ -197,6 +197,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server
             .host_shutdown_intent
             .set(received.manifest.host_shutdown_intent);
+        // Delivery starts with the server loop, after the old server committed.
+        if let Some(queue) = received.manifest.agent_queue.take() {
+            server.app.import_agent_queue(queue);
+        }
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
         server.app.assume_handoff_ownership();
