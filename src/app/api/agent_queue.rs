@@ -59,6 +59,11 @@ fn boot_token() -> &'static str {
 
 /// How long a failure notice waits for its reader.
 const NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Failures listed one by one in a notice; the rest are only counted.
+const MAX_NOTICE_LINES: usize = 20;
+/// The reader can be a new conversation in the same pane, so say what to do then.
+const NOTICE_HEADER: &str = "[herdr] messages queued from this pane were not confirmed as \
+delivered (ignore this if an earlier conversation sent them):";
 
 /// Who to tell when an item is not delivered, as they were when it was queued.
 #[derive(Clone)]
@@ -78,8 +83,8 @@ struct QueuedItem {
     /// Since when the pane or its agent has been missing.
     missing_since: Option<Instant>,
     notify: Option<NoticeTarget>,
-    /// This item is itself a failure notice.
-    is_notice: bool,
+    /// How many failures this item reports when it is itself a notice, else 0.
+    notice_lines: usize,
 }
 
 struct Inflight {
@@ -144,17 +149,15 @@ impl AgentInputQueue {
         notify: Option<NoticeTarget>,
     ) {
         if let Some(target) = notify {
-            let line = match (state, error.as_deref()) {
-                (QueuedInputState::Expired, _) => {
-                    format!("{} to {}: expired, not delivered", info.id, info.pane_id)
-                }
-                (_, reason) => format!(
-                    "{} to {}: failed ({})",
-                    info.id,
-                    info.pane_id,
-                    reason.unwrap_or("unknown")
-                ),
+            let outcome = match (state, error.as_deref()) {
+                (QueuedInputState::Expired, _) => "expired, not delivered".to_owned(),
+                (_, reason) => format!("failed ({})", reason.unwrap_or("unknown")),
             };
+            let minutes = unix_ms().saturating_sub(info.enqueued_unix_ms) / 60_000;
+            let line = format!(
+                "{} to {}, queued {minutes} min ago: {outcome}",
+                info.id, info.pane_id
+            );
             self.notices.push((target, line));
         }
         self.finish(info, state, error);
@@ -350,7 +353,7 @@ impl crate::app::App {
             agent,
             missing_since: None,
             notify,
-            is_notice: false,
+            notice_lines: 0,
         });
         // Deliver at once when the pane is ready, so an idle agent is not kept waiting.
         self.pump_agent_queue_now();
@@ -385,7 +388,13 @@ impl crate::app::App {
     }
 
     fn notice_target(&self, target: &str) -> Option<NoticeTarget> {
-        let resolved = self.resolve_agent_target(target).ok()?;
+        // A moved pane keeps its old id in the agent's environment: accept that alias.
+        let current = self
+            .parse_pane_id(target)
+            .and_then(|(ws_idx, pane)| self.public_pane_id(ws_idx, pane));
+        let resolved = self
+            .resolve_agent_target(current.as_deref().unwrap_or(target))
+            .ok()?;
         let pane_id = self.public_pane_id(resolved.ws_idx, resolved.pane_id)?;
         let (terminal_id, agent) = self.queue_target_identity(&pane_id)?;
         Some(NoticeTarget {
@@ -402,7 +411,7 @@ impl crate::app::App {
                 self.queue_target_identity(&target.pane_id)
                     .is_some_and(|(terminal_id, agent)| {
                         terminal_id == target.terminal_id
-                            && (agent.is_none() || agent == target.agent)
+                            && (agent.is_none() || target.agent.is_none() || agent == target.agent)
                     });
             if !same_reader {
                 tracing::info!(pane_id = %target.pane_id, "queue failure notice dropped: reader changed");
@@ -412,16 +421,26 @@ impl crate::app::App {
                 .agent_queue
                 .queued
                 .iter_mut()
-                .find(|item| item.is_notice && item.info.pane_id == target.pane_id)
+                .find(|item| item.notice_lines > 0 && item.info.pane_id == target.pane_id)
             {
+                waiting.notice_lines += 1;
+                let hidden = waiting.notice_lines.saturating_sub(MAX_NOTICE_LINES);
+                if hidden > 1 {
+                    // Replace the previous count.
+                    let end = waiting.text.rfind('\n').unwrap_or(waiting.text.len());
+                    waiting.text.truncate(end);
+                }
                 waiting.text.push('\n');
-                waiting.text.push_str(&line);
+                if hidden > 0 {
+                    waiting.text.push_str(&format!("and {hidden} more"));
+                } else {
+                    waiting.text.push_str(&line);
+                }
+                waiting.deadline = now.checked_add(NOTICE_TTL);
                 waiting.info.chars = waiting.text.chars().count();
                 continue;
             }
-            let text = format!(
-                "[herdr] queued messages you sent were not confirmed as delivered:\n{line}"
-            );
+            let text = format!("{NOTICE_HEADER}\n{line}");
             let info = QueuedInputInfo {
                 id: self.agent_queue.new_item_id(),
                 target: target.pane_id.clone(),
@@ -442,7 +461,7 @@ impl crate::app::App {
                 agent: target.agent,
                 missing_since: None,
                 notify: None,
-                is_notice: true,
+                notice_lines: 1,
             });
         }
     }
@@ -1063,6 +1082,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_target_and_a_failed_submission_are_reported() {
+        let mut f = fixture(AgentState::Working);
+        let reader = f.app.notice_target("reviewer").expect("an agent");
+        f.call(Method::AgentEnqueue(AgentEnqueueParams {
+            target: "reviewer".into(),
+            text: "x".into(),
+            ttl_secs: None,
+            notify_failure: Some("reviewer".into()),
+        }));
+        f.app.agent_queue.queued[0].terminal_id = Some("another".into());
+        // A submission whose pty actor went away.
+        let info = f.app.agent_queue.queued[0].info.clone();
+        let (gone, completion) = std::sync::mpsc::channel();
+        drop(gone);
+        f.app.agent_queue.inflight.push(Inflight {
+            info: info.clone(),
+            completion,
+            notify: Some(reader.clone()),
+        });
+        // A submission that ended with a write error.
+        let (done, completion) = std::sync::mpsc::channel();
+        done.send(Err(std::io::Error::other("write failed")))
+            .unwrap();
+        f.app.agent_queue.inflight.push(Inflight {
+            info,
+            completion,
+            notify: Some(reader),
+        });
+        f.app.pump_agent_queue_now();
+        assert_eq!(f.app.agent_queue.queued.len(), 1);
+        let text = &f.app.agent_queue.queued[0].text;
+        for reason in ["agent_changed", "pty actor closed", "write failed"] {
+            assert!(text.contains(&format!("failed ({reason})")), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_notice_counts_the_rest_and_keeps_its_deadline_fresh() {
+        let mut f = fixture(AgentState::Working);
+        let reader = f.app.notice_target("reviewer").expect("an agent");
+        for n in 0..MAX_NOTICE_LINES + 3 {
+            f.app
+                .agent_queue
+                .notices
+                .push((reader.clone(), format!("line {n}")));
+        }
+        let start = Instant::now();
+        f.app.queue_failure_notices(start);
+        let text = f.app.agent_queue.queued[0].text.clone();
+        assert_eq!(text.lines().count(), 1 + MAX_NOTICE_LINES + 1, "{text}");
+        assert!(text.ends_with("line 19\nand 3 more"), "{text}");
+        let later = start + Duration::from_secs(60);
+        f.app.agent_queue.notices.push((reader, "x".into()));
+        f.app.queue_failure_notices(later);
+        assert_eq!(
+            f.app.agent_queue.queued[0].deadline,
+            Some(later + NOTICE_TTL)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reader_check_allows_an_agent_detected_later_but_not_another_kind() {
+        let mut f = fixture(AgentState::Working);
+        let reader = f.app.notice_target("reviewer").expect("an agent");
+        for (agent, expected) in [(None, 1), (Some(Agent::Claude), 0)] {
+            f.app.agent_queue.queued.clear();
+            let mut reader = reader.clone();
+            reader.agent = agent;
+            f.app.agent_queue.notices.push((reader, "x".into()));
+            f.app.queue_failure_notices(Instant::now());
+            assert_eq!(f.app.agent_queue.queued.len(), expected, "{agent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn leftover_notices_are_queued_even_when_the_queue_is_empty() {
+        let mut f = fixture(AgentState::Working);
+        let reader = f.app.notice_target("reviewer").expect("an agent");
+        f.app.agent_queue.notices.push((reader, "x".into()));
+        f.app.pump_agent_queue();
+        assert_eq!(f.waiting().len(), 1);
+    }
+
+    #[tokio::test]
     async fn an_unknown_notice_target_queues_nothing() {
         let mut f = fixture(AgentState::Working);
         let v = f.call(Method::AgentEnqueue(AgentEnqueueParams {
@@ -1208,7 +1311,7 @@ mod tests {
             agent: None,
             missing_since: None,
             notify: None,
-            is_notice: false,
+            notice_lines: 0,
         });
         f.app.settle_agent_queue_inflight();
         assert_eq!(f.app.agent_queue.queued_total(), 1);

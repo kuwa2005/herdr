@@ -9613,6 +9613,23 @@ class TurnNotifyTests(unittest.TestCase):
         self.assertNotIn("notify_failure", payload)
         self.assertNotIn("--notify-failure", self._enqueues(calls)[-1])
 
+    def test_unclear_enqueue_failure_with_a_notice_is_not_repeated(self) -> None:
+        for error, result in ((turns.HerdrCommandError("x", returncode=1, stdout="", stderr="broken pipe"),
+                               "delivery_unknown"), (self._err("queue_full"), "not_sent")):
+            with self.subTest(result=result):
+                _code, payload, calls, *_ = self._run(
+                    ["turn-notify", "--pane", "worker", "--text", "x"], queue=True, notice=True, sender="w9:p9",
+                    enqueue_result=error,
+                )
+                self.assertEqual(payload["result"], result)
+                self.assertEqual(len(self._enqueues(calls)), 1)
+
+    def test_usage_hint_is_read_before_our_own_text_is_on_screen(self) -> None:
+        with mock.patch.object(turns, "turn_ask_usage_limit_hint", side_effect=RuntimeError("stop here")):
+            _code, payload, calls, *_ = self._run(["turn-notify", "--pane", "worker", "--text", "x"], queue=True)
+        self.assertEqual(payload["result"], "not_sent")
+        self.assertEqual(self._enqueues(calls), [])
+
     def test_target_that_looks_out_of_usage_is_reported_but_still_sent(self) -> None:
         screen = "Error: Monthly additional usage limit reached\n"
         for queue, result in ((True, "queued"), (False, "sent")):
