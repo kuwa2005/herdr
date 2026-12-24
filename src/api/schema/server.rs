@@ -63,4 +63,8 @@ pub struct ServerCapabilities {
     /// per pane until the agent is idle and the user is not typing.
     #[serde(default)]
     pub agent_input_queue: bool,
+    /// Supports `notify_failure` on `agent.enqueue`. Clients must not send the
+    /// field to servers without this capability: older servers ignore it.
+    #[serde(default)]
+    pub agent_queue_failure_notice: bool,
 }

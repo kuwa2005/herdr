@@ -1241,6 +1241,13 @@
         },
         "AgentEnqueueParams": {
           "properties": {
+            "notify_failure": {
+              "description": "Agent target (usually the sender) that gets a short queued message\nwhen the item expires or fails. Requires `agent_queue_failure_notice`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "target": {
               "type": "string"
             },
@@ -10673,6 +10680,11 @@
             "agent_prompt_require_idle": {
               "default": false,
               "description": "Supports `require_idle` on `agent.prompt`. Clients must not send the\nfield to servers without this capability: older servers ignore it.",
+              "type": "boolean"
+            },
+            "agent_queue_failure_notice": {
+              "default": false,
+              "description": "Supports `notify_failure` on `agent.enqueue`. Clients must not send the\nfield to servers without this capability: older servers ignore it.",
               "type": "boolean"
             },
             "detached_server_daemon": {

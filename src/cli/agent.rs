@@ -59,7 +59,13 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Operation::Wait(params) => agent_wait(params),
         Operation::Prompt(params) => agent_prompt(params),
         Operation::Enqueue(params) => {
-            agent_queue_request("cli:agent:enqueue", Method::AgentEnqueue(params))
+            let notify = params.notify_failure.is_some();
+            let request = Method::AgentEnqueue(params);
+            if notify {
+                agent_enqueue_with_notice(request)
+            } else {
+                agent_queue_request("cli:agent:enqueue", request)
+            }
         }
         Operation::Queue(params) => {
             agent_queue_request("cli:agent:queue", Method::AgentQueue(params))
@@ -614,6 +620,17 @@ fn agent_prompt(params: AgentPromptParams) -> std::io::Result<i32> {
     } else {
         super::send_request(&request)?
     };
+    super::print_response(&response)
+}
+
+fn agent_enqueue_with_notice(method: Method) -> std::io::Result<i32> {
+    let request = Request {
+        id: "cli:agent:enqueue".into(),
+        method,
+    };
+    let response = super::send_request_requiring(&request, "agent_queue_failure_notice", |caps| {
+        caps.agent_queue_failure_notice
+    })?;
     super::print_response(&response)
 }
 
