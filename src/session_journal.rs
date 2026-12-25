@@ -6,6 +6,7 @@
 //!
 //! Instructions come from `agent.prompt` and from TUI typing in agent panes
 //! (buffered until Enter). Writes are best-effort and never fail the caller.
+//! The files hold whatever was typed to an agent, so only their owner can read them.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -189,12 +190,34 @@ fn ensure_header(path: &Path, session_id: &str) -> std::io::Result<()> {
         "# Session journal: {session_id}\n\n\
          指示（入力）とエージェント完了時のレポートを追記します。\n\n"
     );
-    fs::write(path, header)
+    open_private_append(path)?.write_all(header.as_bytes())
+}
+
+/// Opens the journal for appending and takes away access by other users, also
+/// from files an earlier version created readable.
+fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata()?;
+        let mode = metadata.permissions().mode();
+        // A journal can point at a device such as /dev/null; leave that alone.
+        if metadata.is_file() && mode & 0o077 != 0 {
+            // Best effort: some network file systems have no such modes.
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode & 0o700));
+        }
+    }
+    Ok(file)
 }
 
 fn append_block(path: &Path, session_id: &str, block: &str) -> std::io::Result<()> {
     ensure_header(path, session_id)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = open_private_append(path)?;
     file.write_all(block.as_bytes())?;
     Ok(())
 }
@@ -354,6 +377,23 @@ mod tests {
         assert!(path.ends_with("herdrlog.md"));
         assert!(body.contains("## 指示 · t1"));
         assert!(body.contains("## 完了 · t2"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_new_and_existing_journals() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = temp_dir();
+        let path = journal_path_in(&dir);
+        append_block(&path, "default", "first\n").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        append_block(&path, "default", "second\n").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.contains("first") && body.contains("second"));
         let _ = fs::remove_dir_all(dir);
     }
 

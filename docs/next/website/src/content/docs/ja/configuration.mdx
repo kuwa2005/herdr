@@ -561,6 +561,8 @@ resume_agents_on_restore = true
 # agent.prompt の入力と完了時レポートを {session_id}.md に追記
 # （セッションデータディレクトリとサーバ cwd。既定: true）
 journal = true
+# 受信キューの連絡を、異常終了や再起動のあとも残す（既定: true）
+persist_agent_queue = true
 startup_per_agent_delay_ms = 100
 ```
 

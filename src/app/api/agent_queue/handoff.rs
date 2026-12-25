@@ -1,8 +1,7 @@
 //! Carries the agent input queue across a live handoff.
 //!
-//! The queue travels in the handoff manifest, over the private handoff socket
-//! only; queued text is never written to disk. A cold server restart still
-//! starts with an empty queue.
+//! The queue travels in the handoff manifest, over the private handoff socket.
+//! A cold server restart takes it from disk instead (see `store`), in the same form.
 //!
 //! Three facts do not survive the replacement on their own and are handled here:
 //! terminals get new ids (items are bound to the pane's new terminal when the old
@@ -26,7 +25,7 @@ pub(super) const IMPORT_HOLD: Duration = Duration::from_secs(10);
 const MAX_CARRIED_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
-struct CarriedTarget {
+pub(super) struct CarriedTarget {
     pane_id: String,
     terminal_id: Option<String>,
     /// The pane still had this terminal at export: bind to its new terminal.
@@ -35,18 +34,22 @@ struct CarriedTarget {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CarriedItem {
+pub(super) struct CarriedItem {
     info: QueuedInputInfo,
     /// Absent when the text did not fit; the item then fails after the import.
     text: Option<String>,
-    remaining_ms: Option<u64>,
+    pub(super) remaining_ms: Option<u64>,
     target: CarriedTarget,
     notify: Option<CarriedTarget>,
     notice_lines: usize,
+    /// The text was being typed and the outcome was not known yet. Never typed
+    /// again; only saved queues contain these, a handoff settles them first.
+    #[serde(default)]
+    delivering: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-struct CarriedGate {
+pub(super) struct CarriedGate {
     pane_id: String,
     elapsed_ms: u64,
     saw_work: bool,
@@ -54,11 +57,11 @@ struct CarriedGate {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct CarriedQueue {
-    items: Vec<CarriedItem>,
+pub(super) struct CarriedQueue {
+    pub(super) items: Vec<CarriedItem>,
     finished: Vec<QueuedInputInfo>,
-    gates: Vec<CarriedGate>,
-    drafting: Vec<String>,
+    pub(super) gates: Vec<CarriedGate>,
+    pub(super) drafting: Vec<String>,
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -74,6 +77,40 @@ impl crate::app::App {
         self.check_queue_targets(now);
         self.queue_failure_notices(now);
 
+        let mut carried = self.waiting_agent_input(now, None, MAX_CARRIED_TEXT_BYTES);
+        carried.gates = self
+            .agent_queue
+            .gates
+            .iter()
+            .map(|(pane_id, gate)| CarriedGate {
+                pane_id: pane_id.clone(),
+                elapsed_ms: millis(now.saturating_duration_since(gate.delivered_at)),
+                saw_work: gate.saw_work,
+            })
+            .collect();
+        for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
+            for pane in workspace.tabs.iter().flat_map(|tab| tab.panes.keys()) {
+                let has_draft = self
+                    .lookup_runtime_sender(ws_idx, *pane)
+                    .is_some_and(|runtime| runtime.draft().is_drafting(self.state.draft_timeout));
+                if has_draft {
+                    carried.drafting.extend(self.public_pane_id(ws_idx, *pane));
+                }
+            }
+        }
+        carried.finished = self.agent_queue.finished.iter().cloned().collect();
+        serde_json::to_value(carried)
+            .map_err(|err| tracing::warn!(err = %err, "agent input queue not carried"))
+            .ok()
+    }
+
+    /// The items that are not finished: being typed (without their text), then waiting.
+    pub(super) fn waiting_agent_input(
+        &self,
+        now: Instant,
+        delivering: Option<&QueuedItem>,
+        max_text_bytes: usize,
+    ) -> CarriedQueue {
         let carry_target =
             |pane_id: &str, terminal_id: Option<&str>, agent: Option<crate::detect::Agent>| {
                 CarriedTarget {
@@ -85,65 +122,48 @@ impl crate::app::App {
                     agent: agent.map(|agent| crate::detect::agent_label(agent).to_owned()),
                 }
             };
-        let mut budget = MAX_CARRIED_TEXT_BYTES;
-        let items = self
-            .agent_queue
-            .queued
-            .iter()
-            .map(|item| {
-                let encoded = serde_json::to_string(&item.text).map_or(usize::MAX, |s| s.len());
-                let fits = encoded <= budget;
-                if fits {
-                    budget -= encoded;
-                }
-                CarriedItem {
-                    info: item.info.clone(),
-                    text: fits.then(|| item.text.clone()),
-                    remaining_ms: item
-                        .deadline
-                        .map(|deadline| millis(deadline.saturating_duration_since(now))),
-                    target: carry_target(
-                        &item.info.pane_id,
-                        item.terminal_id.as_deref(),
-                        item.agent,
-                    ),
-                    notify: item.notify.as_ref().map(|notify| {
-                        carry_target(&notify.pane_id, Some(&notify.terminal_id), notify.agent)
-                    }),
-                    notice_lines: item.notice_lines,
-                }
-            })
-            .collect();
-        let gates = self
-            .agent_queue
-            .gates
-            .iter()
-            .map(|(pane_id, gate)| CarriedGate {
-                pane_id: pane_id.clone(),
-                elapsed_ms: millis(now.saturating_duration_since(gate.delivered_at)),
-                saw_work: gate.saw_work,
-            })
-            .collect();
-        let mut drafting = Vec::new();
-        for (ws_idx, workspace) in self.state.workspaces.iter().enumerate() {
-            for pane in workspace.tabs.iter().flat_map(|tab| tab.panes.keys()) {
-                let has_draft = self
-                    .lookup_runtime_sender(ws_idx, *pane)
-                    .is_some_and(|runtime| runtime.draft().is_drafting(self.state.draft_timeout));
-                if has_draft {
-                    drafting.extend(self.public_pane_id(ws_idx, *pane));
-                }
-            }
-        }
-        let carried = CarriedQueue {
-            items,
-            finished: self.agent_queue.finished.iter().cloned().collect(),
-            gates,
-            drafting,
+        let carry_notify = |notify: &NoticeTarget| {
+            carry_target(&notify.pane_id, Some(&notify.terminal_id), notify.agent)
         };
-        serde_json::to_value(carried)
-            .map_err(|err| tracing::warn!(err = %err, "agent input queue not carried"))
-            .ok()
+        let being_typed = |info: &QueuedInputInfo, notify: Option<&NoticeTarget>| CarriedItem {
+            info: info.clone(),
+            text: None,
+            remaining_ms: None,
+            target: carry_target(&info.pane_id, None, None),
+            notify: notify.map(carry_notify),
+            notice_lines: 0,
+            delivering: true,
+        };
+        let mut items: Vec<CarriedItem> = self
+            .agent_queue
+            .inflight
+            .iter()
+            .map(|inflight| being_typed(&inflight.info, inflight.notify.as_ref()))
+            .chain(delivering.map(|item| being_typed(&item.info, item.notify.as_ref())))
+            .collect();
+        let mut budget = max_text_bytes;
+        items.extend(self.agent_queue.queued.iter().map(|item| {
+            let encoded = serde_json::to_string(&item.text).map_or(usize::MAX, |s| s.len());
+            let fits = encoded <= budget;
+            if fits {
+                budget -= encoded;
+            }
+            CarriedItem {
+                info: item.info.clone(),
+                text: fits.then(|| item.text.clone()),
+                remaining_ms: item
+                    .deadline
+                    .map(|deadline| millis(deadline.saturating_duration_since(now))),
+                target: carry_target(&item.info.pane_id, item.terminal_id.as_deref(), item.agent),
+                notify: item.notify.as_ref().map(carry_notify),
+                notice_lines: item.notice_lines,
+                delivering: false,
+            }
+        }));
+        CarriedQueue {
+            items,
+            ..Default::default()
+        }
     }
 
     /// Takes over a queue exported by the replaced server. A value this version
@@ -156,7 +176,16 @@ impl crate::app::App {
                 return;
             }
         };
+        let queued = carried.items.len();
+        self.take_over_agent_queue(carried, IMPORT_HOLD);
+        if queued > 0 {
+            tracing::info!(queued, "live handoff carried queued agent input");
+        }
+    }
+
+    pub(super) fn take_over_agent_queue(&mut self, carried: CarriedQueue, hold: Duration) {
         let now = Instant::now();
+        self.agent_queue.dirty = true;
         for pane_id in &carried.drafting {
             if let Some((ws_idx, pane)) = self.parse_pane_id(pane_id) {
                 if let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane) {
@@ -178,7 +207,6 @@ impl crate::app::App {
             );
         }
         self.agent_queue.finished.extend(carried.finished);
-        let queued = carried.items.len();
         for item in carried.items {
             let (terminal_id, agent) = self.rebind(&item.target);
             let notify = item.notify.as_ref().and_then(|target| {
@@ -189,11 +217,16 @@ impl crate::app::App {
                     agent,
                 })
             });
-            let Some(text) = item.text else {
+            let Some(text) = item.text.filter(|_| !item.delivering) else {
+                let reason = if item.delivering {
+                    "delivery_unknown"
+                } else {
+                    "handoff_queue_too_large"
+                };
                 self.agent_queue.finish_undelivered(
                     item.info,
                     QueuedInputState::Failed,
-                    Some("handoff_queue_too_large".into()),
+                    Some(reason.into()),
                     notify,
                 );
                 continue;
@@ -211,10 +244,7 @@ impl crate::app::App {
                 notice_lines: item.notice_lines,
             });
         }
-        self.agent_queue.hold_until = now.checked_add(IMPORT_HOLD);
-        if queued > 0 {
-            tracing::info!(queued, "live handoff carried queued agent input");
-        }
+        self.agent_queue.hold_until = now.checked_add(hold);
     }
 
     fn rebind(&self, target: &CarriedTarget) -> (Option<String>, Option<crate::detect::Agent>) {

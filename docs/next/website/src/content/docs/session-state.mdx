@@ -122,7 +122,17 @@ Unlike snapshot restore, pane history replay, and native agent session restore, 
 
 A successful handoff preserves long-lived server-owned session state: pane PTYs and processes, agent identity and durable metadata, and plugin/session state needed by the replacement server. It does not preserve transient coordination across the replacement boundary. In-flight CLI or API requests, waits, subscription streams, and client sockets may be interrupted; clients should reconnect and retry them.
 
-Agent input queued with `herdr agent enqueue` is carried to the new server with its ids, order, and remaining time. The new server waits about 10 seconds before delivering it, so agent states can be detected again. The queued text only passes over the private handoff socket and is not written to disk. Both servers must contain this support: when either one is older, queued input is dropped, so check `herdr agent queue` first. A normal server restart also drops it.
+Agent input queued with `herdr agent enqueue` is carried to the new server with its ids, order, and remaining time. The new server waits about 10 seconds before delivering it, so agent states can be detected again. Both servers must contain this support: when either one is older, queued input is dropped, so check `herdr agent queue` first.
+
+On Linux and macOS, waiting input also survives a crash, a power cut, and a normal server restart. Herdr keeps it in `agent-queue.json` in the session data directory, readable only by you, and removes the file once nothing is waiting. After a restart:
+
+- Delivery starts after about 30 seconds, and an item waits up to 10 minutes for its agent to be resumed.
+- Time spent switched off counts against an item's TTL. An item without a TTL is dropped after 7 days.
+- An item that was being typed when the server died is not typed again. It fails with `delivery_unknown`.
+- Nothing is restored when the session itself was not restored.
+- Herdr matches an item by pane and kind of agent. If the conversation could not be resumed and you start the same agent again in that pane, the new conversation gets the item.
+
+A power cut can undo the last moments before it: an item queued then can be lost, and one delivered then can arrive a second time. Set `[session] persist_agent_queue = false` to keep queued text off the disk.
 
 Updated Unix servers can send more than 64 panes in one handoff by transferring them in batches. The sending server must already contain this support: an older running server still enforces its 64-pane limit on the first upgrade. That limit may require a normal server restart, which ends pane processes. Batching does not change update installation order or remove other handoff compatibility requirements.
 

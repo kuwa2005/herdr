@@ -304,6 +304,9 @@ pub struct SessionConfig {
     /// Append instructions and agent completion reports to `herdrlog.md`
     /// under the session data directory. Default: true.
     pub journal: bool,
+    /// Keep agent input waiting in the queue (`agent enqueue`) in a file only
+    /// the owner can read, so a crash or restart does not lose it. Default: true.
+    pub persist_agent_queue: bool,
 }
 
 impl Default for SessionConfig {
@@ -312,6 +315,7 @@ impl Default for SessionConfig {
             resume_agents_on_restore: true,
             startup_per_agent_delay_ms: 100,
             journal: true,
+            persist_agent_queue: true,
         }
     }
 }

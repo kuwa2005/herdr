@@ -69,6 +69,7 @@ pub fn run_server() -> io::Result<()> {
             api_rx,
             event_hub,
         )?;
+        app.restore_agent_queue();
         seed_startup_workspace_if_empty(&mut app);
 
         // Create the headless server.

@@ -301,7 +301,13 @@ impl App {
         match err {
             TerminalTargetError::NotFound { target } => crate::api::schema::ErrorBody {
                 code: "agent_not_found".into(),
-                message: format!("agent target {target} not found"),
+                message: if self.parse_pane_id(&target).is_some() {
+                    format!(
+                        "no agent is running in pane {target} (it may have exited to the shell)"
+                    )
+                } else {
+                    format!("agent target {target} not found")
+                },
             },
             TerminalTargetError::Ambiguous { target, candidates } => {
                 crate::api::schema::ErrorBody {

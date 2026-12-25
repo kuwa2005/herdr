@@ -21,13 +21,15 @@
 //!
 //! The text is not echoed in responses or written to herdr's tracing log. Like
 //! `agent prompt`, a delivered text is recorded in the session journal when that
-//! is enabled. The queue lives in server memory. A live handoff carries it to the
-//! new server (see `handoff`); a server restart loses it. Item ids carry a
-//! per-server-start token, so an id from before a restart is reported as
-//! `queue_item_not_found` instead of being confused with a new item.
+//! is enabled. A live handoff carries the queue to the new server (see `handoff`),
+//! and a saved copy brings it back after a crash or restart (see `store`; not on
+//! Windows). Item ids carry a per-server-start token, so an id from before a
+//! restart is never confused with a new item.
 
 #[cfg(unix)]
 mod handoff;
+#[cfg(unix)]
+mod store;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -112,8 +114,14 @@ pub(crate) struct AgentInputQueue {
     /// Failure notices not queued yet.
     notices: Vec<(NoticeTarget, String)>,
     last_pump: Option<Instant>,
-    /// Nothing is delivered before this instant (set after a live handoff).
+    /// Nothing is delivered before this instant (set after a handoff or restart).
     hold_until: Option<Instant>,
+    /// Missing agents are waited for until this instant (set after a restart).
+    gone_grace_until: Option<Instant>,
+    /// The waiting items changed since they were last saved.
+    dirty: bool,
+    #[cfg(unix)]
+    store: Option<store::QueueStore>,
 }
 
 fn unix_ms() -> u64 {
@@ -139,6 +147,7 @@ impl AgentInputQueue {
         info.waiting_reason = None;
         info.finished_unix_ms = Some(unix_ms());
         info.error = error;
+        self.dirty = true;
         self.finished.push_back(info);
         while self.finished.len() > MAX_FINISHED {
             self.finished.pop_front();
@@ -361,6 +370,7 @@ impl crate::app::App {
             notify,
             notice_lines: 0,
         });
+        self.agent_queue.dirty = true;
         // Deliver at once when the pane is ready, so an idle agent is not kept waiting.
         self.pump_agent_queue_now();
         let item = self
@@ -423,6 +433,7 @@ impl crate::app::App {
                 tracing::info!(pane_id = %target.pane_id, "queue failure notice dropped: reader changed");
                 continue;
             }
+            self.agent_queue.dirty = true;
             if let Some(waiting) = self
                 .agent_queue
                 .queued
@@ -515,7 +526,12 @@ impl crate::app::App {
                 }
                 missing => {
                     let since = *item.missing_since.get_or_insert(now);
-                    (now.duration_since(since) >= GONE_GRACE).then_some(if missing.is_none() {
+                    let waited = now.duration_since(since) >= GONE_GRACE
+                        && self
+                            .agent_queue
+                            .gone_grace_until
+                            .is_none_or(|until| now >= until);
+                    waited.then_some(if missing.is_none() {
                         "pane_gone"
                     } else {
                         "agent_gone"
@@ -595,12 +611,16 @@ impl crate::app::App {
             .back()
             .cloned()
             .expect("just finished");
+        self.save_agent_queue(None);
         encode_success(id, ResponseResult::AgentDequeued { item })
     }
 
     /// Called from the server loop. Cheap when the queue is empty.
     pub(crate) fn pump_agent_queue(&mut self) {
-        if self.agent_queue.is_idle() && self.agent_queue.notices.is_empty() {
+        if self.agent_queue.is_idle()
+            && self.agent_queue.notices.is_empty()
+            && !self.agent_queue.dirty
+        {
             return;
         }
         let now = Instant::now();
@@ -620,7 +640,31 @@ impl crate::app::App {
         self.settle_agent_queue_inflight();
         self.deliver_agent_queue(now);
         self.queue_failure_notices(now);
+        #[cfg(unix)]
+        if !self.agent_queue.is_idle()
+            && self
+                .agent_queue
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.is_fresh(now))
+        {
+            self.agent_queue.dirty = true;
+        }
+        self.save_agent_queue(None);
     }
+
+    /// Queued input is not saved on this platform.
+    #[cfg(not(unix))]
+    fn save_agent_queue(&mut self, _delivering: Option<&QueuedItem>) -> bool {
+        self.agent_queue.dirty = false;
+        true
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn configure_agent_queue_store(&mut self, _enabled: bool) {}
+
+    #[cfg(not(unix))]
+    pub(crate) fn restore_agent_queue(&mut self) {}
 
     /// Records the outcome of submissions whose delayed Enter has gone out.
     /// Never types anything (safe while a live handoff is starting).
@@ -725,6 +769,11 @@ impl crate::app::App {
                     continue;
                 }
             };
+            if !self.save_agent_queue(Some(&item)) {
+                self.agent_queue.queued.insert(index, item);
+                index += 1;
+                continue;
+            }
             match self.submit_agent_prompt(validated, &params) {
                 Ok((_, _, completion)) => {
                     crate::logging::api_input_target(&crate::logging::InputRoute {
@@ -1477,6 +1526,253 @@ mod tests {
         f.app
             .import_agent_queue(serde_json::json!({"items": [{"unknown": 1}]}));
         assert!(f.app.agent_queue.is_idle());
+    }
+
+    #[cfg(unix)]
+    struct SavedQueue {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl SavedQueue {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("hq-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("agent-queue.json");
+            Self { dir, path }
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.path).unwrap_or_default()
+        }
+
+        fn age(&self, by: Duration) {
+            let mut value: serde_json::Value = serde_json::from_str(&self.text()).unwrap();
+            let saved = value["saved_unix_ms"].as_u64().unwrap();
+            value["saved_unix_ms"] = (saved - by.as_millis() as u64).into();
+            std::fs::write(&self.path, value.to_string()).unwrap();
+        }
+
+        /// A server started after `old` died without any goodbye.
+        fn restart(&self, old: &Fixture, state: AgentState) -> Fixture {
+            let mut new = fixture(state);
+            std::fs::write(&self.path, self.text().replace(&old.pane, &new.pane)).unwrap();
+            // Another process has another id token; here both share one.
+            new.app.agent_queue.next_id = old.app.agent_queue.next_id + 100;
+            new.app.set_agent_queue_store(true, self.path.clone());
+            new.app.restore_agent_queue();
+            new
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SavedQueue {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    fn id_of(response: &serde_json::Value) -> String {
+        response["result"]["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_items_survive_a_crash_and_the_file_goes_once_they_are_delivered() {
+        use std::os::unix::fs::PermissionsExt;
+        let saved = SavedQueue::new("crash");
+        let mut old = fixture(AgentState::Working);
+        old.app.set_agent_queue_store(true, saved.path.clone());
+        let first = id_of(&old.enqueue("first", Some(600)));
+        let second = id_of(&old.enqueue("second", None));
+        let mode = std::fs::metadata(&saved.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let mut new = saved.restart(&old, AgentState::Idle);
+        new.app.pump_agent_queue_now();
+        assert_eq!(new.written(), "", "a resumed agent can look idle too early");
+        assert!(saved.text().contains("first"), "still waiting, still saved");
+        new.end_import_hold();
+        new.app.pump_agent_queue_now();
+        new.settle().await;
+        assert_eq!(new.item(&first)["state"], "delivered");
+        assert_eq!(new.item(&second)["state"], "queued");
+        assert!(!saved.text().contains("first") && saved.text().contains("second"));
+
+        new.call(Method::AgentDequeue(AgentDequeueParams { id: second }));
+        assert!(!saved.path.exists(), "no text stays on disk");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_item_being_typed_at_the_crash_is_reported_and_not_typed_again() {
+        let saved = SavedQueue::new("typing");
+        let mut old = fixture(AgentState::Idle);
+        old.app.set_agent_queue_store(true, saved.path.clone());
+        let pane = old.pane.clone();
+        let id = id_of(&old.call(Method::AgentEnqueue(AgentEnqueueParams {
+            target: "reviewer".into(),
+            text: "only once".into(),
+            ttl_secs: None,
+            notify_failure: Some(pane),
+        })));
+        assert!(old.written().contains("only once"));
+        assert!(saved.text().contains(&id) && !saved.text().contains("only once"));
+
+        let mut new = saved.restart(&old, AgentState::Idle);
+        assert_eq!(new.item(&id)["error"], "delivery_unknown");
+        new.end_import_hold();
+        new.app.pump_agent_queue_now();
+        let written = new.written();
+        assert!(!written.contains("only once"));
+        assert!(written.contains("delivery_unknown"), "{written}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn time_spent_switched_off_counts_against_the_ttl() {
+        let saved = SavedQueue::new("ttl");
+        let mut old = fixture(AgentState::Working);
+        old.app.set_agent_queue_store(true, saved.path.clone());
+        let short = id_of(&old.enqueue("short", Some(600)));
+        let long = id_of(&old.enqueue("long", Some(7200)));
+        let open_ended = id_of(&old.enqueue("open ended", None));
+        saved.age(Duration::from_secs(3600));
+        let mut new = saved.restart(&old, AgentState::Working);
+        assert_eq!(new.item(&short)["state"], "expired");
+        assert_eq!(new.item(&long)["state"], "queued");
+        assert_eq!(new.item(&open_ended)["state"], "queued");
+
+        saved.age(Duration::from_secs(MAX_TTL_SECS + 60));
+        let mut late = saved.restart(&new, AgentState::Working);
+        assert_eq!(late.item(&open_ended)["state"], "expired");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agents_that_resume_slowly_after_a_restart_are_waited_for() {
+        let saved = SavedQueue::new("slow");
+        let mut old = fixture(AgentState::Working);
+        old.app.set_agent_queue_store(true, saved.path.clone());
+        let id = id_of(&old.enqueue("wait for me", None));
+        let mut new = saved.restart(&old, AgentState::Idle);
+        let pane_id = new.app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = new.app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = new.app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(None, AgentState::Unknown);
+        let now = Instant::now();
+        new.app.check_queue_targets(now);
+        new.app.check_queue_targets(now + GONE_GRACE * 2);
+        assert_eq!(new.app.agent_queue.queued_total(), 1);
+        new.app.check_queue_targets(now + GONE_GRACE * 11);
+        assert_eq!(new.item(&id)["error"], "agent_gone");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_restored_into_a_new_session_or_from_a_damaged_file() {
+        let saved = SavedQueue::new("damaged");
+        let mut old = fixture(AgentState::Working);
+        old.app.set_agent_queue_store(true, saved.path.clone());
+        old.enqueue("text", None);
+        let good = saved.text();
+        for content in [
+            "",
+            "{\"version\":1",
+            &good.replace("\"version\":1", "\"version\":9"),
+        ] {
+            std::fs::write(&saved.path, content).unwrap();
+            let new = saved.restart(&old, AgentState::Idle);
+            assert!(new.app.agent_queue.is_idle(), "{content}");
+        }
+        std::fs::write(&saved.path, &good).unwrap();
+        let mut empty = fixture(AgentState::Idle);
+        empty.app.state.workspaces.clear();
+        empty.app.set_agent_queue_store(true, saved.path.clone());
+        empty.app.restore_agent_queue();
+        assert!(empty.app.agent_queue.is_idle());
+        empty.app.pump_agent_queue();
+        assert!(!saved.path.exists(), "the leftover is removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_write_never_leaves_text_that_could_arrive_twice() {
+        let saved = SavedQueue::new("failed-write");
+        let mut f = fixture(AgentState::Working);
+        f.app.set_agent_queue_store(true, saved.path.clone());
+        let id = id_of(&f.enqueue("text", None));
+        assert!(saved.text().contains("text"));
+
+        // A directory in the way of the temporary file: writing fails, removing works.
+        let temporary = saved.path.with_extension("json.tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        f.set_state(AgentState::Idle);
+        f.app.pump_agent_queue_now();
+        assert!(!saved.path.exists());
+        assert_eq!(f.written(), "", "the leftover cannot be cleared: hold back");
+        assert_eq!(f.item(&id)["state"], "queued");
+
+        std::fs::remove_dir(&temporary).unwrap();
+        f.app.pump_agent_queue_now();
+        assert!(f.written().contains("text"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_committing_handoff_leaves_no_file_and_a_failed_one_saves_again() {
+        let saved = SavedQueue::new("release");
+        let mut f = fixture(AgentState::Working);
+        f.app.set_agent_queue_store(true, saved.path.clone());
+        f.enqueue("text", None);
+        std::fs::write(saved.path.with_extension("json.tmp"), "interrupted").unwrap();
+        f.app.release_saved_agent_queue().unwrap();
+        assert_eq!(std::fs::read_dir(&saved.dir).unwrap().count(), 0);
+        f.app.pump_agent_queue_now();
+        assert!(saved.text().contains("text"), "rolled back: still ours");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn switching_the_store_off_removes_the_file_and_keeps_the_queue() {
+        let saved = SavedQueue::new("off");
+        let mut f = fixture(AgentState::Working);
+        f.app.set_agent_queue_store(true, saved.path.clone());
+        let id = id_of(&f.enqueue("text", None));
+        assert!(saved.path.exists());
+        f.app.set_agent_queue_store(false, saved.path.clone());
+        f.enqueue("more", None);
+        assert!(!saved.path.exists());
+        assert_eq!(f.item(&id)["state"], "queued");
+    }
+
+    #[tokio::test]
+    async fn a_pane_without_an_agent_is_told_apart_from_an_unknown_target() {
+        let mut f = fixture(AgentState::Idle);
+        let ws = Workspace::test_new("shell");
+        f.app.state.workspaces.push(ws);
+        f.app.state.ensure_test_terminals();
+        let root = f.app.state.workspaces[1].tabs[0].root_pane;
+        let shell = f.app.public_pane_id(1, root).unwrap();
+        let mut message = |target: &str| {
+            let v = f.call(Method::AgentEnqueue(AgentEnqueueParams {
+                target: target.into(),
+                text: "hi".into(),
+                ttl_secs: None,
+                notify_failure: None,
+            }));
+            assert_eq!(v["error"]["code"], "agent_not_found");
+            v["error"]["message"].as_str().unwrap().to_owned()
+        };
+        assert!(message(&shell).contains("no agent is running in pane"));
+        assert!(message("nobody").contains("not found"));
     }
 
     #[tokio::test]
