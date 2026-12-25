@@ -918,6 +918,12 @@
           "description": "Automatically copy text selected by mouse drag or double-click. When disabled, Ctrl+C or a host-forwarded Cmd+C copies and clears the retained selection."
         },
         {
+          "key": "ui.shift_drag_selects",
+          "type": "boolean",
+          "default": "true",
+          "description": "Shift+drag selects text with Herdr even when the pane app captures the mouse."
+        },
+        {
           "key": "ui.host_cursor",
           "type": "enum",
           "default": "auto",
@@ -1434,6 +1440,17 @@
             "on",
             "off"
           ]
+        },
+        {
+          "key": "ui.sound.agents.oimo",
+          "type": "enum",
+          "default": "\"default\"",
+          "description": "Sound override for detected Oimo agents.",
+          "values": [
+            "default",
+            "on",
+            "off"
+          ]
         }
       ]
     },
@@ -1446,6 +1463,18 @@
           "type": "boolean",
           "default": "true",
           "description": "Resume supported AI-agent panes into their native conversation sessions when restoring a Herdr session."
+        },
+        {
+          "key": "session.journal",
+          "type": "boolean",
+          "default": "true",
+          "description": "Append instructions and agent completion reports to herdrlog.md, readable only by you, under the session data directory and the server working directory."
+        },
+        {
+          "key": "session.persist_agent_queue",
+          "type": "boolean",
+          "default": "true",
+          "description": "Keep agent input waiting in the queue (`agent enqueue`) in a file only you can read, so a crash, power cut or server restart does not lose it. Not available on Windows."
         },
         {
           "key": "session.startup_per_agent_delay_ms",

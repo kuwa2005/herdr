@@ -53,7 +53,9 @@ fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io:
     }
     let json = serde_json::to_string_pretty(snapshot)?;
     let tmp_path = target.with_extension("json.tmp");
-    let mut temporary = std::fs::File::create(&tmp_path)?;
+    // Saved screen contents and working directories are the owner's business only.
+    clear_path(&tmp_path)?;
+    let mut temporary = crate::platform::create_config_temporary(&tmp_path, true)?;
     // A rename can survive a hard crash before unflushed file contents reach disk.
     let result = temporary
         .write_all(json.as_bytes())

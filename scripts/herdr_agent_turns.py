@@ -13007,7 +13007,7 @@ ASK_REFUSED_BEFORE_INPUT = {
     "agent_blocked": "相手が確認待ち（blocked）",
     "capability_unavailable": "稼働中の herdr サーバーが --require-idle に対応していない（新しい herdr でサーバーを起動し直す。それまでは旧環境の手順で問う）",
     # The server resolves the target before writing anything (agents.rs).
-    "agent_not_found": "相手のペインが見つからない（閉じたか、ラベルが外れた）",
+    "agent_not_found": "相手のペインで AI が動いていない（終了してシェルに戻ったか、ペインが閉じた・ラベルが外れた）",
     "agent_not_ready": "相手の端末の準備ができていない",
 }
 ASK_RESULT_NAMES = {
@@ -13854,7 +13854,7 @@ def notify_via_queue(
             # The server answered with an error: nothing was queued.
             if prompt_called is not None:
                 prompt_called[0] = False
-            return ASK_EXIT_NOT_SENT, f"herdr がキューに入れなかった（預けていない）: {code}", pane, extra
+            return ASK_EXIT_NOT_SENT, f"herdr がキューに入れなかった（預けていない）: {code}" + (f"。{ASK_REFUSED_BEFORE_INPUT[code]}" if code in ASK_REFUSED_BEFORE_INPUT else ""), pane, extra
         return ASK_EXIT_DELIVERY_UNKNOWN, f"enqueue の結果が分からない（再送しない）: {_turn_ask_error_text(exc)}", pane, extra
     item = (payload.get("result") or {}).get("item") or {}
     queue_id = str(item.get("id") or "")

@@ -692,6 +692,7 @@ impl App {
         };
         app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
+        app.configure_agent_queue_store(config.session.persist_agent_queue);
         app.refresh_restored_workspace_git_metadata();
         Ok(app)
     }
@@ -932,6 +933,7 @@ impl App {
 
         if !invalid_section("session") {
             self.state.session_journal = config.session.journal;
+            self.configure_agent_queue_store(config.session.persist_agent_queue);
         }
 
         if !invalid_section("session")

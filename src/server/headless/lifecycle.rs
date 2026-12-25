@@ -220,7 +220,11 @@ impl HeadlessServer {
                 "handoff replacement server did not become ready: {err}"
             )));
         }
-        if let Err(err) = crate::server::handoff::report_committed(&mut stream) {
+        if let Err(err) = self
+            .app
+            .release_saved_agent_queue()
+            .and_then(|()| crate::server::handoff::report_committed(&mut stream))
+        {
             crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             match self.wait_then_restore_public_sockets_after_failed_handoff() {
                 Ok(()) => {

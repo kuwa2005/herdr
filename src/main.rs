@@ -414,6 +414,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # `herdrlog.md` under the session data directory and the server cwd
 # (default: true).
 # journal = true
+# Keep queued agent input (`herdr agent enqueue`) in a file only you can read,
+# so a crash, power cut or server restart does not lose it. Not on Windows.
+# persist_agent_queue = true
 
 [remote]
 # Whether herdr manages the ssh config used for `herdr --remote`.
